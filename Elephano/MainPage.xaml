@@ -1,86 +1,98 @@
 <Page x:Class="Elephano.MainPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      Background="#0B141A">
-  <Grid><Grid ColumnDefinitions="64,300,*,Auto">
-    <!-- Spaces rail -->
-    <StackPanel Grid.Column="0" Background="#111B21" Padding="8" Spacing="10">
-      <TextBlock Text="E" FontSize="24" FontWeight="Bold" Foreground="#00A884" HorizontalAlignment="Center"/>
-      <Button Content="⌂" Click="Space_Click" Tag="Home"/>
-      <Button Content="◉" Click="Space_Click" Tag="Matrix"/>
-      <Button Content="◆" Click="Space_Click" Tag="Dev"/>
-      <Button Content="+" Click="Space_Click" Tag="Add space"/>
-    </StackPanel>
-
-    <!-- Room list -->
-    <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Background="#111B21">
-      <StackPanel Grid.Row="0" Padding="14,12" Spacing="8">
-        <TextBlock Text="Elephano" FontSize="22" FontWeight="SemiBold" Foreground="White"/>
-        <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms" TextChanged="RoomSearch_TextChanged"/>
+      RequestedTheme="Dark" Background="#151019">
+  <Page.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="#2A2135"/><Setter Property="Foreground" Value="#EDE7F6"/>
+      <Setter Property="CornerRadius" Value="18"/><Setter Property="Padding" Value="14,7"/>
+    </Style>
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="#241B30"/><Setter Property="Foreground" Value="#EDE7F6"/>
+      <Setter Property="BorderBrush" Value="#4A3A5E"/><Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="12,9"/>
+    </Style>
+    <Style TargetType="PasswordBox">
+      <Setter Property="Background" Value="#241B30"/><Setter Property="Foreground" Value="#EDE7F6"/>
+      <Setter Property="BorderBrush" Value="#4A3A5E"/><Setter Property="CornerRadius" Value="8"/>
+      <Setter Property="Padding" Value="12,9"/>
+    </Style>
+  </Page.Resources>
+  <Grid><Grid ColumnDefinitions="64,320,*,Auto">
+    <StackPanel x:Name="SpacesRail" Grid.Column="0" Background="#1B1426" Padding="10,14" Spacing="10"/>
+    <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Background="#1E1729">
+      <StackPanel Grid.Row="0" Padding="16,14,16,8" Spacing="10">
+        <TextBlock Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White"/>
+        <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms and messages" TextChanged="RoomSearch_TextChanged"/>
       </StackPanel>
-      <StackPanel Grid.Row="1" Orientation="Horizontal" Padding="14,0" Spacing="8">
+      <StackPanel Grid.Row="1" Orientation="Horizontal" Padding="16,2,16,8" Spacing="8">
         <Button Content="Inbox" Click="Inbox_Click"/>
         <Button Content="Search" Click="Search_Click"/>
         <Button Content="Settings" Click="Settings_Click"/>
       </StackPanel>
       <ListView x:Name="Rooms" Grid.Row="2" SelectionChanged="Rooms_SelectionChanged" Background="Transparent">
         <ListView.ItemTemplate><DataTemplate>
-          <Grid ColumnDefinitions="44,*" Padding="6,8">
-            <Border Width="40" Height="40" CornerRadius="20" Background="#00A884">
-              <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <StackPanel Grid.Column="1" Margin="10,0,0,0">
-              <Grid ColumnDefinitions="*,Auto"><TextBlock Text="{Binding Name}" Foreground="White" FontWeight="SemiBold"/><TextBlock Grid.Column="1" Text="{Binding Time}" Foreground="#8696A0" FontSize="11"/></Grid>
-              <TextBlock Text="{Binding Preview}" Foreground="#8696A0" TextTrimming="CharacterEllipsis"/>
-              <TextBlock Text="{Binding Unread}" Foreground="#00A884" FontSize="11"/>
+          <Grid ColumnDefinitions="48,*,Auto" Padding="10,8">
+            <Grid Width="44" Height="44">
+              <Border CornerRadius="22" Background="#6D4C9F">
+                <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <Image Source="{Binding Avatar}" Stretch="UniformToFill"/>
+            </Grid>
+            <StackPanel Grid.Column="1" Margin="12,0,8,0" VerticalAlignment="Center">
+              <TextBlock Text="{Binding Name}" Foreground="White" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+              <TextBlock Text="{Binding Preview}" Foreground="#B9A8CC" FontSize="13" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2" Spacing="4">
+              <TextBlock Text="{Binding Time}" Foreground="#9C8BB5" FontSize="11"/>
+              <Border Background="#8E6CC8" CornerRadius="9" Padding="7,1" HorizontalAlignment="Right">
+                <TextBlock Text="{Binding Unread}" Foreground="White" FontSize="11" FontWeight="Bold"/>
+              </Border>
             </StackPanel>
           </Grid>
         </DataTemplate></ListView.ItemTemplate>
       </ListView>
     </Grid>
-
-    <!-- Timeline -->
-    <Grid Grid.Column="2" RowDefinitions="Auto,*,Auto,Auto" Background="#0B141A">
-      <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto" Padding="16,10" Background="#202C33">
-        <StackPanel><TextBlock x:Name="RoomTitle" Text="general" Foreground="White" FontSize="18" FontWeight="SemiBold"/>
-        <TextBlock x:Name="Status" Text="mock data · sliding sync ready" Foreground="#8696A0" FontSize="12"/></StackPanel>
-        <Button Grid.Column="1" Content="Call" Click="Call_Click"/>
-        <Button Grid.Column="2" Content="Soak" Click="Soak_Click"/>
-        <Button Grid.Column="3" Content="⋮" Click="Settings_Click"/>
+    <Grid Grid.Column="2" RowDefinitions="Auto,*,Auto,Auto" Background="#151019">
+      <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Padding="18,12" Background="#211832">
+        <StackPanel>
+          <TextBlock x:Name="RoomTitle" Text="Elephano" Foreground="White" FontSize="18" FontWeight="SemiBold"/>
+          <TextBlock x:Name="Status" Text="" Foreground="#B9A8CC" FontSize="12"/>
+        </StackPanel>
+        <Button Grid.Column="1" Content="⋮" Click="Settings_Click"/>
       </Grid>
-      <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent">
+      <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent" Padding="8,8">
         <ListView.ItemTemplate><DataTemplate>
-          <StackPanel Padding="16,6" Spacing="3">
-            <TextBlock Text="{Binding Header}" Foreground="#53BDEB" FontWeight="SemiBold"/>
-            <Border Background="#202C33" CornerRadius="8" Padding="10" Visibility="{Binding ReplyVisibility}">
-              <TextBlock Text="{Binding Reply}" Foreground="#8696A0" TextWrapping="Wrap"/></Border>
-            <Image Source="{Binding Thumb}" MaxHeight="240" MaxWidth="440" HorizontalAlignment="Left" Stretch="Uniform"/>
-            <TextBlock Text="{Binding Body}" Foreground="#E9EDEF" TextWrapping="Wrap"/>
-            <StackPanel Orientation="Horizontal" Spacing="8">
-              <TextBlock Text="{Binding Reactions}" Foreground="#8696A0"/>
-              <Button Content="Reply" Tag="{Binding Body}" Click="Reply_Click"/>
-              <Button Content="React" Tag="{Binding Header}" Click="React_Click"/>
+          <Grid ColumnDefinitions="44,*" Padding="10,6">
+            <Border Width="36" Height="36" CornerRadius="18" Background="#6D4C9F" VerticalAlignment="Top">
+              <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <StackPanel Grid.Column="1" Margin="10,0,0,0" Spacing="3">
+              <TextBlock Text="{Binding Header}" Foreground="#C9A7EB" FontWeight="SemiBold"/>
+              <Border Background="#2A2135" CornerRadius="8" Padding="10" Visibility="{Binding ReplyVisibility}">
+                <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap"/></Border>
+              <Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" HorizontalAlignment="Left" Stretch="Uniform"/>
+              <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+              <TextBlock Text="{Binding Reactions}" Foreground="#B9A8CC" Visibility="{Binding ReactionsVisibility}"/>
             </StackPanel>
-          </StackPanel>
+          </Grid>
         </DataTemplate></ListView.ItemTemplate>
       </ListView>
       <StackPanel Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,18" Spacing="8">
         <Button x:Name="JumpUnread" Content="↑ Unread" Click="JumpUnread_Click" Visibility="Collapsed"/>
         <Button x:Name="JumpBottom" Content="↓ Bottom" Click="JumpBottom_Click"/>
       </StackPanel>
-      <Border x:Name="ReplyBanner" Grid.Row="2" Background="#202C33" Padding="12,6" Visibility="Collapsed">
-        <Grid ColumnDefinitions="*,Auto"><TextBlock x:Name="ReplyText" Foreground="#8696A0" TextTrimming="CharacterEllipsis"/>
+      <Border x:Name="ReplyBanner" Grid.Row="2" Background="#2A2135" Padding="12,6" Visibility="Collapsed">
+        <Grid ColumnDefinitions="*,Auto"><TextBlock x:Name="ReplyText" Foreground="#B9A8CC" TextTrimming="CharacterEllipsis"/>
         <Button Grid.Column="1" Content="×" Click="CancelReply_Click"/></Grid>
       </Border>
-      <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto" Padding="12" Background="#202C33">
-        <Button Content="＋" Click="Attach_Click"/>
-        <TextBox x:Name="Composer" Grid.Column="1" PlaceholderText="Sending disabled (read-only test)" IsEnabled="False" Margin="8,0" KeyDown="Composer_KeyDown"/>
-        <Button Grid.Column="2" Content="Send" Click="Send_Click" IsEnabled="False"/>
+      <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto" Padding="14" Background="#1E1729">
+        <Button Content="＋" Click="Attach_Click" IsEnabled="False"/>
+        <TextBox x:Name="Composer" Grid.Column="1" PlaceholderText="Sending disabled" IsEnabled="False" Margin="10,0"/>
+        <Button Grid.Column="2" Content="Send" IsEnabled="False"/>
       </Grid>
     </Grid>
-
-    <!-- Side panel -->
-    <Grid x:Name="Panel" Grid.Column="3" Width="320" Background="#111B21" Visibility="Collapsed">
+    <Grid x:Name="Panel" Grid.Column="3" Width="340" Background="#1E1729" Visibility="Collapsed">
       <ScrollViewer><StackPanel Padding="16" Spacing="12">
         <Grid ColumnDefinitions="*,Auto"><TextBlock x:Name="PanelTitle" Text="Panel" Foreground="White" FontSize="20" FontWeight="SemiBold"/>
         <Button Grid.Column="1" Content="×" Click="ClosePanel_Click"/></Grid>
@@ -88,17 +100,20 @@
       </StackPanel></ScrollViewer>
     </Grid>
   </Grid>
-  <Grid x:Name="LoginOverlay" Background="#0B141A">
-    <StackPanel MaxWidth="420" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="14" Padding="24">
-      <TextBlock Text="Elephano" FontSize="34" FontWeight="Bold" Foreground="#00A884"/>
-      <TextBlock Text="Read-only test build: sending is disabled." Foreground="#8696A0" TextWrapping="Wrap"/>
-      <TextBox x:Name="HomeserverBox" Text="matrix.org" Header="Homeserver"/>
-      <TextBox x:Name="UsernameBox" Header="Username" PlaceholderText="@user:matrix.org"/>
-      <PasswordBox x:Name="PasswordBox" Header="Password"/>
-      <Button x:Name="PasswordLoginButton" Content="Sign in" Click="PasswordLogin_Click" HorizontalAlignment="Stretch"/>
-      <TextBlock Text="or" HorizontalAlignment="Center" Foreground="#8696A0"/>
+  <Grid x:Name="LoginOverlay" Background="#151019">
+    <StackPanel Width="380" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
+      <TextBlock Text="💬" FontSize="44" HorizontalAlignment="Center"/>
+      <TextBlock Text="Elephano" FontSize="34" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center"/>
+      <TextBlock Text="Sending is disabled." Foreground="#B9A8CC" HorizontalAlignment="Center" Margin="0,0,0,10"/>
+      <TextBlock Text="Homeserver" Foreground="#C9A7EB" FontSize="12"/>
+      <TextBox x:Name="HomeserverBox" Text="matrix.org" PlaceholderText="matrix.org"/>
+      <TextBlock Text="Username" Foreground="#C9A7EB" FontSize="12"/>
+      <TextBox x:Name="UsernameBox" PlaceholderText="@you:matrix.org"/>
+      <TextBlock Text="Password" Foreground="#C9A7EB" FontSize="12"/>
+      <PasswordBox x:Name="PasswordBox" PlaceholderText="Password"/>
+      <Button x:Name="PasswordLoginButton" Content="Sign in" Click="PasswordLogin_Click" HorizontalAlignment="Stretch" Background="#C9A7EB" Foreground="#241B30" FontWeight="SemiBold" Margin="0,8,0,0"/>
       <Button x:Name="LoginButton" Content="Sign in with SSO" Click="Login_Click" HorizontalAlignment="Stretch"/>
-      <TextBlock x:Name="LoginStatus" Foreground="#E9EDEF" TextWrapping="Wrap"/>
+      <TextBlock x:Name="LoginStatus" Foreground="#F1EAF9" TextWrapping="Wrap"/>
     </StackPanel>
   </Grid>
 </Grid>

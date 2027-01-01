@@ -70,7 +70,8 @@ public sealed class MatrixRoom
 {
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
     public int NotificationCount, HighlightCount;
-    public bool Encrypted;
+    public bool Encrypted, IsSpace;
+    public string Alias = "";
     public List<MatrixEvent> Timeline = new();
     public string? ReadReceiptEventId;
     public long LastTs;
@@ -328,33 +329,33 @@ public sealed class MatrixClient
     // One sliding-sync round. Returns room ids that changed.
     public async Task<List<string>> SyncOnceAsync(CancellationToken ct)
     {
+        // Simplified sliding sync (MSC4186): timeline_limit and
+        // required_state are flat on the list. The old MSC3575
+        // room_details nesting is rejected M_BAD_JSON by matrix.org.
+        static string[][] RequiredState() => new[]
+        {
+            new[] { "m.room.name", "" }, new[] { "m.room.avatar", "" },
+            new[] { "m.room.topic", "" }, new[] { "m.room.create", "" },
+            new[] { "m.room.encryption", "" },
+            new[] { "m.room.canonical_alias", "" },
+            new[] { "m.room.member", "$LAZY" },
+        };
         var body = new Dictionary<string, object?>
         {
             ["conn_id"] = "elephano",
             ["lists"] = new Dictionary<string, object>
             {
-                ["all_rooms"] = new Dictionary<string, object>
+                ["all"] = new Dictionary<string, object>
                 {
                     ["ranges"] = new[] { new[] { 0, 199 } },
                     ["sort"] = new[] { "by_recency", "by_name" },
-                    ["room_details"] = new Dictionary<string, object>
-                    {
-                        ["timeline_limit"] = 30,
-                        ["required_state"] = new[]
-                        {
-                            new[] { "m.room.name", "" }, new[] { "m.room.avatar", "" },
-                            new[] { "m.room.topic", "" }, new[] { "m.room.encryption", "" },
-                            new[] { "m.room.canonical_alias", "" },
-                        },
-                    },
+                    ["timeline_limit"] = 20,
+                    ["required_state"] = RequiredState(),
                 },
             },
             ["extensions"] = new Dictionary<string, object>
             {
-                ["receipts"] = new Dictionary<string, object>
-                    { ["enabled"] = true, ["lists"] = new[] { "all_rooms" } },
-                ["typing"] = new Dictionary<string, object>
-                    { ["enabled"] = true, ["lists"] = new[] { "all_rooms" } },
+                ["receipts"] = new Dictionary<string, object> { ["enabled"] = true },
             },
         };
         if (_subscribed != null)
@@ -362,12 +363,8 @@ public sealed class MatrixClient
             {
                 [_subscribed] = new Dictionary<string, object>
                 {
-                    ["timeline_limit"] = 100,
-                    ["required_state"] = new[]
-                    {
-                        new[] { "m.room.name", "" }, new[] { "m.room.avatar", "" },
-                        new[] { "m.room.topic", "" }, new[] { "m.room.encryption", "" },
-                    },
+                    ["timeline_limit"] = 50,
+                    ["required_state"] = RequiredState(),
                 },
             };
         var path = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
@@ -402,6 +399,8 @@ public sealed class MatrixClient
         if (!Rooms.TryGetValue(id, out var room)) Rooms[id] = room = new MatrixRoom { Id = id };
         if (r.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
             room.Name = n.GetString()!;
+        if (r.TryGetProperty("avatar", out var av) && av.ValueKind == JsonValueKind.String)
+            room.AvatarMxc = av.GetString() ?? "";
         if (r.TryGetProperty("notification_count", out var nc)) room.NotificationCount = nc.GetInt32();
         if (r.TryGetProperty("highlight_count", out var hc)) room.HighlightCount = hc.GetInt32();
         if (r.TryGetProperty("required_state", out var state))
@@ -410,13 +409,16 @@ public sealed class MatrixClient
                 var type = ev.GetProperty("type").GetString();
                 var content = ev.GetProperty("content");
                 if (type == "m.room.encryption") room.Encrypted = true;
+                if (type == "m.room.create" && content.TryGetProperty("type", out var ct2)
+                    && ct2.GetString() == "m.space") room.IsSpace = true;
                 if (type == "m.room.avatar" && content.TryGetProperty("url", out var u))
                     room.AvatarMxc = u.GetString() ?? "";
                 if (type == "m.room.topic" && content.TryGetProperty("topic", out var t))
                     room.Topic = t.GetString() ?? "";
                 if (type == "m.room.canonical_alias"
-                    && content.TryGetProperty("alias", out var a)
-                    && string.IsNullOrEmpty(room.Name)) room.Name = a.GetString() ?? "";
+                    && content.TryGetProperty("alias", out var a))
+                { room.Alias = a.GetString() ?? "";
+                  if (string.IsNullOrEmpty(room.Name)) room.Name = room.Alias; }
             }
         if (string.IsNullOrEmpty(room.Name)) room.Name = id;
         if (r.TryGetProperty("timeline", out var timeline))

@@ -16,23 +16,27 @@ public sealed partial class MainPage : Page
             ? $"{Short(e.Sender)}: {e.Body}" : Room.Topic;
         public string Time => Room.LastTs == 0 ? ""
             : DateTimeOffset.FromUnixTimeMilliseconds(Room.LastTs).LocalDateTime.ToString("HH:mm");
-        public string Unread => Room.NotificationCount > 0
-            ? $"{Room.NotificationCount} unread" + (Room.HighlightCount > 0 ? $" · {Room.HighlightCount} mentions" : "")
-            : "";
+        public string Unread => Room.NotificationCount > 0 ? Room.NotificationCount.ToString() : "";
+        public BitmapImage? Avatar { get; set; }
         public static string Short(string mxid) =>
             mxid.StartsWith('@') && mxid.Contains(':') ? mxid[1..mxid.IndexOf(':')] : mxid;
     }
 
+    public sealed record Row(string Header, string Body, BitmapImage? Thumb)
+    {
+        public string Reply { get; init; } = "";
+        public string Reactions { get; init; } = "";
+        public string Sender => Header.Split(' ')[0];
+        public string Initial => Sender.Length > 0 ? Sender[..1].ToUpperInvariant() : "?";
+        public Visibility ReplyVisibility => Reply.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility ReactionsVisibility => Reactions.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     private readonly MatrixClient _client = new();
-    private readonly ObservableCollection<Soak.Row> _messages = new();
-    private readonly Dictionary<string, Soak.Row> _rowByEvent = new();
+    private readonly ObservableCollection<Row> _messages = new();
+    private readonly Dictionary<string, Row> _rowByEvent = new();
     private MatrixRoom? _current;
     private CancellationTokenSource? _syncCts;
-    private DispatcherTimer? _soakTimer;
-    private List<string>? _soakRooms;
-    private Dictionary<string, List<(string, string, string?)>>? _soakRaw;
-    private int _soakRoom, _soakIndex, _soakSteps;
-    private bool _soakMode;
 
     public MainPage()
     {
@@ -97,16 +101,44 @@ public sealed partial class MainPage : Page
     private void Refresh(List<string> changed)
     {
         var selectedId = _current?.Id;
-        var vms = _client.Rooms.Values
+        RebuildSpaces();
+        var vms = _client.Rooms.Values.Where(r => !r.IsSpace)
             .OrderByDescending(r => r.LastTs).Select(r => new RoomVm { Room = r }).ToList();
+        foreach (var vm in vms.Where(v => v.Room.AvatarMxc.Length > 0))
+            _ = LoadAvatarAsync(vm);
         Rooms.ItemsSource = FilterRooms(vms);
         if (selectedId != null)
             Rooms.SelectedItem = vms.FirstOrDefault(v => v.Room.Id == selectedId);
         else if (vms.Count > 0 && _current == null) Rooms.SelectedIndex = 0;
-        if (_current != null && changed.Contains(_current.Id) && !_soakMode)
+        if (_current != null && changed.Contains(_current.Id))
             RenderTimeline(keepScroll: true);
-        Status.Text = $"{_client.Session.UserId} · {_client.Rooms.Count} rooms · read-only";
+        Status.Text = _current?.Alias is { Length: > 0 } a ? a : $"{_client.Rooms.Count} rooms";
         UpdateJumpButtons();
+    }
+
+    private async Task LoadAvatarAsync(RoomVm vm)
+    {
+        var file = await _client.ThumbnailAsync(vm.Room.AvatarMxc, 96);
+        if (file == null) return;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            vm.Avatar = new BitmapImage(new Uri(file)) { DecodePixelWidth = 96 };
+            var items = (Rooms.ItemsSource as IEnumerable<RoomVm>)?.ToList();
+            if (items != null) Rooms.ItemsSource = items;
+        });
+    }
+
+    private void RebuildSpaces()
+    {
+        SpacesRail.Children.Clear();
+        var home = new Button { Content = "⌂", Tag = "Home", Width = 44, Height = 44, CornerRadius = new CornerRadius(22) };
+        home.Click += Space_Click; SpacesRail.Children.Add(home);
+        foreach (var sp in _client.Rooms.Values.Where(r => r.IsSpace).OrderBy(r => r.Name))
+        {
+            var b = new Button { Content = sp.Name.Length > 0 ? sp.Name[..1].ToUpperInvariant() : "?",
+                Tag = sp.Name, Width = 44, Height = 44, CornerRadius = new CornerRadius(22) };
+            b.Click += Space_Click; SpacesRail.Children.Add(b);
+        }
     }
 
     private List<RoomVm> FilterRooms(List<RoomVm> vms) =>
@@ -116,10 +148,10 @@ public sealed partial class MainPage : Page
     private void Rooms_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (Rooms.SelectedItem is not RoomVm vm) return;
-        _soakMode = false; _soakTimer?.Stop();
         _current = vm.Room;
         _client.Subscribe(_current.Id);
         RoomTitle.Text = _current.Name;
+        Status.Text = _current.Alias;
         RenderTimeline(keepScroll: false);
     }
 
@@ -136,7 +168,7 @@ public sealed partial class MainPage : Page
         _messages.Clear(); _rowByEvent.Clear();
         foreach (var e in _current.Timeline.Where(e => e.Type != "m.reaction"))
         {
-            var row = new Soak.Row(
+            var row = new Row(
                 $"{RoomVm.Short(e.Sender)} · {DateTimeOffset.FromUnixTimeMilliseconds(e.Ts).LocalDateTime:HH:mm}",
                 e.Body, null)
             {
@@ -151,7 +183,7 @@ public sealed partial class MainPage : Page
         UpdateJumpButtons();
     }
 
-    private async Task LoadThumbAsync(string mxc, Soak.Row row)
+    private async Task LoadThumbAsync(string mxc, Row row)
     {
         var file = await _client.ThumbnailAsync(mxc);
         if (file == null) return;
@@ -212,13 +244,13 @@ public sealed partial class MainPage : Page
         Status.Text = $"space: {(sender as Button)?.Tag}";
 
     private void Reply_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "sending disabled (read-only test)";
+        Status.Text = "Sending disabled";
     private void React_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "sending disabled (read-only test)";
+        Status.Text = "Sending disabled";
     private void Attach_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "sending disabled (read-only test)";
+        Status.Text = "Sending disabled";
     private void Send_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "sending disabled (read-only test)";
+        Status.Text = "Sending disabled";
     private void Composer_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e) { }
     private void CancelReply_Click(object sender, RoutedEventArgs e) =>
         ReplyBanner.Visibility = Visibility.Collapsed;
@@ -309,51 +341,9 @@ public sealed partial class MainPage : Page
             Text($"Account: {_client.Session.UserId}"),
             Text($"Homeserver: {_client.Session.Homeserver}"),
             Text("Sliding sync: MSC4186 (simplified)"),
-            Text("Sending: disabled (read-only test)"),
+            Text("Sending: disabled"),
             logout,
         });
     }
 
-    private void Call_Click(object sender, RoutedEventArgs e)
-    {
-        var body = new List<UIElement> { Text("Multiview — per-participant + per-stream volume (mock)") };
-        foreach (var name in new[] { "alice (camera)", "bob (camera)", "carol (screen share)", "dave (camera)" })
-        {
-            body.Add(Text(name));
-            var slider = new Slider { Minimum = 0, Maximum = 200, Value = 100 };
-            var label = Text("100%");
-            slider.ValueChanged += (_, args) => label.Text = $"{args.NewValue:0}%";
-            body.Add(slider); body.Add(label);
-        }
-        ShowPanel("Call", body);
-    }
-
-    private void Soak_Click(object sender, RoutedEventArgs e)
-    {
-        var dir = Soak.FixtureDir();
-        if (dir == null) { Status.Text = "No media-fixture/ beside exe (or MATRIX_FIXTURE)"; return; }
-        _soakMode = true;
-        (_soakRooms, _soakRaw) = Soak.Load(dir);
-        ShowSoakRoom(0);
-        _soakTimer?.Stop();
-        _soakTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
-        _soakTimer.Tick += (_, _) =>
-        {
-            if (Timeline.ItemsSource is not System.Collections.IList items || items.Count == 0) return;
-            _soakIndex = Math.Min(_soakIndex + 3, items.Count - 1);
-            Timeline.ScrollIntoView(items[_soakIndex]);
-            if (++_soakSteps >= 40 && _soakRooms != null)
-            { _soakSteps = 0; _soakIndex = 0; ShowSoakRoom((_soakRoom + 1) % _soakRooms.Count); }
-            else if (_soakIndex >= items.Count - 1) _soakIndex = 0;
-        };
-        _soakTimer.Start();
-    }
-
-    private void ShowSoakRoom(int idx)
-    {
-        _soakRoom = idx;
-        var rows = Soak.RowsFor(_soakRaw![_soakRooms![idx]]);
-        Timeline.ItemsSource = rows;
-        Status.Text = $"SOAK room {idx + 1}/{_soakRooms.Count} {_soakRooms[idx]} rows={rows.Count}";
-    }
 }
