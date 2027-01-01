@@ -98,3 +98,7 @@ build ready; automated rows run in CI on every push.
 | 44 | Rolling release updates | Push to `flutter` / `uno` | That branch's `*-latest` release is recreated with the new build | A | both |
 | 45 | Standalone Windows build | Unzip release on a clean machine profile, run | Launches with no runtime installs | M | both |
 | 46 | Android arm64 build | Install APK on arm64 device | Installs and launches; armeabi is secondary only | M | both |
+| 47 | Per-track volume clamp + acoustic | In a call, set a participant and a screenshare track to 0/50/100/150/200% and beyond | Gain clamps at the defined maximum, true zero mutes, boost is audible without clipping; settings persist | M | both |
+| 48 | GPU loss / sleep-wake | Sleep, wake, and alt-tab the Windows app during use | Rendering recovers, no blank window, scroll and session intact | M | both |
+| 49 | Screenshare stereo audio | Share a stereo source; listen on another client | Stereo, full-range, no voice processing, per-track volume applies | M | both |
+| 50 | MatrixRTC interop join | Join an Element Call room from each app | Membership, media keys, participants, and hang-up behave; no ghost after leave | M | both |

@@ -25,10 +25,19 @@ Standalone builds, no installs.
 | Avalonia JIT | ~380–424 | superseded by Avalonia AOT |
 | Tauri/WebView2 | ~490–504 | flat; sampled after 360 s warmup |
 
-No stack showed runaway growth in the window. Caveats: 5.5 min
-per stack; thumbnails repeat across media entries, so decode
-caches see fewer unique images than a real account; fixture
-distribution is synthetic.
+No stack showed runaway growth in the window. **Directional,
+not decisive**: the spikes were not apples-to-apples. Decode
+caps differed (Avalonia/MAUI decoded full-resolution, Flutter
+400px, Uno 440px), Uno eagerly allocated every row image on room
+switch, WinUI used reflection bindings, and fixtures, scroll
+cadence, sampling windows, and caches differed per stack.
+Working set, not private bytes; no frame-time, CPU, GC, or
+anchor-drift data. Also: 5.5 min per stack, single run;
+thumbnails repeat, so decode caches see fewer unique images than
+a real account; fixture distribution is synthetic. A decisive
+rerun needs one identical fixture, same decode cap and lazy row
+realization, private bytes for the full process tree, frame
+times, and repeated longer runs.
 
 Superseded: first MAUI soak crashed at start (missing
 `resources.pri` in publish output, plus unpackaged package-file
@@ -85,8 +94,10 @@ for Flutter not captured.
 
 - Flutter: per-track `setVolume` proven through native channel in
   unit tests (two tracks 0.5 and 1.5 boost, negative clamped);
-  Windows native handler exists in flutter_webrtc. Loopback page
-  built for by-ear test; not yet run.
+  Windows native handler exists in flutter_webrtc. No upper clamp
+  yet and no acoustic/SFU proof; mock-tested only. No MatrixRTC
+  Flutter/Windows binding exists; stereo screenshare capture
+  needs native code on both platforms.
 - Compose/Kotlin Android: LiveKit `RemoteAudioTrack.setVolume`
   proven in unit tests. No LiveKit Kotlin/JVM Windows client;
   Windows calls would need a bridge.
@@ -98,6 +109,10 @@ for Flutter not captured.
 
 - Rust matrix-sdk shim builds Windows x64 DLL and Android arm64
   `.so` in CI; sliding-sync (MSC4186) request shape unit-tested.
+  That test proves compile/link + JSON shape only, not login or
+  sync. Real password/SSO login + sliding sync is proven by the
+  Eleflant/Elephano product builds on Windows (read-only,
+  sending disabled), in Dart/C# HTTP.
 - UWP x64 Rust build compiles/links with appcontainer bit set;
   runtime in appcontainer unproven.
 - Homeserver census (read-only): reference servers advertise
@@ -106,7 +121,8 @@ for Flutter not captured.
 
 ## Current reading
 
-Flutter leads one-codebase evidence: lowest Windows media memory
+Flutter leads one-codebase evidence directionally (soak
+confounders above): lowest Windows media memory
 (~180 MB vs next ~263 MB), fastest Android cold start and lowest
 PSS, per-track call volume path present. Uno is the strongest
 .NET option on Windows after the AOT fix; its Android cold start

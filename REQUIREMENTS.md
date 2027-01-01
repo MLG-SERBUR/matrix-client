@@ -39,7 +39,8 @@ not that every feature ships at once.
    phantom unread badges; room list without duplicate, stuck, or
    missing entries.
 4. No crashes or freezes from ordinary actions or hostile content.
-   State restores after failure.
+   State restores after failure. Windows GPU loss / sleep-wake /
+   standby must recover rendering, never a blank window.
 5. Stable timeline: scroll position never jumps when media loads,
    edits arrive, or history backfills; pinned to bottom only when
    the user is at the bottom; media previews reserve correct
@@ -62,7 +63,8 @@ not that every feature ships at once.
    user-controlled stable layout, pin/focus/pop-out per tile.
 2. Per-track volume/mute: separate control for every participant
    mic and every screenshare audio track, true zero, boost above
-   100%, level meters, persisted per user.
+   100% with a defined upper clamp, level meters, persisted per
+   user. Acoustic proof required; a mocked gain call is not done.
 3. Clean screenshare audio: stereo, full-range, no voice
    processing on share audio by default, no echo or duplicate
    tracks, processing toggles exposed.
@@ -75,7 +77,11 @@ not that every feature ships at once.
    docks as panel/mini-player/pop-out. Join muted/camera-off
    defaults, push-to-talk, visible sharing state, system audio
    stops when sharing stops.
-7. MatrixRTC/Element Call interop and E2EE media keys.
+7. MatrixRTC/Element Call interop and E2EE media keys. Known
+   gap: no MatrixRTC binding for Flutter/Windows or .NET today;
+   signalling, membership, and media keys are build-or-bridge
+   work, and stereo screenshare capture is native code on both
+   platforms. Neither is assumed from a LiveKit media SDK.
 
 ## P0 — media and composer
 
