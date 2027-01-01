@@ -74,7 +74,7 @@
                 <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap"/></Border>
               <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Visibility="{Binding ThumbVisibility}"><Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" Stretch="Uniform"/></Border>
               <Button Content="▶ Play video" Tag="{Binding}" Click="PlayVideo_Click" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
-              <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="520" Height="300" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsFullWindowButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
+              <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="520" Height="300" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
               <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="{Binding BodyVisibility}"/>
               <TextBlock Text="{Binding Reactions}" Foreground="#B9A8CC" Visibility="{Binding ReactionsVisibility}"/>
             </StackPanel>
