@@ -144,6 +144,9 @@ public sealed partial class MainPage : Page
     // no selection reset, no timeline clear on sync.
     private void Refresh(List<string> changed)
     {
+        // Heartbeat sync with no room changes: touch nothing. Any
+        // property set / collection move here flickers the whole view.
+        if (changed.Count == 0 && _rooms.Count > 0 && _current != null) return;
         RebuildSpacesIfChanged();
         var ordered = _client.Rooms.Values.Where(r => !r.IsSpace)
             .Where(r => string.IsNullOrWhiteSpace(RoomSearch.Text)
@@ -189,10 +192,12 @@ public sealed partial class MainPage : Page
     private void UpdateHeader()
     {
         if (_current == null) return;
-        RoomTitle.Text = _current.Name;
+        if (RoomTitle.Text != _current.Name) RoomTitle.Text = _current.Name;
         // Topic like Eleflant; alias only as fallback.
-        RoomTopic.Text = _current.Topic.Length > 0 ? _current.Topic : _current.Alias;
-        RoomTopic.Visibility = RoomTopic.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var topic = _current.Topic.Length > 0 ? _current.Topic : _current.Alias;
+        if (RoomTopic.Text != topic) RoomTopic.Text = topic;
+        var vis = topic.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (RoomTopic.Visibility != vis) RoomTopic.Visibility = vis;
     }
 
     private async Task<BitmapImage?> LoadBitmapAsync(string mxc, int width)
@@ -389,9 +394,12 @@ public sealed partial class MainPage : Page
         row.VideoPath = file;
     }
 
-    private void UpdateJumpButtons() =>
-        JumpUnread.Visibility = _current is { NotificationCount: > 0 }
+    private void UpdateJumpButtons()
+    {
+        var vis = _current is { NotificationCount: > 0 }
             ? Visibility.Visible : Visibility.Collapsed;
+        if (JumpUnread.Visibility != vis) JumpUnread.Visibility = vis;
+    }
 
     private void JumpBottom_Click(object sender, RoutedEventArgs e)
     { _pinnedBottom = true; QueueScrollToBottom(); }
