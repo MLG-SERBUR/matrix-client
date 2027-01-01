@@ -18,7 +18,7 @@ const _rooms = [
   _Room('Design', 'Jon: new mock attached', 3, 'Dev', Colors.indigo),
   _Room('Weekend plans', 'Ana: trail at 9?', 0, 'Friends', Colors.orange),
   _Room('Announcements', 'Release notes posted', 1, 'Matrix', Colors.green),
-  _Room('Random', 'photo dump incoming', 47, 'Friends', Colors.purple),
+  _Room('Random', '2500 messages, photo dump', 47, 'Friends', Colors.purple),
   _Room('Support', 'Kai: thanks, resolved', 0, 'Matrix', Colors.blueGrey),
 ];
 
@@ -34,7 +34,7 @@ class _ShellPageState extends State<ShellPage> {
   int _tab = 0; // 0 chat, 1 inbox, 2 call, 3 settings
   String _query = '';
   final _composer = TextEditingController();
-  final _sent = <String>[];
+  final _sent = <int, List<String>>{};
   final _volumes = <double>[1, .7, 1.4, .3];
   bool _reply = false;
 
@@ -201,18 +201,17 @@ class _ShellPageState extends State<ShellPage> {
         ],
       ),
       Expanded(
-        child: ListView(
+        child: ListView.builder(
+          key: ValueKey('timeline-${room.name}'),
           padding: const EdgeInsets.all(16),
-          children: [
-            _msg('Mina', 'Morning. Timeline keeps position after sync.', '09:41'),
-            _replyQuote('Jon', 'Mina: Timeline keeps position',
-                'Reply with image + caption in one message:', '09:43'),
-            _media(),
-            _msg('Ana', 'Reactions and threads stay attached.', '09:44',
-                reactions: '👍 4   ❤️ 2   🎉 1'),
-            _msg('Kai', 'Call panel sits beside chat, never modal.', '09:46'),
-            for (final s in _sent) _msg('You', s, 'now'),
-          ],
+          itemCount: _messageCount(room) + (_sent[_room]?.length ?? 0),
+          itemBuilder: (_, i) {
+            final sent = _sent[_room] ?? const <String>[];
+            if (i >= _messageCount(room)) {
+              return _msg('You', sent[i - _messageCount(room)], 'now');
+            }
+            return _roomMessage(room, i);
+          },
         ),
       ),
       if (_reply)
@@ -250,11 +249,38 @@ class _ShellPageState extends State<ShellPage> {
     ]);
   }
 
+
+  int _messageCount(_Room room) => room.name == 'Random' ? 2500 : 120;
+
+  Widget _roomMessage(_Room room, int i) {
+    if (i == 0) {
+      return _msg('Mina', '${room.name} timeline starts here.', '09:41');
+    }
+    if (i == 1) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _replyQuote('Jon', '${room.name}: latest update',
+            'Reply with image + caption in one message:', '09:43'),
+        _media(caption: '${room.name} caption travels with the image.'),
+      ]);
+    }
+    if (i % 5 == 4) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        _msg('Ana', '${room.name} media post ${i + 1}', '10:${(i % 60).toString().padLeft(2, '0')}',
+            reactions: i % 20 == 4 ? '👍 4   ❤️ 2   🎉 1' : null),
+        _media(caption: '${room.name} photo ${i + 1} caption'),
+      ]);
+    }
+    const people = ['Mina', 'Jon', 'Ana', 'Kai', 'Rin', 'Theo'];
+    return _msg(people[i % people.length],
+        '${room.name} message ${i + 1}: scroll, sync, replies and media stay in this room.',
+        '${9 + i ~/ 60}:${(i % 60).toString().padLeft(2, '0')}');
+  }
+
   void _send() {
     final t = _composer.text.trim();
     if (t.isEmpty) return;
     setState(() {
-      _sent.add(t);
+      (_sent[_room] ??= []).add(t);
       _composer.clear();
       _reply = false;
     });
@@ -311,7 +337,7 @@ class _ShellPageState extends State<ShellPage> {
         ]),
       );
 
-  Widget _media() => Padding(
+  Widget _media({String caption = 'Caption travels with the image, mentions included.'}) => Padding(
         padding: const EdgeInsets.only(left: 50, bottom: 8),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           ClipRRect(
@@ -326,9 +352,9 @@ class _ShellPageState extends State<ShellPage> {
                   child: Icon(Icons.image, size: 64, color: Colors.white70)),
             ),
           ),
-          const Padding(
-            padding: EdgeInsets.only(top: 6),
-            child: Text('Caption travels with the image, mentions included.'),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(caption),
           ),
         ]),
       );
