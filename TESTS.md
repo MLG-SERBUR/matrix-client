@@ -16,3 +16,11 @@
 | Search | Search term only in unloaded history | Server results; click jumps to room/event and highlights row |
 | Sync status | Wait after sign-in | Status changes syncing… → synced HH:mm, never stuck |
 | Video controls | Play a video | Player is a sane 520x300 box, transport controls (seek/volume/fullscreen) visible |
+| Spaces rail | Sign in with joined spaces | Home + every space, recency order, avatar image (initial fallback), tooltip full name, unread badge, rail scrolls when many |
+| Spaces filter | Click a space, then Home | Room list filters to the space's direct children (incl. rooms outside the sync window, via hierarchy), header shows space name, selected ring moves; Home restores all rooms |
+| Spaces sync | New message in a space room / idle heartbeat | Badge/preview update without whole-rail flicker; idle sync touches nothing |
+| Inbox pagination | Open Inbox with >50 server notifications, click Load more repeatedly | Older pages append via next_token, no duplicates, button disappears at end ("End of notifications.") |
+| Inbox read/unread | Mix of read and unread mentions | Unread bold with ●, read dimmed with ○, header counts unread/shown |
+| Inbox error | Open Inbox while server notifications endpoint fails | Red error banner, local loaded-room mentions still listed, shown items not lost |
+| Inbox refresh | Click Refresh; fail a Load more then retry | Refresh re-fetches first page merged without duplicates; failed Load more keeps token so retry loads same page |
+| Inbox jump | Click a notification; click one whose event the server cannot return | Success jumps + highlights + status names room; failure banners in reopened Inbox with reason |

@@ -23,7 +23,8 @@ public sealed partial class MainPage : Page
     {
         public required MatrixRoom Room { get; init; }
         public string Name => Room.Name;
-        public string Initial => string.IsNullOrEmpty(Room.Name) ? "?" : Room.Name[..1].ToUpperInvariant();
+        public string Initial => string.IsNullOrEmpty(Room.Name) ? "?"
+            : System.Globalization.StringInfo.GetNextTextElement(Room.Name).ToUpperInvariant();
         public string Preview => Room.Timeline.LastOrDefault(e => e.Type != "m.reaction") is { } e
             ? $"{Short(e.Sender)}: {(e.Mxc != null && IsFilename(e.Body) ? "image" : e.Body)}" : Room.Topic;
         public string Time => Room.LastTs == 0 ? ""
@@ -79,6 +80,7 @@ public sealed partial class MainPage : Page
     private readonly ObservableCollection<RoomVm> _rooms = new();
     private readonly Dictionary<string, RoomVm> _roomVmById = new();
     private string _spacesSignature = "";
+    private string? _selectedSpaceId; // null = Home (all rooms)
     private MatrixRoom? _current;
     private CancellationTokenSource? _syncCts;
     private bool _suppressSelection;
@@ -87,6 +89,13 @@ public sealed partial class MainPage : Page
     private DateTime _forceBottomUntil = DateTime.MinValue;
     private bool _loadingOlder;
     private int _searchSeq;
+    // Inbox state survives panel close/reopen and failed loads:
+    // items already shown are never dropped by an error.
+    private readonly List<MatrixClient.Notification> _inbox = new();
+    private string? _inboxNextToken;
+    private string? _inboxError;
+    private bool _inboxLoading;
+    private int _inboxSeq;
 
     public MainPage()
     {
@@ -161,7 +170,12 @@ public sealed partial class MainPage : Page
         // property set / collection move here flickers the whole view.
         if (changed.Count == 0 && _rooms.Count > 0 && _current != null) return;
         RebuildSpacesIfChanged();
+        MatrixRoom? space = _selectedSpaceId != null
+            && _client.Rooms.TryGetValue(_selectedSpaceId, out var sp) ? sp : null;
+        var title = space?.Name ?? "Home";
+        if (HomeTitle.Text != title) HomeTitle.Text = title;
         var ordered = _client.Rooms.Values.Where(r => !r.IsSpace)
+            .Where(r => space == null || space.Children.ContainsKey(r.Id))
             .Where(r => string.IsNullOrWhiteSpace(RoomSearch.Text)
                 || r.Name.Contains(RoomSearch.Text, StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(r => r.LastTs).ToList();
@@ -235,25 +249,96 @@ public sealed partial class MainPage : Page
         catch { vm.AvatarRequested = false; }
     }
 
+    private static string InitialOf(string name) =>
+        string.IsNullOrEmpty(name) ? "?"
+        : System.Globalization.StringInfo.GetNextTextElement(name).ToUpperInvariant();
+
+    private int SpaceUnread(MatrixRoom space) => space.Children.Keys
+        .Sum(id => _client.Rooms.TryGetValue(id, out var r) ? r.NotificationCount : 0);
+
+    // Rail: Home + every joined space, recency order (like Eleflant,
+    // not alphabetical), avatar image with initial fallback, tooltip
+    // with the full name, selected ring, unread badge, scrollable.
+    // Signature covers everything rendered, so avatar/unread/
+    // selection changes rebuild and idle syncs do not.
     private void RebuildSpacesIfChanged()
     {
         var spaces = _client.Rooms.Values.Where(r => r.IsSpace)
-            .OrderBy(r => r.Name).ToList();
-        var sig = string.Join("|", spaces.Select(s => s.Id + s.Name));
+            .OrderByDescending(r => r.LastTs).ThenBy(r => r.Name).ToList();
+        var sig = (_selectedSpaceId ?? "home") + "#" + string.Join("|",
+            spaces.Select(s => $"{s.Id};{s.Name};{s.AvatarMxc};{SpaceUnread(s)}"));
         if (sig == _spacesSignature) return;
         _spacesSignature = sig;
         SpacesRail.Children.Clear();
-        var home = new Button { Content = "⌂", Tag = "Home", Width = 44, Height = 44, CornerRadius = new CornerRadius(22) };
-        home.Click += Space_Click; SpacesRail.Children.Add(home);
+        SpacesRail.Children.Add(SpaceButton(null, "Home", "⌂", "", 0));
         foreach (var sp in spaces)
+            SpacesRail.Children.Add(SpaceButton(sp.Id, sp.Name,
+                InitialOf(sp.Name), sp.AvatarMxc, SpaceUnread(sp)));
+    }
+
+    private Button SpaceButton(string? id, string name, string initial,
+        string avatarMxc, int unread)
+    {
+        bool selected = id == _selectedSpaceId;
+        var grid = new Grid { Width = 44, Height = 44 };
+        grid.Children.Add(new Border
         {
-            var b = new Button
+            CornerRadius = new CornerRadius(22),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(
+                255, 0x6D, 0x4C, 0x9F)),
+            Child = new TextBlock
             {
-                Content = sp.Name.Length > 0 ? sp.Name[..1].ToUpperInvariant() : "?",
-                Tag = sp.Name, Width = 44, Height = 44, CornerRadius = new CornerRadius(22)
-            };
-            b.Click += Space_Click; SpacesRail.Children.Add(b);
+                Text = initial, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        });
+        var img = new Image { Width = 44, Height = 44, Stretch = Stretch.UniformToFill };
+        grid.Children.Add(img);
+        if (unread > 0)
+            grid.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(
+                    255, 0x8E, 0x6C, 0xC8)),
+                Padding = new Thickness(6, 0, 6, 1),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Child = new TextBlock
+                {
+                    Text = unread.ToString(), FontSize = 11,
+                    Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                    FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                },
+            });
+        var b = new Button
+        {
+            Content = grid, Tag = id, Width = 48, Height = 48,
+            Padding = new Thickness(2),
+            CornerRadius = new CornerRadius(24),
+            Background = new SolidColorBrush(selected
+                ? Windows.UI.Color.FromArgb(255, 0x3D, 0x2C, 0x55)
+                : Microsoft.UI.Colors.Transparent),
+            BorderBrush = new SolidColorBrush(selected
+                ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(2),
+        };
+        ToolTipService.SetToolTip(b, name);
+        b.Click += Space_Click;
+        if (avatarMxc.Length > 0)
+            _ = LoadSpaceAvatarAsync(avatarMxc, img);
+        return b;
+    }
+
+    private async Task LoadSpaceAvatarAsync(string mxc, Image img)
+    {
+        try
+        {
+            var bmp = await LoadBitmapAsync(mxc, 96);
+            if (bmp != null) DispatcherQueue.TryEnqueue(() => img.Source = bmp);
         }
+        catch { /* initial fallback stays */ }
     }
 
     private void Rooms_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -472,11 +557,28 @@ public sealed partial class MainPage : Page
             ? msgs[Math.Max(0, msgs.Count - room.NotificationCount)] : null;
     }
 
-    private async void JumpToEvent(MatrixRoom room, MatrixEvent ev)
+    // Jump with visible outcome: success highlights the row and
+    // says so; failure says why and runs onFailure (inbox reopens
+    // with its banner) instead of silently landing nowhere.
+    private async void JumpToEvent(MatrixRoom room, MatrixEvent ev,
+        Action<string>? onFailure = null)
     {
         Panel.Visibility = Visibility.Collapsed;
         Status.Text = "jumping…";
-        try { await _client.EnsureEventAsync(room, ev.Id); } catch { }
+        bool ensured;
+        try { ensured = await _client.EnsureEventAsync(room, ev.Id); }
+        catch (Exception ex)
+        {
+            Status.Text = "jump failed: " + ex.Message;
+            onFailure?.Invoke(Status.Text);
+            return;
+        }
+        if (!ensured)
+        {
+            Status.Text = "jump failed: message not loadable from server";
+            onFailure?.Invoke(Status.Text);
+            return;
+        }
         if (_current?.Id != room.Id)
         {
             var vm = _rooms.FirstOrDefault(v => v.Room.Id == room.Id);
@@ -495,18 +597,43 @@ public sealed partial class MainPage : Page
         {
             Timeline.ScrollIntoView(row, ScrollIntoViewAlignment.Leading);
             foreach (var r in _messages) r.Highlight = r == row;
-            Status.Text = "jumped to message";
+            Status.Text = $"jumped to message in {room.Name}";
             _ = Task.Delay(3000).ContinueWith(_ =>
                 DispatcherQueue.TryEnqueue(() => row.Highlight = false));
         }
-        else Status.Text = "message not loadable";
+        else
+        {
+            Status.Text = "jump failed: message not in loaded timeline";
+            onFailure?.Invoke(Status.Text);
+        }
     }
 
     private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) =>
         Refresh(_client.Rooms.Keys.ToList());
 
-    private void Space_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = $"space: {(sender as Button)?.Tag}";
+    // Home = all rooms. A space filters the room list to its direct
+    // children; hierarchy fetch first so children outside the
+    // sliding-sync window still appear.
+    private async void Space_Click(object sender, RoutedEventArgs e)
+    {
+        var id = (sender as Button)?.Tag as string;
+        _selectedSpaceId = id;
+        _spacesSignature = "";
+        Refresh(_client.Rooms.Keys.ToList());
+        if (id == null || !_client.Rooms.TryGetValue(id, out var space)) return;
+        Status.Text = $"space: {space.Name}";
+        try
+        {
+            if (await _client.LoadSpaceHierarchyAsync(space)
+                && _selectedSpaceId == id)
+            {
+                _spacesSignature = "";
+                Refresh(_client.Rooms.Keys.ToList());
+                Status.Text = $"space: {space.Name} · {space.Children.Count} rooms";
+            }
+        }
+        catch (Exception ex) { Status.Text = "space load failed: " + ex.Message; }
+    }
 
     private void Attach_Click(object sender, RoutedEventArgs e) => Status.Text = "Sending disabled";
     private void CancelReply_Click(object sender, RoutedEventArgs e) =>
@@ -529,35 +656,151 @@ public sealed partial class MainPage : Page
         TextWrapping = TextWrapping.Wrap
     };
 
-    private async void Inbox_Click(object sender, RoutedEventArgs e)
+    // Local fallback: mentions/replies in loaded timelines. Read
+    // state from the room's read receipt when known, else from
+    // whether the room still has unread notifications.
+    private List<MatrixClient.Notification> LocalNotifications()
     {
-        ShowPanel("Inbox", new UIElement[] { Text("Loading mentions…") });
         var me = _client.Session.UserId;
         var local = RoomVm.Short(me);
-        var loaded = _client.Rooms.Values
-            .SelectMany(r => r.Timeline.Where(ev => ev.Type == "m.room.message"
-                && ev.Sender != me
-                && (ev.MentionsMe || ev.Body.Contains(me) || ev.Body.Contains("@" + local)
-                    || (ev.ReplyTo != null && r.Timeline.Any(t => t.Id == ev.ReplyTo && t.Sender == me))))
-                .Select(ev => (Room: r, Event: ev)));
-        List<(MatrixRoom Room, MatrixEvent Event)> server = new();
-        try { server = await _client.NotificationsAsync(); } catch { }
-        var hits = server.Concat(loaded)
-            .GroupBy(h => h.Event.Id).Select(g => g.First())
-            .OrderByDescending(h => h.Event.Ts).Take(50).ToList();
-        var body = new List<UIElement>();
-        if (hits.Count == 0) body.Add(Text("No mentions or replies found."));
-        foreach (var h in hits)
+        var hits = new List<MatrixClient.Notification>();
+        foreach (var r in _client.Rooms.Values)
         {
+            int receiptAt = r.ReadReceiptEventId == null ? -1
+                : r.Timeline.FindIndex(e => e.Id == r.ReadReceiptEventId);
+            for (int i = 0; i < r.Timeline.Count; i++)
+            {
+                var ev = r.Timeline[i];
+                if (ev.Type != "m.room.message" || ev.Sender == me) continue;
+                if (!(ev.MentionsMe || ev.Body.Contains(me)
+                    || ev.Body.Contains("@" + local)
+                    || (ev.ReplyTo != null && r.Timeline.Any(
+                        t => t.Id == ev.ReplyTo && t.Sender == me)))) continue;
+                bool read = receiptAt >= 0 ? i <= receiptAt
+                    : r.NotificationCount == 0;
+                hits.Add(new MatrixClient.Notification(r, ev, read, ev.Ts));
+            }
+        }
+        return hits;
+    }
+
+    // Merge into _inbox deduped by room+event. Server entries win
+    // (authoritative read flag); a local entry never downgrades a
+    // server one, and re-merging the same page changes nothing.
+    private void MergeInbox(IEnumerable<MatrixClient.Notification> items,
+        bool server)
+    {
+        foreach (var item in items)
+        {
+            int at = _inbox.FindIndex(x => x.Room.Id == item.Room.Id
+                && x.Event.Id == item.Event.Id);
+            if (at < 0) _inbox.Add(item);
+            else if (server) _inbox[at] = item;
+        }
+        _inbox.Sort((a, b) => b.Ts.CompareTo(a.Ts));
+    }
+
+    private void Inbox_Click(object sender, RoutedEventArgs e) =>
+        _ = LoadInboxAsync(refresh: true);
+
+    // refresh: first page again (token reset), merged over what is
+    // shown. Load more: next page via next_token. Either failing
+    // keeps shown items, adds local fallback, and banners the
+    // error; the token only advances on success, so Load more
+    // retries the same page.
+    private async Task LoadInboxAsync(bool refresh)
+    {
+        if (_inboxLoading) return;
+        if (!refresh && _inboxNextToken == null) return;
+        _inboxLoading = true;
+        int seq = ++_inboxSeq;
+        RenderInbox();
+        try
+        {
+            var page = await _client.NotificationsAsync(
+                refresh ? null : _inboxNextToken);
+            if (seq != _inboxSeq) return;
+            MergeInbox(page.Items, server: true);
+            MergeInbox(LocalNotifications(), server: false);
+            _inboxNextToken = page.NextToken;
+            _inboxError = null;
+        }
+        catch (Exception ex)
+        {
+            if (seq != _inboxSeq) return;
+            MergeInbox(LocalNotifications(), server: false);
+            _inboxError = "Couldn't load notifications from server: "
+                + ex.Message + " — showing mentions from loaded rooms.";
+        }
+        finally
+        {
+            _inboxLoading = false;
+            if (seq == _inboxSeq) RenderInbox();
+        }
+    }
+
+    private void RenderInbox(string? banner = null)
+    {
+        var body = new List<UIElement>();
+        var error = banner ?? _inboxError;
+        if (error != null)
+            body.Add(new Border
+            {
+                Background = new SolidColorBrush(
+                    Windows.UI.Color.FromArgb(255, 0x5C, 0x2E, 0x2E)),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 8, 10, 8),
+                Child = Text(error),
+            });
+        int unread = _inbox.Count(n => !n.Read);
+        var header = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8,
+        };
+        header.Children.Add(Text(_inbox.Count == 0
+            ? (_inboxLoading ? "Loading mentions…" : "No mentions or replies found.")
+            : $"{unread} unread · {_inbox.Count} shown"));
+        var refresh = new Button
+        {
+            Content = _inboxLoading ? "Loading…" : "Refresh",
+            IsEnabled = !_inboxLoading,
+        };
+        refresh.Click += (_, _) => _ = LoadInboxAsync(refresh: true);
+        header.Children.Add(refresh);
+        body.Add(header);
+        foreach (var n in _inbox)
+        {
+            var when = DateTimeOffset.FromUnixTimeMilliseconds(n.Ts)
+                .LocalDateTime.ToString("MMM d HH:mm");
             var btn = new Button
             {
-                Content = $"{h.Room.Name} — {RoomVm.Short(h.Event.Sender)}: {h.Event.Body}",
+                Content = $"{(n.Read ? "○" : "●")} {when}  {n.Room.Name} — "
+                    + $"{RoomVm.Short(n.Event.Sender)}: {n.Event.Body}",
                 HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                FontWeight = n.Read
+                    ? Microsoft.UI.Text.FontWeights.Normal
+                    : Microsoft.UI.Text.FontWeights.Bold,
+                Opacity = n.Read ? 0.65 : 1.0,
             };
-            var room = h.Room; var ev = h.Event;
-            btn.Click += (_, _) => JumpToEvent(room, ev);
+            var room = n.Room; var ev = n.Event;
+            btn.Click += (_, _) => JumpToEvent(room, ev,
+                msg => RenderInbox(msg + " — pick another, or Refresh."));
             body.Add(btn);
         }
+        if (_inboxNextToken != null)
+        {
+            var more = new Button
+            {
+                Content = _inboxLoading ? "Loading…" : "Load more",
+                IsEnabled = !_inboxLoading,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            more.Click += (_, _) => _ = LoadInboxAsync(refresh: false);
+            body.Add(more);
+        }
+        else if (_inbox.Count > 0 && !_inboxLoading)
+            body.Add(Text("End of notifications."));
         ShowPanel("Inbox", body);
     }
 
@@ -609,6 +852,9 @@ public sealed partial class MainPage : Page
             await _client.LogoutAsync();
             _current = null; _messages.Clear(); _rowByEvent.Clear();
             _rooms.Clear(); _roomVmById.Clear(); _spacesSignature = "";
+            _inbox.Clear(); _inboxNextToken = null; _inboxError = null;
+            _inboxSeq++;
+            _selectedSpaceId = null; HomeTitle.Text = "Home";
             Panel.Visibility = Visibility.Collapsed;
             LoginStatus.Text = "Logged out.";
             LoginOverlay.Visibility = Visibility.Visible;

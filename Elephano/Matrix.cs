@@ -80,6 +80,9 @@ public sealed class MatrixRoom
     public int NotificationCount, HighlightCount;
     public bool Encrypted, IsSpace;
     public string Alias = "";
+    // Direct children of a space: child room id -> m.space.child
+    // "order" hint (lexicographic, may be empty).
+    public Dictionary<string, string> Children = new();
     public List<MatrixEvent> Timeline = new();
     public string? ReadReceiptEventId;
     public string? PrevBatch;
@@ -347,6 +350,7 @@ public sealed class MatrixClient
             new[] { "m.room.topic", "" }, new[] { "m.room.create", "" },
             new[] { "m.room.encryption", "" },
             new[] { "m.room.canonical_alias", "" },
+            new[] { "m.space.child", "*" },
             new[] { "m.room.member", "$LAZY" },
         };
         var body = new Dictionary<string, object?>
@@ -420,8 +424,22 @@ public sealed class MatrixClient
                 var type = ev.GetProperty("type").GetString();
                 var content = ev.GetProperty("content");
                 if (type == "m.room.encryption") room.Encrypted = true;
-                if (type == "m.room.create" && content.TryGetProperty("type", out var ct2)
-                    && ct2.GetString() == "m.space") room.IsSpace = true;
+                if (type == "m.room.create")
+                    room.IsSpace = content.TryGetProperty("type", out var ct2)
+                        && ct2.GetString() == "m.space";
+                if (type == "m.space.child"
+                    && ev.TryGetProperty("state_key", out var sk)
+                    && sk.GetString() is { Length: > 0 } childId)
+                {
+                    // Empty content (no via) = child removed.
+                    if (content.TryGetProperty("via", out var via)
+                        && via.ValueKind == JsonValueKind.Array
+                        && via.GetArrayLength() > 0)
+                        room.Children[childId] =
+                            content.TryGetProperty("order", out var ord)
+                                ? ord.GetString() ?? "" : "";
+                    else room.Children.Remove(childId);
+                }
                 if (type == "m.room.avatar" && content.TryGetProperty("url", out var u))
                     room.AvatarMxc = u.GetString() ?? "";
                 if (type == "m.room.topic" && content.TryGetProperty("topic", out var t))
@@ -498,6 +516,73 @@ public sealed class MatrixClient
         if (room.Timeline.Count > 0) room.LastTs = Math.Max(room.LastTs, room.Timeline[^1].Ts);
     }
 
+    // Space children via /hierarchy: sliding sync only returns the
+    // first 200 rooms by recency, so a space's rooms (and the space
+    // itself) may be missing locally. Populates name/avatar/topic/
+    // type for every room in the hierarchy and the space's direct
+    // children with their order hints.
+    public async Task<bool> LoadSpaceHierarchyAsync(MatrixRoom space,
+        CancellationToken ct = default)
+    {
+        string? from = null;
+        bool any = false;
+        for (int page = 0; page < 10; page++)
+        {
+            var path = $"/_matrix/client/v1/rooms/{Uri.EscapeDataString(space.Id)}/hierarchy"
+                + "?limit=100&max_depth=1"
+                + (from == null ? "" : $"&from={Uri.EscapeDataString(from)}");
+            var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+            if (!resp.IsSuccessStatusCode) return any;
+            var root = JsonDocument.Parse(
+                await resp.Content.ReadAsStringAsync(ct)).RootElement;
+            if (root.TryGetProperty("rooms", out var arr))
+                foreach (var item in arr.EnumerateArray())
+                {
+                    var id = item.TryGetProperty("room_id", out var rid)
+                        ? rid.GetString() : null;
+                    if (id == null) continue;
+                    if (!Rooms.TryGetValue(id, out var room))
+                        Rooms[id] = room = new MatrixRoom { Id = id };
+                    if (item.TryGetProperty("name", out var nm)
+                        && nm.GetString() is { Length: > 0 } name) room.Name = name;
+                    if (item.TryGetProperty("avatar_url", out var av)
+                        && av.GetString() is { Length: > 0 } avatar) room.AvatarMxc = avatar;
+                    if (item.TryGetProperty("topic", out var tp)
+                        && tp.GetString() is { } topic) room.Topic = topic;
+                    if (item.TryGetProperty("canonical_alias", out var al)
+                        && al.GetString() is { Length: > 0 } alias) room.Alias = alias;
+                    room.IsSpace = item.TryGetProperty("room_type", out var rt)
+                        && rt.GetString() == "m.space";
+                    if (string.IsNullOrEmpty(room.Name)) room.Name = id;
+                    if (id == space.Id
+                        && item.TryGetProperty("children_state", out var children))
+                        foreach (var child in children.EnumerateArray())
+                        {
+                            if (child.TryGetProperty("type", out var ctype)
+                                && ctype.GetString() != "m.space.child") continue;
+                            var childId = child.TryGetProperty("state_key", out var sk)
+                                ? sk.GetString() : null;
+                            var content = child.TryGetProperty("content", out var cc)
+                                ? cc : default;
+                            if (childId == null) continue;
+                            if (content.ValueKind == JsonValueKind.Object
+                                && content.TryGetProperty("via", out var via)
+                                && via.ValueKind == JsonValueKind.Array
+                                && via.GetArrayLength() > 0)
+                                space.Children[childId] =
+                                    content.TryGetProperty("order", out var ord)
+                                        ? ord.GetString() ?? "" : "";
+                            else space.Children.Remove(childId);
+                        }
+                    any = true;
+                }
+            from = root.TryGetProperty("next_batch", out var nb)
+                && nb.ValueKind == JsonValueKind.String ? nb.GetString() : null;
+            if (string.IsNullOrEmpty(from)) break;
+        }
+        return any;
+    }
+
     // Older history via /messages from the sliding-sync prev_batch.
     public async Task<int> LoadOlderAsync(MatrixRoom room, CancellationToken ct = default)
     {
@@ -538,26 +623,62 @@ public sealed class MatrixClient
         return room.Timeline.Any(e => e.Id == eventId);
     }
 
+    public sealed record Notification(MatrixRoom Room, MatrixEvent Event,
+        bool Read, long Ts);
+    public sealed record NotificationsPage(List<Notification> Items,
+        string? NextToken);
+
     // Server notifications (mentions/highlights), broader than the
-    // loaded timelines the inbox used to scan.
-    public async Task<List<(MatrixRoom Room, MatrixEvent Event)>> NotificationsAsync(
-        CancellationToken ct = default)
+    // loaded timelines the inbox used to scan. One page per call:
+    // pass the previous page's NextToken as `from` to load more.
+    // Throws on failure so the inbox can show an error banner over
+    // its local fallback instead of silently looking empty.
+    public async Task<NotificationsPage> NotificationsAsync(
+        string? from = null, CancellationToken ct = default)
     {
-        var hits = new List<(MatrixRoom, MatrixEvent)>();
-        var resp = await SendAsync(HttpMethod.Get,
-            "/_matrix/client/v3/notifications?limit=50&only=highlight", null, ct);
-        if (!resp.IsSuccessStatusCode) return hits;
-        var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
-        if (!root.TryGetProperty("notifications", out var arr)) return hits;
-        foreach (var n in arr.EnumerateArray())
+        var path = "/_matrix/client/v3/notifications?limit=50&only=highlight"
+            + (string.IsNullOrEmpty(from) ? ""
+                : $"&from={Uri.EscapeDataString(from)}");
+        var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
         {
-            var roomId = n.TryGetProperty("room_id", out var r) ? r.GetString() : null;
-            if (roomId == null || !n.TryGetProperty("event", out var ev)) continue;
-            if (!Rooms.TryGetValue(roomId, out var room))
-                Rooms[roomId] = room = new MatrixRoom { Id = roomId, Name = roomId };
-            if (ParseEvent(ev) is { } parsed) hits.Add((room, parsed));
+            string detail = text;
+            try
+            {
+                var err = JsonDocument.Parse(text).RootElement;
+                detail = err.TryGetProperty("error", out var m)
+                    ? m.GetString() ?? text : text;
+            }
+            catch { }
+            throw new InvalidOperationException(
+                $"notifications {resp.StatusCode}: {detail}");
         }
-        return hits;
+        var root = JsonDocument.Parse(text).RootElement;
+        var items = new List<Notification>();
+        if (root.TryGetProperty("notifications", out var arr))
+            foreach (var n in arr.EnumerateArray())
+            {
+                var roomId = n.TryGetProperty("room_id", out var r)
+                    ? r.GetString() : null;
+                if (roomId == null || !n.TryGetProperty("event", out var ev))
+                    continue;
+                if (!Rooms.TryGetValue(roomId, out var room))
+                    Rooms[roomId] = room = new MatrixRoom { Id = roomId, Name = roomId };
+                if (ParseEvent(ev) is not { } parsed) continue;
+                bool read = n.TryGetProperty("read", out var rd)
+                    && rd.ValueKind == JsonValueKind.True;
+                long ts = n.TryGetProperty("ts", out var t)
+                    && t.ValueKind == JsonValueKind.Number
+                    ? t.GetInt64() : parsed.Ts;
+                items.Add(new Notification(room, parsed, read, ts));
+            }
+        var next = root.TryGetProperty("next_token", out var nt)
+            && nt.ValueKind == JsonValueKind.String ? nt.GetString() : null;
+        // A token that repeats the one we just used would page
+        // forever; treat it as the end.
+        if (string.IsNullOrEmpty(next) || next == from) next = null;
+        return new NotificationsPage(items, next);
     }
 
     // Server-side search across joined rooms; loaded-only was too narrow.

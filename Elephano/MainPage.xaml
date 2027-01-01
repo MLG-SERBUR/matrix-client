@@ -19,10 +19,12 @@
     </Style>
   </Page.Resources>
   <Grid><Grid ColumnDefinitions="64,320,*,Auto">
-    <StackPanel x:Name="SpacesRail" Grid.Column="0" Background="#1B1426" Padding="10,14" Spacing="10"/>
+    <ScrollViewer Grid.Column="0" Background="#1B1426" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel x:Name="SpacesRail" Padding="10,14" Spacing="10"/>
+    </ScrollViewer>
     <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Background="#1E1729">
       <StackPanel Grid.Row="0" Padding="16,14,16,8" Spacing="10">
-        <TextBlock Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White"/>
+        <TextBlock x:Name="HomeTitle" Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis"/>
         <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms and messages" TextChanged="RoomSearch_TextChanged"/>
       </StackPanel>
       <StackPanel Grid.Row="1" Orientation="Horizontal" Padding="16,2,16,8" Spacing="8">
