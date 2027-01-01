@@ -430,6 +430,22 @@ class _ShellPageState extends State<ShellPage> {
   }
 
   Widget _event(MxRoom room, MxEvent e) {
+    if (e.isSystemEvent) {
+      final label = e.systemLabel;
+      if (label == null) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(children: [
+          const SizedBox(width: 50),
+          Icon(e.isCallMember ? Icons.call : Icons.info_outline,
+              size: 15, color: Colors.grey),
+          const SizedBox(width: 6),
+          Expanded(
+              child: Text(label,
+                  style: const TextStyle(color: Colors.grey, fontSize: 13))),
+        ]),
+      );
+    }
     final who = e.sender.startsWith('@')
         ? e.sender.substring(1).split(':').first
         : e.sender;
@@ -441,10 +457,8 @@ class _ShellPageState extends State<ShellPage> {
       body = '🔒 Encrypted message (decryption not yet supported)';
     } else if (e.type == 'm.room.message') {
       body = e.body;
-    } else if (e.type == 'm.reaction') {
-      return const SizedBox.shrink();
     } else {
-      body = e.type;
+      return const SizedBox.shrink();
     }
     final caption = e.caption;
     return Padding(
@@ -547,10 +561,14 @@ class _ShellPageState extends State<ShellPage> {
 
 class _MxImage extends StatefulWidget {
   const _MxImage(
-      {required this.client, required this.mxc, required this.event});
+      {required this.client,
+      required this.mxc,
+      required this.event,
+      this.displaySize});
   final MatrixClient client;
   final String mxc;
   final MxEvent event;
+  final (double, double)? displaySize;
   @override
   State<_MxImage> createState() => _MxImageState();
 }
@@ -565,23 +583,22 @@ class _MxImageState extends State<_MxImage> {
 
   @override
   Widget build(BuildContext context) {
-    final w = widget.event.mediaWidth ?? 4;
-    final h = widget.event.mediaHeight ?? 3;
-    final aspect = (w / h).clamp(0.5, 2.5);
+    final (dw, dh) = widget.displaySize ?? widget.event.posterDisplaySize;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 6),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(12),
         child: SizedBox(
-          width: 420,
-          child: AspectRatio(
-            aspectRatio: aspect,
+          width: dw,
+          height: dh,
+          child: ColoredBox(
+            color: const Color(0xFF232833),
             child: FutureBuilder<Uint8List>(
               future: _bytes,
               builder: (_, snap) {
                 if (snap.hasData) {
                   return Image.memory(snap.data!,
-                      fit: BoxFit.cover, cacheWidth: 840);
+                      fit: BoxFit.contain, cacheWidth: 840);
                 }
                 if (snap.hasError) {
                   return ColoredBox(
@@ -658,11 +675,15 @@ class _MxVideo extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         child: Stack(alignment: Alignment.center, children: [
           if (event.posterMxc != null)
-            _MxImage(client: client, mxc: event.posterMxc!, event: event)
+            _MxImage(
+                client: client,
+                mxc: event.posterMxc!,
+                event: event,
+                displaySize: event.posterDisplaySize)
           else
             Container(
-              width: 420,
-              height: 236,
+              width: event.posterDisplaySize.$1,
+              height: event.posterDisplaySize.$2,
               decoration: BoxDecoration(
                   color: const Color(0xFF232833),
                   borderRadius: BorderRadius.circular(12)),

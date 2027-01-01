@@ -17,10 +17,13 @@ import 'package:url_launcher/url_launcher.dart';
 // client never sends events; composer is disabled in the UI.
 
 class MxEvent {
-  MxEvent(this.id, this.type, this.sender, this.ts, this.content);
+  MxEvent(this.id, this.type, this.sender, this.ts, this.content,
+      {this.stateKey, this.prevContent = const {}});
   final String id, type, sender;
   final int ts;
   final Map<String, dynamic> content;
+  final String? stateKey;
+  final Map<String, dynamic> prevContent;
   String get body => (content['body'] ?? '') as String;
   String? get msgtype => content['msgtype'] as String?;
   String? get mxc => content['url'] as String?;
@@ -30,18 +33,99 @@ class MxEvent {
   String? get posterMxc => info['thumbnail_url'] as String?;
   int? get mediaWidth => (info['w'] as num?)?.toInt();
   int? get mediaHeight => (info['h'] as num?)?.toInt();
+  Map<String, dynamic> get thumbnailInfo =>
+      (info['thumbnail_info'] as Map?)?.cast<String, dynamic>() ?? {};
+  int? get posterWidth => (thumbnailInfo['w'] as num?)?.toInt() ?? mediaWidth;
+  int? get posterHeight => (thumbnailInfo['h'] as num?)?.toInt() ?? mediaHeight;
+
+  /// Poster box preserving aspect: fit within 420x320, never upscale
+  /// past intrinsic size (a 376x78 clip stays 376x78, not cropped
+  /// into a 420-wide banner).
+  (double, double) get posterDisplaySize {
+    final w = posterWidth, h = posterHeight;
+    if (w == null || h == null || w <= 0 || h <= 0) return (420, 236);
+    final scale = [420 / w, 320 / h, 1.0].reduce((a, b) => a < b ? a : b);
+    return (w * scale, h * scale);
+  }
+
+  static String _local(String mxid) =>
+      mxid.startsWith('@') ? mxid.substring(1).split(':').first : mxid;
+
+  bool get isCallMember =>
+      type == 'm.call.member' ||
+      type == 'org.matrix.msc3401.call.member' ||
+      type == 'm.rtc.member';
+
+  /// Human timeline line for state/system events, null = hide entirely.
+  /// Raw event types (m.room.member, call.member, ...) never render.
+  String? get systemLabel {
+    final who = _local(sender);
+    if (type == 'm.room.member') {
+      final membership = content['membership'] as String?;
+      final prevMembership = prevContent['membership'] as String?;
+      final name = (content['displayname'] as String?)?.trim();
+      final shown = (name != null && name.isNotEmpty) ? name : who;
+      if (membership == prevMembership && membership == 'join') {
+        final prevName = (prevContent['displayname'] as String?)?.trim();
+        if (name != prevName && name != null && name.isNotEmpty) {
+          return '$who changed their display name to $name';
+        }
+        if (content['avatar_url'] != prevContent['avatar_url']) {
+          return '$shown changed their avatar';
+        }
+        return null; // profile churn with no visible change
+      }
+      return switch (membership) {
+        'join' => '$shown joined the room',
+        'invite' => '$who invited ${_local(stateKey ?? '')} to the room',
+        'leave' => prevMembership == 'invite'
+            ? '${_local(stateKey ?? who)} declined the invite'
+            : '$shown left the room',
+        'ban' => '$who banned ${_local(stateKey ?? '')}',
+        'knock' => '$shown knocked',
+        _ => null,
+      };
+    }
+    if (isCallMember) {
+      final memberships = content['memberships'];
+      final active = memberships is List
+          ? memberships.isNotEmpty
+          : content.isNotEmpty &&
+              content['application'] != null &&
+              content['expires_ts'] != 0;
+      return active ? '$who joined the call' : '$who left the call';
+    }
+    if (stateKey != null) {
+      // Other state (name/topic/avatar/power levels/...): header and
+      // room list already reflect it; no raw type line in timeline.
+      return null;
+    }
+    return null;
+  }
+
+  bool get isSystemEvent =>
+      type != 'm.room.message' && type != 'm.room.encrypted';
   bool get isMedia =>
       msgtype == 'm.image' || msgtype == 'm.video' || msgtype == 'm.file';
 
   /// Caption text only: filename-as-body is not a caption.
   String? get caption {
     if (!isMedia) return body.isEmpty ? null : body;
-    if (body.isEmpty || body == filename) return null;
+    // Strip bridge/bot metadata lines, e.g.
+    // "* Direct URL: https://.../clip.mp4 (0:44, 2.504 MiB, 376x78)".
+    final cleaned = body
+        .split('\n')
+        .where((line) =>
+            !RegExp(r'^\s*\*?\s*Direct URL:\s*\S+', caseSensitive: false)
+                .hasMatch(line))
+        .join('\n')
+        .trim();
+    if (cleaned.isEmpty || cleaned == filename) return null;
     if (filename == null &&
-        RegExp(r'^[^\s/]+\.[A-Za-z0-9]{2,5}$').hasMatch(body)) {
+        RegExp(r'^[^\s/]+\.[A-Za-z0-9]{2,5}$').hasMatch(cleaned)) {
       return null;
     }
-    return body;
+    return cleaned;
   }
 
   bool mentions(String userId) {
@@ -58,6 +142,10 @@ class MxEvent {
         j['sender'] as String? ?? '',
         (j['origin_server_ts'] as num?)?.toInt() ?? 0,
         (j['content'] as Map?)?.cast<String, dynamic>() ?? {},
+        stateKey: j['state_key'] as String?,
+        prevContent: ((j['unsigned'] as Map?)?['prev_content'] as Map?)
+                ?.cast<String, dynamic>() ??
+            const {},
       );
 }
 
@@ -78,7 +166,7 @@ class MxRoom {
   String get preview {
     for (final e in events.reversed) {
       if (e.type == 'm.room.message') {
-        return '${_local(e.sender)}: ${e.body}';
+        return '${_local(e.sender)}: ${e.caption ?? e.filename ?? e.body}';
       }
       if (e.type == 'm.room.encrypted') return 'Encrypted message';
     }

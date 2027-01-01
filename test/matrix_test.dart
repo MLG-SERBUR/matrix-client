@@ -254,5 +254,91 @@ void mediaTests() {
     });
     expect(v.posterMxc, 'mxc://b/poster');
     expect(v.caption, isNull);
+    // Direct URL metadata is not a caption; real caption survives it.
+    expect(
+        ev({
+          'msgtype': 'm.video',
+          'body': '* Direct URL: https://mxc.example/clip.mp4 (0:44, 2.5 MiB)',
+          'filename': 'clip.mp4',
+          'url': 'mxc://b/v'
+        }).caption,
+        isNull);
+    expect(
+        ev({
+          'msgtype': 'm.image',
+          'body': 'look\nDirect URL: https://mxc.example/shot.png',
+          'filename': 'shot.png',
+          'url': 'mxc://b/1'
+        }).caption,
+        'look');
+  });
+
+  test('state events get human labels or hide, never raw type', () {
+    MxEvent ev(String type, Map<String, dynamic> content,
+            {String? stateKey, Map<String, dynamic>? prev}) =>
+        MxEvent.fromJson({
+          'event_id': r'$s',
+          'type': type,
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': 1,
+          'state_key': stateKey,
+          'content': content,
+          if (prev != null) 'unsigned': {'prev_content': prev},
+        });
+    expect(
+        ev('m.room.member', {'membership': 'join', 'displayname': 'Mina'},
+                stateKey: '@mina:matrix.org')
+            .systemLabel,
+        'Mina joined the room');
+    expect(
+        ev('m.room.member', {'membership': 'leave'},
+            stateKey: '@mina:matrix.org',
+            prev: {'membership': 'join'}).systemLabel,
+        'mina left the room');
+    expect(
+        ev('m.room.member', {'membership': 'join', 'displayname': 'Mina'},
+            stateKey: '@mina:matrix.org',
+            prev: {'membership': 'join', 'displayname': 'Mina'}).systemLabel,
+        isNull);
+    expect(
+        ev(
+                'org.matrix.msc3401.call.member',
+                {
+                  'memberships': [
+                    {'application': 'm.call'}
+                  ]
+                },
+                stateKey: '@mina:matrix.org')
+            .systemLabel,
+        'mina joined the call');
+    expect(
+        ev('org.matrix.msc3401.call.member', {'memberships': []},
+                stateKey: '@mina:matrix.org')
+            .systemLabel,
+        'mina left the call');
+    expect(
+        ev('m.room.topic', {'topic': 'x'}, stateKey: '').systemLabel, isNull);
+  });
+
+  test('video poster display size preserves aspect, no upscale/crop', () {
+    MxEvent v(Map<String, dynamic> info) => MxEvent.fromJson({
+          'event_id': r'$v',
+          'type': 'm.room.message',
+          'sender': '@a:b',
+          'origin_server_ts': 1,
+          'content': {'msgtype': 'm.video', 'body': 'c.mp4', 'info': info}
+        });
+    expect(v({'w': 376, 'h': 78}).posterDisplaySize, (376.0, 78.0));
+    expect(v({'w': 1920, 'h': 1080}).posterDisplaySize, (420.0, 236.25));
+    expect(v({'w': 720, 'h': 1280}).posterDisplaySize, (180.0, 320.0));
+    // thumbnail_info wins over video dims for the poster box
+    expect(
+        v({
+          'w': 1920,
+          'h': 1080,
+          'thumbnail_info': {'w': 320, 'h': 180}
+        }).posterDisplaySize,
+        (320.0, 180.0));
+    expect(v({}).posterDisplaySize, (420.0, 236.0));
   });
 }

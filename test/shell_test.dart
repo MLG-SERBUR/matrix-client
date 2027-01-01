@@ -200,4 +200,85 @@ void main() {
     expect(find.byTooltip('Media soak'), findsNothing);
     expect(find.byTooltip('Volume loopback'), findsNothing);
   });
+
+  testWidgets('state events human/hidden, direct-url caption hidden',
+      (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=');
+    final c = MatrixClient(mediaRequest: (uri, {required auth}) async => png)
+      ..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            {
+              'event_id': r'$j',
+              'type': 'm.room.member',
+              'sender': '@mina:matrix.org',
+              'state_key': '@mina:matrix.org',
+              'origin_server_ts': 1000,
+              'content': {'membership': 'join', 'displayname': 'Mina'}
+            },
+            {
+              'event_id': r'$c',
+              'type': 'org.matrix.msc3401.call.member',
+              'sender': '@mina:matrix.org',
+              'state_key': '@mina:matrix.org',
+              'origin_server_ts': 2000,
+              'content': {
+                'memberships': [
+                  {'application': 'm.call'}
+                ]
+              }
+            },
+            {
+              'event_id': r'$t',
+              'type': 'm.room.topic',
+              'sender': '@mina:matrix.org',
+              'state_key': '',
+              'origin_server_ts': 3000,
+              'content': {'topic': 'hidden state'}
+            },
+            {
+              'event_id': r'$v',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 4000,
+              'content': {
+                'msgtype': 'm.video',
+                'body': '* Direct URL: https://mxc.example/clip.mp4 (0:44)',
+                'filename': 'clip.mp4',
+                'url': 'mxc://kitty.haus/vid',
+                'info': {
+                  'thumbnail_url': 'mxc://kitty.haus/poster',
+                  'w': 376,
+                  'h': 78
+                }
+              }
+            },
+          ],
+        },
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Mina joined the room'), findsOneWidget);
+    expect(find.text('mina joined the call'), findsOneWidget);
+    expect(find.textContaining('m.room.member'), findsNothing);
+    expect(find.textContaining('call.member'), findsNothing);
+    expect(find.textContaining('Direct URL'), findsNothing);
+    // poster keeps intrinsic 376x78 box, not a cropped 420 banner
+    expect(t.getSize(find.byType(Image)), const Size(376, 78));
+  });
 }
