@@ -424,4 +424,168 @@ void main() {
     expect(find.text('context after'), findsOneWidget);
     expect(c.rooms['!b:matrix.org']!.events.length, 3);
   });
+
+  testWidgets('spaces: avatar, highlight, header, filter, nested, Home',
+      (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=');
+    final mediaSeen = <String>[];
+    final c = MatrixClient(mediaRequest: (uri, {required auth}) async {
+      mediaSeen.add('$uri auth=$auth');
+      return png;
+    })
+      ..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    Map<String, dynamic> spaceRoom(String name,
+            {String? avatar, List<String> children = const []}) =>
+        {
+          'name': name,
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              'content': {'type': 'm.space'}
+            },
+            if (avatar != null)
+              {
+                'type': 'm.room.avatar',
+                'state_key': '',
+                'content': {'url': avatar}
+              },
+            for (final id in children)
+              {
+                'type': 'm.space.child',
+                'state_key': id,
+                'content': {
+                  'via': ['matrix.org']
+                }
+              },
+          ],
+          'timeline': [],
+        };
+    Map<String, dynamic> chatRoom(String name, int ts) => {
+          'name': name,
+          'required_state': [
+            {'type': 'm.room.create', 'state_key': '', 'content': {}},
+            {
+              'type': 'm.room.member',
+              'state_key': '@mina:matrix.org',
+              'content': {
+                'membership': 'join',
+                'displayname': 'Mina',
+                'avatar_url': 'mxc://matrix.org/minaavatar'
+              }
+            },
+          ],
+          'timeline': [
+            {
+              'event_id': '\$m$ts',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': {'msgtype': 'm.text', 'body': 'hello $name'}
+            }
+          ],
+        };
+    c.applySync({
+      'rooms': {
+        '!root:matrix.org': spaceRoom('Root Space',
+            avatar: 'mxc://matrix.org/rootavatar',
+            children: ['!alpha:matrix.org', '!nested:matrix.org']),
+        '!nested:matrix.org':
+            spaceRoom('Nested Space', children: ['!beta:matrix.org']),
+        '!alpha:matrix.org': chatRoom('Alpha Room', 2000),
+        '!beta:matrix.org': chatRoom('Beta Room', 3000),
+        '!outside:matrix.org': chatRoom('Outside Room', 4000),
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.pump();
+
+    bool railSelected(String key) {
+      final container = t.widget<Container>(find
+          .descendant(
+              of: find.byKey(ValueKey(key)), matching: find.byType(Container))
+          .first);
+      final border = (container.decoration as BoxDecoration).border as Border;
+      return border.top.color == Colors.white;
+    }
+
+    // Home first: all rooms, Home highlighted, space avatar fetched
+    // as an authenticated thumbnail, nested space shows its initial.
+    expect(find.text('Home'), findsOneWidget);
+    expect(find.text('Outside Room'), findsWidgets);
+    expect(find.text('Alpha Room'), findsOneWidget);
+    expect(railSelected('space-home'), isTrue);
+    expect(railSelected('space-!root:matrix.org'), isFalse);
+    expect(
+        mediaSeen.any((u) =>
+            u.contains('/_matrix/client/v1/media/thumbnail/matrix.org/'
+                'rootavatar') &&
+            u.contains('width=96') &&
+            u.endsWith('auth=true')),
+        isTrue);
+    expect(
+        find.descendant(
+            of: find.byKey(const ValueKey('space-!nested:matrix.org')),
+            matching: find.text('N')),
+        findsOneWidget);
+    // Sender (user) avatar fetched the same authenticated way.
+    expect(mediaSeen.any((u) => u.contains('minaavatar')), isTrue);
+
+    // Pick Root: header names it, list = its rooms incl. nested
+    // subspace's, outside room gone, rail highlight moves.
+    await t.tap(find.byKey(const ValueKey('space-!root:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Root Space'), findsOneWidget);
+    expect(find.text('Alpha Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsOneWidget);
+    // Open room stays open (chat header) though filtered out of list.
+    expect(find.text('Outside Room'), findsOneWidget);
+    // Space avatar image is circular cover-crop, not stretched.
+    final avatarImg = t.widget<Image>(find
+        .descendant(
+            of: find.byKey(const ValueKey('space-!root:matrix.org')),
+            matching: find.byType(Image))
+        .first);
+    expect(avatarImg.fit, BoxFit.cover);
+    expect(avatarImg.width, avatarImg.height);
+    expect(railSelected('space-!root:matrix.org'), isTrue);
+    expect(railSelected('space-home'), isFalse);
+    expect(c.selectedSpaceId, '!root:matrix.org');
+    // Subspace is navigable from the room list too.
+    expect(find.byKey(const ValueKey('subspace-!nested:matrix.org')),
+        findsOneWidget);
+
+    await t.tap(find.byKey(const ValueKey('subspace-!nested:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Nested Space'), findsOneWidget);
+    expect(find.text('Beta Room'), findsOneWidget);
+    expect(find.text('Alpha Room'), findsNothing);
+    expect(railSelected('space-!nested:matrix.org'), isTrue);
+
+    // Home resets to all rooms; sending still disabled.
+    await t.tap(find.byKey(const ValueKey('space-home')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Home'), findsOneWidget);
+    expect(find.text('Outside Room'), findsWidgets);
+    expect(find.text('Alpha Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsOneWidget);
+    expect(railSelected('space-home'), isTrue);
+    expect(c.selectedSpaceId, isNull);
+    final composer = t.widget<TextField>(find.byType(TextField).last);
+    expect(composer.enabled, isFalse);
+  });
 }

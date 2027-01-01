@@ -161,13 +161,41 @@ class MxEvent {
       );
 }
 
+/// One `m.space.child` state event: state_key is the child room id,
+/// content carries `via` (servers to join through), optional
+/// `suggested` and `order`. Empty content means the child was removed.
+class MxSpaceChild {
+  const MxSpaceChild(this.id,
+      {this.via = const [], this.suggested = false, this.order});
+  final String id;
+  final List<String> via;
+  final bool suggested;
+  final String? order;
+}
+
 class MxRoom {
   MxRoom(this.id);
   final String id;
   String name = '';
   String? avatarMxc;
   String? topic;
+  String? alias;
   bool isSpace = false;
+
+  /// Seen in sliding sync. Hierarchy may add unjoined rooms; those
+  /// show inside their space, not Home (Elephano parity).
+  bool joined = true;
+
+  /// Member profile from `m.room.member` state, for sender avatars.
+  final memberAvatars = <String, String>{};
+  final memberNames = <String, String>{};
+
+  /// Direct children from `m.space.child` state, keyed by child id.
+  final spaceChildren = <String, MxSpaceChild>{};
+
+  /// A room carrying space children is a space even if its
+  /// `m.room.create` has not landed yet.
+  bool get isSpaceRoom => isSpace || spaceChildren.isNotEmpty;
   bool encrypted = false;
   int notificationCount = 0;
   int highlightCount = 0;
@@ -178,7 +206,9 @@ class MxRoom {
   String? prevBatch;
   final events = <MxEvent>[];
   final _ids = <String>{};
-  String get displayName => name.isEmpty ? id : name;
+  String get displayName =>
+      name.isNotEmpty ? name : (alias ?? id);
+  int get lastTs => events.isEmpty ? 0 : events.last.ts;
   String get preview {
     for (final e in events.reversed) {
       if (e.type == 'm.room.message') {
@@ -363,20 +393,86 @@ class MatrixClient {
   bool _running = false;
   bool autoSync = true;
   String? selectedRoomId;
+
+  /// Null = Home (all rooms). Set = room list filtered to this space.
+  String? selectedSpaceId;
   final changes = StreamController<void>.broadcast();
   String? lastError;
 
-  List<MxRoom> get roomList {
-    final list = rooms.values.where((r) => !r.isSpace).toList()
-      ..sort((a, b) {
-        final at = a.events.isEmpty ? 0 : a.events.last.ts;
-        final bt = b.events.isEmpty ? 0 : b.events.last.ts;
-        return bt.compareTo(at);
-      });
-    return list;
+  static int _byRecency(MxRoom a, MxRoom b) {
+    final byTs = b.lastTs.compareTo(a.lastTs);
+    return byTs != 0
+        ? byTs
+        : a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase());
   }
 
-  List<MxRoom> get spaces => rooms.values.where((r) => r.isSpace).toList();
+  /// Home: every joined non-space room, most recent first.
+  List<MxRoom> get roomList =>
+      rooms.values.where((r) => r.joined && !r.isSpaceRoom).toList()
+        ..sort(_byRecency);
+
+  /// Rail: every joined space, recency order (Elephano parity),
+  /// nested subspaces included flat.
+  List<MxRoom> get spaces =>
+      rooms.values.where((r) => r.joined && r.isSpaceRoom).toList()
+        ..sort(_byRecency);
+
+  /// Unread total under a space, for the rail badge.
+  int spaceUnread(String spaceId) => descendantRoomIds(spaceId).fold(
+      0, (sum, id) => sum + (rooms[id]?.notificationCount ?? 0));
+
+  /// Direct child spaces of [spaceId], in space order then name.
+  List<MxRoom> childSpacesOf(String spaceId) {
+    final parent = rooms[spaceId];
+    if (parent == null) return const [];
+    final children = parent.spaceChildren.values
+        .where((ch) => rooms[ch.id]?.isSpaceRoom ?? false)
+        .toList()
+      ..sort((a, b) {
+        final byRecency = _byRecency(rooms[a.id]!, rooms[b.id]!);
+        if (byRecency != 0) return byRecency;
+        // `order` hint sorts lexicographically; unordered after.
+        return (a.order ?? '~').compareTo(b.order ?? '~');
+      });
+    return [for (final ch in children) rooms[ch.id]!];
+  }
+
+  /// Every non-space room under [spaceId], recursing into nested
+  /// spaces. Suggested children count the same as any other joined
+  /// child; children we have not joined/loaded are skipped. Cycles
+  /// in the hierarchy cannot loop this.
+  Set<String> descendantRoomIds(String spaceId) {
+    final result = <String>{};
+    final visitedSpaces = <String>{};
+    final stack = [spaceId];
+    while (stack.isNotEmpty) {
+      final id = stack.removeLast();
+      if (!visitedSpaces.add(id)) continue;
+      final space = rooms[id];
+      if (space == null) continue;
+      for (final child in space.spaceChildren.values) {
+        final room = rooms[child.id];
+        if (room == null) continue;
+        if (room.isSpaceRoom) {
+          stack.add(child.id);
+        } else {
+          result.add(child.id);
+        }
+      }
+    }
+    return result;
+  }
+
+  /// Rooms to show for [spaceId] (null = Home = all rooms), most
+  /// recent first like [roomList].
+  List<MxRoom> roomsForSpace(String? spaceId) {
+    if (spaceId == null) return roomList;
+    final ids = descendantRoomIds(spaceId);
+    return rooms.values
+        .where((r) => ids.contains(r.id) && !r.isSpaceRoom)
+        .toList()
+      ..sort(_byRecency);
+  }
 
   Future<dynamic> _req(String method, Uri uri,
       {Object? json, Map<String, String>? form, bool auth = true}) async {
@@ -664,6 +760,8 @@ class MatrixClient {
     session = null;
     _mediaCache.clear();
     rooms.clear();
+    selectedRoomId = null;
+    selectedSpaceId = null;
     _pos = null;
     await _storage.delete(key: 'eleflant_session');
     changes.add(null);
@@ -675,39 +773,55 @@ class MatrixClient {
     ['m.room.topic', ''],
     ['m.room.create', ''],
     ['m.room.encryption', ''],
+    ['m.room.canonical_alias', ''],
     ['m.room.member', r'$LAZY'],
+    // Every space child, so the hierarchy can filter the room list.
+    // '*' = all state keys (each child room id is a state key).
+    ['m.space.child', '*'],
   ];
 
-  Map<String, dynamic> syncRequest() => {
-        'conn_id': 'eleflant',
-        'lists': {
-          'all': {
-            'ranges': [
-              [0, 199]
-            ],
-            'sort': ['by_recency', 'by_name'],
-            'timeline_limit': 20,
-            'required_state': _requiredState,
-          }
+  Map<String, dynamic> syncRequest() {
+    // Subscribe to the open room and the selected space: the space
+    // subscription delivers its m.space.child state even when the
+    // space falls outside the list range.
+    final subscriptions = <String, dynamic>{
+      if (selectedSpaceId != null)
+        selectedSpaceId!: {
+          'timeline_limit': 20,
+          'required_state': _requiredState,
         },
-        if (selectedRoomId != null)
-          'room_subscriptions': {
-            selectedRoomId: {
-              'timeline_limit': 50,
-              'required_state': _requiredState,
-            }
-          },
-        'extensions': {
-          'receipts': {'enabled': true},
+      if (selectedRoomId != null)
+        selectedRoomId!: {
+          'timeline_limit': 50,
+          'required_state': _requiredState,
         },
-      };
+    };
+    return {
+      'conn_id': 'eleflant',
+      'lists': {
+        'all': {
+          'ranges': [
+            [0, 199]
+          ],
+          'sort': ['by_recency', 'by_name'],
+          'timeline_limit': 20,
+          'required_state': _requiredState,
+        }
+      },
+      if (subscriptions.isNotEmpty) 'room_subscriptions': subscriptions,
+      'extensions': {
+        'receipts': {'enabled': true},
+      },
+    };
+  }
 
   void applySync(Map<String, dynamic> j) {
     _pos = j['pos'] as String? ?? _pos;
     final rawRooms = (j['rooms'] as Map?) ?? {};
     rawRooms.forEach((id, raw) {
       if (raw is! Map) return;
-      final r = rooms.putIfAbsent(id as String, () => MxRoom(id));
+      final r = rooms.putIfAbsent(id as String, () => MxRoom(id))
+        ..joined = true;
       final m = raw.cast<String, dynamic>();
       if (m['name'] is String) r.name = m['name'];
       if (m['avatar'] is String) r.avatarMxc = m['avatar'];
@@ -717,22 +831,18 @@ class MatrixClient {
           (m['highlight_count'] as num?)?.toInt() ?? r.highlightCount;
       if (m['prev_batch'] is String) r.prevBatch = m['prev_batch'];
       for (final s in (m['required_state'] as List?) ?? []) {
-        if (s is! Map) continue;
-        final c = (s['content'] as Map?) ?? {};
-        switch (s['type']) {
-          case 'm.room.name':
-            if (c['name'] is String) r.name = c['name'];
-          case 'm.room.avatar':
-            if (c['url'] is String) r.avatarMxc = c['url'];
-          case 'm.room.topic':
-            if (c['topic'] is String) r.topic = c['topic'];
-          case 'm.room.create':
-            r.isSpace = c['type'] == 'm.space';
-          case 'm.room.encryption':
-            r.encrypted = true;
+        if (s is Map) _applyState(r, s.cast<String, dynamic>());
+      }
+      final timeline = (m['timeline'] as List?) ?? [];
+      // State events in the timeline (a child added/removed, a
+      // rename, ...) update the room the same way required_state
+      // does, in timeline order so the latest wins.
+      for (final s in timeline) {
+        if (s is Map && s['state_key'] != null) {
+          _applyState(r, s.cast<String, dynamic>());
         }
       }
-      r.addEvents((m['timeline'] as List?) ?? []);
+      r.addEvents(timeline);
     });
     final receipts =
         ((j['extensions'] as Map?)?['receipts'] as Map?)?['rooms'] as Map?;
@@ -747,6 +857,112 @@ class MatrixClient {
       }
     });
     changes.add(null);
+  }
+
+  void _applyState(MxRoom r, Map<String, dynamic> s) {
+    final c = (s['content'] as Map?)?.cast<String, dynamic>() ?? {};
+    switch (s['type']) {
+      case 'm.room.name':
+        r.name = c['name'] as String? ?? '';
+      case 'm.room.avatar':
+        final url = c['url'] as String?;
+        r.avatarMxc = (url == null || url.isEmpty) ? null : url;
+      case 'm.room.topic':
+        r.topic = c['topic'] as String?;
+      case 'm.room.create':
+        r.isSpace = c['type'] == 'm.space';
+      case 'm.room.encryption':
+        r.encrypted = c['algorithm'] != null;
+      case 'm.room.canonical_alias':
+        r.alias = c['alias'] as String?;
+      case 'm.room.member':
+        final userId = s['state_key'] as String?;
+        if (userId == null || userId.isEmpty) return;
+        final avatar = c['avatar_url'] as String?;
+        if (avatar == null || avatar.isEmpty) {
+          r.memberAvatars.remove(userId);
+        } else {
+          r.memberAvatars[userId] = avatar;
+        }
+        final display = c['displayname'] as String?;
+        if (display == null || display.isEmpty) {
+          r.memberNames.remove(userId);
+        } else {
+          r.memberNames[userId] = display;
+        }
+      case 'm.space.child':
+        final childId = s['state_key'] as String?;
+        if (childId == null || childId.isEmpty) return;
+        final via = ((c['via'] as List?) ?? [])
+            .whereType<String>()
+            .where((v) => v.isNotEmpty)
+            .toList();
+        if (c.isEmpty || via.isEmpty) {
+          // Removed child (empty content) or unusable entry.
+          r.spaceChildren.remove(childId);
+        } else {
+          r.spaceChildren[childId] = MxSpaceChild(
+            childId,
+            via: via,
+            suggested: c['suggested'] == true,
+            order: c['order'] as String?,
+          );
+        }
+    }
+  }
+
+  /// Space children via /hierarchy (Elephano parity): sliding sync
+  /// only returns the first 200 rooms by recency, so a space's
+  /// rooms may be missing locally. Server recurses into subspaces;
+  /// populates name/avatar/topic/type and every space's direct
+  /// children (children_state). Unjoined rooms found here show
+  /// inside their space, not Home.
+  Future<bool> loadSpaceHierarchy(String spaceId) async {
+    final s = session!;
+    String? from;
+    var any = false;
+    for (var page = 0; page < 10; page++) {
+      final uri = Uri.parse(
+              '${s.baseUrl}/_matrix/client/v1/rooms/${Uri.encodeComponent(spaceId)}/hierarchy')
+          .replace(queryParameters: {
+        'limit': '100',
+        if (from != null) 'from': from,
+      });
+      final j = await _req('GET', uri) as Map<String, dynamic>;
+      for (final item in (j['rooms'] as List?) ?? []) {
+        if (item is! Map) continue;
+        final m = item.cast<String, dynamic>();
+        final id = m['room_id'] as String?;
+        if (id == null || id.isEmpty) continue;
+        final room = rooms.putIfAbsent(id, () => MxRoom(id)..joined = false);
+        if (m['name'] is String && (m['name'] as String).isNotEmpty) {
+          room.name = m['name'] as String;
+        }
+        if (m['avatar_url'] is String &&
+            (m['avatar_url'] as String).isNotEmpty) {
+          room.avatarMxc = m['avatar_url'] as String;
+        }
+        if (m['topic'] is String && (m['topic'] as String).isNotEmpty) {
+          room.topic = m['topic'] as String;
+        }
+        if (m['canonical_alias'] is String) {
+          room.alias = m['canonical_alias'] as String;
+        }
+        if (m['room_type'] is String) {
+          room.isSpace = m['room_type'] == 'm.space';
+        }
+        for (final child in (m['children_state'] as List?) ?? []) {
+          if (child is Map && child['type'] == 'm.space.child') {
+            _applyState(room, child.cast<String, dynamic>());
+          }
+        }
+        any = true;
+      }
+      from = j['next_batch'] as String?;
+      if (from == null || from.isEmpty) break;
+    }
+    if (any) changes.add(null);
+    return any;
   }
 
   Future<void> syncOnce({int timeoutMs = 0}) async {
@@ -941,13 +1157,19 @@ class MatrixClient {
   /// Authenticated thumbnail, then authenticated download (remote-media
   /// thumbnails often 404 while the file itself fetches), then legacy
   /// unauthenticated variants. Token only ever goes to our homeserver.
-  Future<Uint8List> fetchMedia(String mxc, {bool thumbnail = true}) {
-    final key = '$mxc|${thumbnail ? 'thumb' : 'full'}';
+  Future<Uint8List> fetchMedia(String mxc,
+      {bool thumbnail = true, int width = 800, int height = 600}) {
+    final key = '$mxc|${thumbnail ? 'thumb${width}x$height' : 'full'}';
     return _mediaCache.putIfAbsent(key, () async {
       final attempts = <(Uri, bool)>[
-        if (thumbnail) (mediaUri(mxc)!, true),
+        if (thumbnail) (mediaUri(mxc, width: width, height: height)!, true),
         (mediaUri(mxc, thumbnail: false)!, true),
-        if (thumbnail) (mediaUri(mxc, authenticated: false)!, false),
+        if (thumbnail)
+          (
+            mediaUri(mxc,
+                authenticated: false, width: width, height: height)!,
+            false
+          ),
         (mediaUri(mxc, thumbnail: false, authenticated: false)!, false),
       ];
       Object? last;

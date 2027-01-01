@@ -58,6 +58,8 @@ void main() {
   mediaTests();
   notificationsTests();
   parityTests();
+  spaceTests();
+  hierarchyTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -621,5 +623,231 @@ void parityTests() {
         userId: '@me:matrix.org');
     final page = await c.fetchNotifications(from: 'same');
     expect(page.nextToken, isNull);
+  });
+}
+
+void spaceTests() {
+  Map<String, dynamic> room(String name,
+          {bool space = false,
+          String? avatar,
+          List<Map<String, dynamic>> children = const [],
+          int ts = 0}) =>
+      {
+        'name': name,
+        'required_state': [
+          {
+            'type': 'm.room.create',
+            'state_key': '',
+            'content': {if (space) 'type': 'm.space'}
+          },
+          if (avatar != null)
+            {
+              'type': 'm.room.avatar',
+              'state_key': '',
+              'content': {'url': avatar}
+            },
+          ...children,
+        ],
+        'timeline': [
+          if (ts > 0)
+            {
+              'event_id': '\$m$name',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': {'msgtype': 'm.text', 'body': 'hi from $name'}
+            }
+        ],
+      };
+  Map<String, dynamic> child(String id,
+          {bool suggested = false, String? order}) =>
+      {
+        'type': 'm.space.child',
+        'state_key': id,
+        'content': {
+          'via': ['matrix.org'],
+          if (suggested) 'suggested': true,
+          if (order != null) 'order': order,
+        }
+      };
+
+  MatrixClient hierarchy() {
+    final c = MatrixClient();
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'rooms': {
+        '!root:matrix.org': room('Root Space',
+            space: true, ts: 1500,
+            avatar: 'mxc://matrix.org/rootavatar',
+            children: [
+              child('!alpha:matrix.org', suggested: true, order: 'a'),
+              child('!nested:matrix.org'),
+              child('!gone:matrix.org'), // not joined/loaded: skipped
+            ]),
+        '!nested:matrix.org': room('Nested Space',
+            space: true, ts: 2500, children: [child('!beta:matrix.org')]),
+        '!alpha:matrix.org': room('Alpha Room', ts: 2000),
+        '!beta:matrix.org': room('Beta Room', ts: 3000),
+        '!outside:matrix.org': room('Outside Room', ts: 4000),
+      },
+    });
+    return c;
+  }
+
+  test('space hierarchy: children parsed, recursive filter, Home = all', () {
+    final c = hierarchy();
+    final root = c.rooms['!root:matrix.org']!;
+    expect(root.isSpaceRoom, isTrue);
+    expect(root.avatarMxc, 'mxc://matrix.org/rootavatar');
+    final alpha = root.spaceChildren['!alpha:matrix.org']!;
+    expect(alpha.via, ['matrix.org']);
+    expect(alpha.suggested, isTrue);
+    expect(alpha.order, 'a');
+
+    // Root includes direct + nested-subspace rooms, not outside.
+    expect(c.roomsForSpace('!root:matrix.org').map((r) => r.displayName),
+        ['Beta Room', 'Alpha Room']);
+    expect(c.roomsForSpace('!nested:matrix.org').map((r) => r.displayName),
+        ['Beta Room']);
+    expect(c.roomsForSpace(null).map((r) => r.displayName),
+        ['Outside Room', 'Beta Room', 'Alpha Room']);
+    expect(c.childSpacesOf('!root:matrix.org').single.displayName,
+        'Nested Space');
+    // Rail: every joined space flat, recency order.
+    expect(c.spaces.map((r) => r.displayName),
+        ['Nested Space', 'Root Space']);
+    c.rooms['!alpha:matrix.org']!.notificationCount = 3;
+    c.rooms['!beta:matrix.org']!.notificationCount = 2;
+    expect(c.spaceUnread('!root:matrix.org'), 5);
+  });
+
+  test('sync request asks m.space.child in list + space subscription', () {
+    final c = hierarchy()
+      ..selectedSpaceId = '!root:matrix.org'
+      ..selectedRoomId = '!alpha:matrix.org';
+    final req = c.syncRequest();
+    final listState =
+        ((req['lists'] as Map)['all'] as Map)['required_state'] as List;
+    expect(listState, contains(equals(['m.space.child', '*'])));
+    final subs = req['room_subscriptions'] as Map;
+    expect(subs.keys, containsAll(['!root:matrix.org', '!alpha:matrix.org']));
+    expect((subs['!root:matrix.org'] as Map)['required_state'],
+        contains(equals(['m.space.child', '*'])));
+  });
+
+  test('child removal and hierarchy cycles', () {
+    final c = hierarchy();
+    // Empty content removes the child; a cycle back to root must
+    // not loop the recursive filter.
+    c.applySync({
+      'rooms': {
+        '!root:matrix.org': {
+          'required_state': [
+            {'type': 'm.space.child', 'state_key': '!alpha:matrix.org', 'content': {}}
+          ]
+        },
+        '!nested:matrix.org': {
+          'timeline': [
+            {
+              'event_id': r'$cycle',
+              'type': 'm.space.child',
+              'state_key': '!root:matrix.org',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 5000,
+              'content': {
+                'via': ['matrix.org']
+              }
+            }
+          ]
+        },
+      },
+    });
+    expect(c.roomsForSpace('!root:matrix.org').map((r) => r.displayName),
+        ['Beta Room']);
+  });
+}
+
+void hierarchyTests() {
+  test('hierarchy load: unjoined child in space not Home, member avatar',
+      () async {
+    final seen = <String>[];
+    final c = MatrixClient(request: (method, uri,
+        {json, form, auth = true}) async {
+      seen.add('$method $uri');
+      return {
+        'rooms': [
+          {
+            'room_id': '!root:matrix.org',
+            'name': 'Root Space',
+            'room_type': 'm.space',
+            'children_state': [
+              {
+                'type': 'm.space.child',
+                'state_key': '!secret:matrix.org',
+                'content': {
+                  'via': ['matrix.org'],
+                  'suggested': true
+                }
+              }
+            ],
+          },
+          {
+            'room_id': '!secret:matrix.org',
+            'name': 'Secret Room',
+            'avatar_url': 'mxc://matrix.org/secret',
+            'canonical_alias': '#secret:matrix.org',
+          },
+        ],
+      };
+    });
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'rooms': {
+        '!root:matrix.org': {
+          'name': 'Root Space',
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              'content': {'type': 'm.space'}
+            },
+            {
+              'type': 'm.room.member',
+              'state_key': '@mina:matrix.org',
+              'content': {
+                'membership': 'join',
+                'displayname': 'Mina',
+                'avatar_url': 'mxc://matrix.org/mina'
+              }
+            },
+          ],
+          'timeline': [],
+        },
+      },
+    });
+    expect(await c.loadSpaceHierarchy('!root:matrix.org'), isTrue);
+    expect(seen.single,
+        contains('/_matrix/client/v1/rooms/!root%3Amatrix.org/hierarchy'));
+    expect(seen.single, contains('limit=100'));
+    // Unjoined hierarchy room: inside its space, not Home, not rail.
+    expect(c.roomsForSpace('!root:matrix.org').single.displayName,
+        'Secret Room');
+    expect(c.roomsForSpace(null), isEmpty);
+    expect(c.spaces.single.displayName, 'Root Space');
+    expect(c.rooms['!secret:matrix.org']!.alias, '#secret:matrix.org');
+    expect(c.rooms['!secret:matrix.org']!.avatarMxc,
+        'mxc://matrix.org/secret');
+    final root = c.rooms['!root:matrix.org']!;
+    expect(root.memberAvatars['@mina:matrix.org'], 'mxc://matrix.org/mina');
+    expect(root.memberNames['@mina:matrix.org'], 'Mina');
+    expect(root.spaceChildren['!secret:matrix.org']!.suggested, isTrue);
   });
 }
