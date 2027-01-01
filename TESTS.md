@@ -105,3 +105,10 @@ build ready; automated rows run in CI on every push.
 | 51 | State events human/hidden | Open a room with joins/leaves/invites and call join/leave events | Compact human lines ("X joined the room/call"); no raw `m.room.member`/`call.member`/other state event types in timeline | A+M | both |
 | 52 | Video poster size/crop | Open videos: wide, portrait, and small/wide-aspect (e.g. 376x78) | Poster preserves aspect within a sane box, never upscaled or cover-cropped into a banner; play affordance visible | A+M | both |
 | 53 | Direct URL caption metadata | Open bridged media whose body is or contains `Direct URL: https://...` metadata | Metadata line hidden; real caption text (if any) still shows; filename-as-body still hidden | A+M | both |
+| 54 | Session restore | Sign in, close, reopen twice | Session restores both times; stored session JSON non-empty (serializer must include all session fields) | A+M | both |
+| 55 | Room switch lands bottom | Click a different room with long history | Timeline at true bottom, latest message visible, no mid-history landing | M | both |
+| 56 | Load older pagination | Scroll timeline to top repeatedly | Older pages load each time; scroll anchor stays on the same message, no jump to bottom/top | M | both |
+| 57 | Inbox beyond loaded | Mention exists outside loaded timelines | Inbox includes server notifications/mentions; click jumps to event and highlights it | M | both |
+| 58 | Search jump highlight | Search a term only in unloaded history, click result | Server search finds it; jump lands on the event with a visible highlight | M | both |
+| 59 | Sync status not stuck | Sign in and wait | Status moves syncing… → synced with time; errors replace it, never stuck on syncing | M | both |
+| 60 | Video controls visible/size | Play wide and portrait videos | Player box sane fixed size, seek/volume/fullscreen controls visible and usable | M | both |
