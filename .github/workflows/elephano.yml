@@ -1,0 +1,48 @@
+name: elephano
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Elephano/**'
+      - '.github/workflows/elephano.yml'
+jobs:
+  elephano-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish Elephano Windows head (self-contained)
+        run: dotnet publish Elephano/Elephano.csproj -c Release -f net10.0-windows10.0.26100 -r win-x64 --self-contained true -p:TargetFrameworks=net10.0-windows10.0.26100 -p:WindowsAppSDKSelfContained=true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elephano-windows
+          path: Elephano/bin/Release/net10.0-windows10.0.26100/win-x64/publish/
+  elephano-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android workload
+        run: dotnet workload install android
+      - name: Build Elephano Android APK
+        run: dotnet publish Elephano/Elephano.csproj -c Release -f net10.0-android -p:TargetFrameworks=net10.0-android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elephano-android
+          path: Elephano/bin/Release/net10.0-android/*.apk
+      - name: Publish Elephano Android APK (arm32 only)
+        run: |
+          sed -i 's|android-arm;android-arm64;android-x64|android-arm|' Elephano/Elephano.csproj
+          dotnet publish Elephano/Elephano.csproj -c Release -f net10.0-android -p:TargetFrameworks=net10.0-android -o arm32-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: elephano-android-arm32
+          path: arm32-out/*.apk
