@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'loopback_page.dart';
+import 'shell.dart';
 import 'soak_page.dart';
 
 // Eleflant slice: 10k rich variable-height timeline rows.
@@ -28,7 +29,7 @@ class EleflantApp extends StatelessWidget {
         theme: ThemeData.dark(useMaterial3: true),
         home: soakDir != null
             ? SoakPage(argDir: soakDir!.isEmpty ? null : soakDir)
-            : const TimelinePage(),
+            : const ShellPage(),
       );
 }
 
