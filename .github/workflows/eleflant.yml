@@ -4,9 +4,9 @@ name: eleflant
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "lib/**"
-      - ".github/workflows/eleflant.yml"
+    branches: [flutter]
+permissions:
+  contents: write
 
 jobs:
   test:
@@ -76,3 +76,20 @@ jobs:
         with:
           name: eleflant-android
           path: build/app/outputs/flutter-apk/*.apk
+
+  release:
+    needs: [test, windows, android]
+    if: github.ref == 'refs/heads/flutter'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: eleflant-windows, path: win}
+      - uses: actions/download-artifact@v4
+        with: {name: eleflant-android, path: apk}
+      - name: Package + rolling release
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          cd win && zip -qr ../eleflant-windows.zip . && cd ..
+          cp apk/app-release.apk eleflant-android.apk || cp apk/*.apk eleflant-android.apk
+          gh release delete eleflant-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create eleflant-latest eleflant-windows.zip eleflant-android.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Download Eleflant" --notes "Rolling build from flutter branch ($GITHUB_SHA). Windows: unzip, run eleflant.exe. Android: install eleflant-android.apk (arm64 primary). Sending is disabled in current test builds."
