@@ -13,6 +13,29 @@ build ready; automated rows run in CI on every push.
   marked (temporary) flip when sending is enabled; the requirement
   itself is in [REQUIREMENTS.md](REQUIREMENTS.md).
 
+## Framework-agnostic acceptance
+
+This file is the acceptance checklist for any implementation,
+including a future framework branch that does not exist yet. It
+describes behaviour only, never a framework's widgets or APIs.
+
+- `both` means every implementation branch, present and future,
+  must pass the row independently on Windows and on Android
+  (arm64 primary; armeabi secondary) unless the row says otherwise.
+- A new framework starts by running this whole file. Passing is
+  evidence, not code inspection: record branch, commit, build,
+  platform/device, account scale (rooms/media), date, and
+  pass/fail per row. Manual rows need a person or computer-control
+  session on the real build; automated rows must assert the
+  behaviour, not only that a mock was called (calls volume and
+  media playback need acoustic/visual proof, rows 47 and 34).
+- Rows marked (future) apply as soon as that feature is enabled;
+  until then they are the acceptance bar, not a pass.
+- Never delete a row to make a build pass. If behaviour
+  intentionally changes, amend the row and note what superseded it.
+- A bug found while running these rows gets its own new row before
+  or with its fix.
+
 ## Sign-in
 
 | # | Test | Steps | Expected | Type | Branch |
@@ -47,7 +70,7 @@ build ready; automated rows run in CI on every push.
 | 18 | Trackpad scroll | Two-finger scroll | Natural, immediate, proportional movement | M | both |
 | 19 | Scrollbar | Drag the timeline scrollbar | Timeline follows; scrollbar visible while scrolling | A+M | both |
 | 20 | Keyboard scroll | Click timeline, PageUp/PageDown/Home/End | View moves by page / to start / to end | A+M | both |
-| 21 | Per-room scroll position | Scroll up in room A, switch to B, back to A | A is where it was left | A+M | both |
+| 21 | Per-room scroll position | Scroll up in room A, switch to B, back to A in the same session | A is where it was left, unless new unread arrived, in which case row 27 applies; first entry to a room lands at bottom (row 55) | A+M | both |
 | 22 | Stick to bottom, new message | Sit at bottom; a new message arrives | View stays pinned to the new bottom | A+M | both |
 | 23 | Stick to bottom, reply | Sit at bottom; a reply with quote arrives | View scrolls fully to the end, not just to the reply quote | A+M | both |
 | 24 | Stick to bottom, media | Sit at bottom; image/video arrives and loads | View stays pinned after media layout, no jump | A+M | both |
@@ -55,7 +78,7 @@ build ready; automated rows run in CI on every push.
 | 26 | Scroll-to-bottom button | Scroll up, click the button | Lands exactly at the latest message | A+M | both |
 | 27 | Jump to unread | Open a room with unread messages, use jump-to-unread | Lands at unread divider/read marker | A+M | both |
 | 28 | No whole-page flicker | Watch timeline and room list while messages arrive | Only changed rows update; no full-view refresh/flicker per message | M | both |
-| 29 | Load older history | Scroll to top of a room | Older messages load; position does not jump | A+M | both |
+| 29 | Load older history | Scroll to top of a room | Older messages load; position does not jump (detail: row 56) | A+M | both |
 
 ## Inbox
 
@@ -98,13 +121,27 @@ build ready; automated rows run in CI on every push.
 | 44 | Rolling release updates | Push to `flutter` / `uno` | That branch's `*-latest` release is recreated with the new build | A | both |
 | 45 | Standalone Windows build | Unzip release on a clean machine profile, run | Launches with no runtime installs | M | both |
 | 46 | Android arm64 build | Install APK on arm64 device | Installs and launches; armeabi is secondary only | M | both |
+## Calls and platform
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
 | 47 | Per-track volume clamp + acoustic | In a call, set a participant and a screenshare track to 0/50/100/150/200% and beyond | Gain clamps at the defined maximum, true zero mutes, boost is audible without clipping; settings persist | M | both |
 | 48 | GPU loss / sleep-wake | Sleep, wake, and alt-tab the Windows app during use | Rendering recovers, no blank window, scroll and session intact | M | both |
 | 49 | Screenshare stereo audio | Share a stereo source; listen on another client | Stereo, full-range, no voice processing, per-track volume applies | M | both |
 | 50 | MatrixRTC interop join | Join an Element Call room from each app | Membership, media keys, participants, and hang-up behave; no ghost after leave | M | both |
+
+## Timeline and media regressions
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
 | 51 | State events human/hidden | Open a room with joins/leaves/invites and call join/leave events | Compact human lines ("X joined the room/call"); no raw `m.room.member`/`call.member`/other state event types in timeline | A+M | both |
 | 52 | Video poster size/crop | Open videos: wide, portrait, and small/wide-aspect (e.g. 376x78) | Poster preserves aspect within a sane box, never upscaled or cover-cropped into a banner; play affordance visible | A+M | both |
 | 53 | Direct URL caption metadata | Open bridged media whose body is or contains `Direct URL: https://...` metadata | Metadata line hidden; real caption text (if any) still shows; filename-as-body still hidden | A+M | both |
+
+## Session and navigation regressions
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
 | 54 | Session restore | Sign in, close, reopen twice | Session restores both times; stored session JSON non-empty (serializer must include all session fields) | A+M | both |
 | 55 | Room switch lands bottom | Click a different room with long history | Timeline at true bottom, latest message visible, no mid-history landing | M | both |
 | 56 | Load older pagination | Scroll timeline to top repeatedly | Older pages load each time; scroll anchor stays on the same message, no jump to bottom/top | M | both |
@@ -112,3 +149,30 @@ build ready; automated rows run in CI on every push.
 | 58 | Search jump highlight | Search a term only in unloaded history, click result | Server search finds it; jump lands on the event with a visible highlight | M | both |
 | 59 | Sync status not stuck | Sign in and wait | Status moves syncing… → synced with time; errors replace it, never stuck on syncing | M | both |
 | 60 | Video controls visible/size | Play wide and portrait videos | Player box sane fixed size, seek/volume/fullscreen controls visible and usable | M | both |
+
+## Audit additions (2027-01-01)
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 61 | Downloads at top of README | Open the repo README | Download section with both latest-release links is the first section under the title | A | master |
+| 62 | Alt-tab no flicker | Alt-tab away and back repeatedly, incl. during video playback | No whole-page redraw/flicker; room, scroll position, and playback state preserved | M | both |
+| 63 | No-change sync no redraw | Sit in a quiet room through several sync heartbeats | Nothing redraws; scroll, selection, and hover state untouched | M | both |
+| 64 | Token storage and refresh | Sign in, inspect storage location, let access token expire | Token in OS secure storage (never plaintext file/log); refresh renews silently; failed refresh explains and returns to sign-in without losing local data | A+M | both |
+| 65 | Android sign-in both methods | On arm64 Android, sign in by password, log out, sign in by SSO | Both work; SSO callback returns to the app; session restores after force-stop | M | both |
+| 66 | Network drop and reconnect | Kill network mid-sync, send from another client, restore network | App shows offline honestly, reconnects itself, no duplicated/missing/out-of-order messages, no phantom unread | M | both |
+| 67 | Replies and reactions render | Open messages with reply quotes and reactions | Quote shows original sender/text and jumps on click; reactions show counts and who reacted | A+M | both |
+| 68 | Room name/avatar fallback | Open unnamed, DM, and encrypted rooms | Human name/avatar or sensible fallback; raw room ID never the primary label | A+M | both |
+| 69 | Authenticated media safety | Load media from own and federated servers; expire token | Token sent only to own homeserver; authenticated endpoint fallback works; 401 refreshes once, then honest error with retry | A+M | both |
+| 70 | Media open/save | Click image, GIF, and file messages | Image opens full-size uncropped with save-original; GIF animates; file downloads with progress and real filename | M | both |
+| 71 | Sending truthful states (future) | Enable sending; send text on good and broken network | Pending → sent, or failed with real error and retry; never duplicated, missing, or wrong-room (flips row 37) | A+M | both |
+| 72 | Atomic reply+media+caption (future) | Reply with attachment, caption text, and a mention in one action | One message carrying all four; mention pings; never silently becomes a non-reply | A+M | both |
+| 73 | Multi-upload album (future) | Attach many files, reorder/remove, add shared and per-file text, send | One album presentation; all files and text arrive; cancel/retry makes no duplicates | A+M | both |
+| 74 | Edit/redact/react/drafts (future) | Edit, redact, react; type a draft, switch rooms, return | All apply truthfully with history; draft survives room switching | A+M | both |
+| 75 | E2EE verify and decrypt (future) | Verify session, restore key backup, open encrypted history | First-try guided flow decrypts; failure never hard-blocks unencrypted rooms (supersedes row 41 placeholder) | M | both |
+| 76 | Calls multiview, non-modal (future) | Join call with several cameras and screenshares; keep chatting | All tiles visible at once with stable layout; chat and other rooms usable; joining never pings whole room; selective invite works | M | both |
+| 77 | Performance gate, large account | Busy account: cold start, room switches, fast scroll in media-heavy room, 30+ min soak | Meets BENCHMARKS.md bars for the branch; memory plateaus, no scroll jank or anchor drift; numbers recorded with build/device | M | both |
+| 78 | Hostile content | Open rooms with huge images, malformed markdown/HTML, long words, spoofed links | No crash/freeze/layout breakage; links show real destination before opening | A+M | both |
+| 79 | Search filters and coverage | Search with sender/room/date/has-media filters, literal URL and stop-words | Filters apply; coverage limits stated honestly; encrypted rooms searched locally when E2EE lands | A+M | both |
+| 80 | Jump back navigation | Jump from inbox/search/pin, then go back | Returns to the exact prior room and scroll position | A+M | both |
+| 81 | Notifications dedupe (future) | Receive mentions while app open, backgrounded, and closed (when push lands) | Each notification once, click jumps to event; invites stay in room list | M | both |
+| 82 | Update preserves everything | Sign in, set preferences/drafts, install newer build over it | Session, settings, drafts, and local history all survive (extends row 8) | M | both |
