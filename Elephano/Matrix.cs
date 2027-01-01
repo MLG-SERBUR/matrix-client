@@ -501,7 +501,8 @@ public sealed class MatrixClient
                 reactionKey = rel.TryGetProperty("key", out var k) ? k.GetString() : null;
             }
         }
-        else if (type == "m.room.encrypted") body = "[encrypted message]";
+        else if (type == "m.room.encrypted")
+            body = "🔒 Encrypted message (decryption not yet supported)";
         else return null;
         return new MatrixEvent(ev.GetProperty("event_id").GetString()!,
             ev.GetProperty("sender").GetString()!, type, body, mxc,
@@ -629,19 +630,22 @@ public sealed class MatrixClient
     }
 
     public sealed record Notification(MatrixRoom Room, MatrixEvent Event,
-        bool Read, long Ts);
+        bool Read, long Ts, bool Highlight = false);
     public sealed record NotificationsPage(List<Notification> Items,
         string? NextToken);
 
-    // Server notifications (mentions/highlights), broader than the
-    // loaded timelines the inbox used to scan. One page per call:
-    // pass the previous page's NextToken as `from` to load more.
-    // Throws on failure so the inbox can show an error banner over
-    // its local fallback instead of silently looking empty.
+    // Server notifications, Cinny-style unified inbox: All
+    // (no `only`, every push-rule notification) or Highlights
+    // (only=highlight, mentions). One page per call: pass the
+    // previous page's NextToken as `from` to load more. Throws
+    // on failure so the inbox can show an error banner over its
+    // local fallback instead of silently looking empty.
     public async Task<NotificationsPage> NotificationsAsync(
-        string? from = null, CancellationToken ct = default)
+        bool onlyHighlight, string? from = null,
+        CancellationToken ct = default)
     {
-        var path = "/_matrix/client/v3/notifications?limit=50&only=highlight"
+        var path = "/_matrix/client/v3/notifications?limit=50"
+            + (onlyHighlight ? "&only=highlight" : "")
             + (string.IsNullOrEmpty(from) ? ""
                 : $"&from={Uri.EscapeDataString(from)}");
         var resp = await SendAsync(HttpMethod.Get, path, null, ct);
@@ -676,7 +680,17 @@ public sealed class MatrixClient
                 long ts = n.TryGetProperty("ts", out var t)
                     && t.ValueKind == JsonValueKind.Number
                     ? t.GetInt64() : parsed.Ts;
-                items.Add(new Notification(room, parsed, read, ts));
+                // Highlight = push actions set the highlight tweak.
+                bool highlight = n.TryGetProperty("actions", out var acts)
+                    && acts.ValueKind == JsonValueKind.Array
+                    && acts.EnumerateArray().Any(a =>
+                        a.ValueKind == JsonValueKind.Object
+                        && a.TryGetProperty("set_tweak", out var tw)
+                        && tw.GetString() == "highlight"
+                        && !(a.TryGetProperty("value", out var v)
+                            && v.ValueKind == JsonValueKind.False));
+                items.Add(new Notification(room, parsed, read, ts,
+                    highlight || onlyHighlight));
             }
         var next = root.TryGetProperty("next_token", out var nt)
             && nt.ValueKind == JsonValueKind.String ? nt.GetString() : null;

@@ -25,3 +25,6 @@
 | Inbox error | Open Inbox while server notifications endpoint fails | Red error banner, local loaded-room mentions still listed, shown items not lost |
 | Inbox refresh | Click Refresh; fail a Load more then retry | Refresh re-fetches first page merged without duplicates; failed Load more keeps token so retry loads same page |
 | Inbox jump | Click a notification; click one whose event the server cannot return | Success jumps + highlights + status names room; failure banners in reopened Inbox with reason |
+| Inbox All/Highlights | Toggle All ↔ Highlights | All = every notification (no only param), Highlights = mentions only; each mode keeps its own pages/token, switching back is instant |
+| Inbox this room | Toggle "This room" chip | Only current room's notifications shown, counts follow filter, Load more still pages older server notifications |
+| Parity polish | Room list/header/timeline/composer/login | Circular avatars everywhere, red badge on highlight, bold unread names, header avatar + 🔒 Encrypted label, red Unread divider, file tile, image retry, jump-bottom only when scrolled up, lock composer pill, Enter signs in |
