@@ -177,3 +177,16 @@ describes behaviour only, never a framework's widgets or APIs.
 | 81 | Notifications dedupe (future) | Receive mentions while app open, backgrounded, and closed (when push lands) | Each notification once, click jumps to event; invites stay in room list | M | both |
 | 82 | Update preserves everything | Sign in, set preferences/drafts, install newer build over it | Session, settings, drafts, and local history all survive (extends row 8) | M | both |
 | 83 | Inbox notifications API merge | Mentions/replies exist beyond loaded timelines, incl. in an encrypted room; open inbox, page older, click entries | Inbox merges `GET /_matrix/client/v3/notifications` (`only=highlight`, paginated by `next_token`) with locally evaluated sync mentions/replies, deduplicated by event ID — each entry once, newest first; encrypted-room mentions the server cannot evaluate still appear from local decrypted evaluation (Cinny pattern: local push-rule evaluation, not server endpoint alone); click jumps to the exact event highlighted (extends rows 30, 31, 57, 81) | A+M | both |
+
+## Spaces regressions
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 84 | Space avatars | Open an account with several spaces that have avatars | Each space shows its own avatar in the spaces rail/list, never blank, broken, or another space's image; an avatar change appears without restart | A+M | both |
+| 85 | Selected space highlight/title | Click a space, then a different space | Only the selected space is highlighted, and the room-list title/header names that space; highlight and title move together to the newly selected space | A+M | both |
+| 86 | `m.space.child` filter | Select a space whose child rooms are known; add/remove a child from another client | Room list contains exactly the joined rooms named by the space's `m.space.child` events — every child present, no non-child room present — and updates live when a child is added or removed | A+M | both |
+| 87 | Home reset | Select a space, then click Home | Space filter clears, no space stays highlighted, title/header returns to Home, and the full room list (all joined rooms) is shown | A+M | both |
+| 88 | Nested spaces | Open a space containing a subspace; select the subspace, then go back | Subspace is shown as a space entry inside its parent (not flattened into the parent's rooms, not missing); selecting it filters to the subspace's own children with its highlight/title; returning restores the parent view | A+M | both |
+| 89 | Space with no avatar fallback | Open a space with no avatar set | A readable fallback (initials or generic space icon) is shown instead of a blank/broken image, and the space is still identifiable by name (label or tooltip) and selectable | A+M | both |
+| 90 | Rooms in multiple spaces | Put one room in two spaces; select each space in turn | The room appears once in each space's filtered list (never duplicated within one list), opens the same room/timeline from either, and its unread state is consistent in both | A+M | both |
+| 91 | Orphan rooms Home only | Join a room that belongs to no space; check Home and every space | The room appears in Home's full list and in no space's filtered list | A+M | both |
