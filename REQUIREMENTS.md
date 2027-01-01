@@ -109,16 +109,27 @@ not that every feature ships at once.
 
 ## P1 — finding things and notifications
 
-1. Mentions/replies inbox; clicking an entry jumps to that exact
-   event in its room, highlighted; notification
-   centre; at-least-once delivery with deduplication; invites stay
-   in the room list. Inbox source is a merge, not one feed: the
-   server notifications endpoint
-   (`GET /_matrix/client/v3/notifications`, `only=highlight`,
-   paginated) covers mentions beyond loaded timelines, merged
-   with mentions/replies evaluated locally from sync and
-   deduplicated by event ID, newest first. E2EE caveat: the
-   server cannot see encrypted event type or contents, so it
+1. One unified notifications centre (Cinny-style inbox): a single
+   queue for every notification, not separate mentions and
+   notifications lists. Filters: **All** (every event the user's
+   push rules notify on — mentions, replies, keywords, and
+   messages in rooms set to notify on all messages) and
+   **Highlights** (only the highlight subset: mentions, replies,
+   keywords), plus a per-room filter that narrows either view to
+   one room, combines with All/Highlights as an intersection, and
+   clears back to the unfiltered view. Switching filters never
+   duplicates or loses entries; a room/filter with nothing in it
+   shows an honest empty state. Clicking an entry jumps to that
+   exact event in its room, highlighted; at-least-once delivery
+   with deduplication; invites stay in the room list. Inbox
+   source is a merge, not one feed: the server notifications
+   endpoint (`GET /_matrix/client/v3/notifications`, paginated;
+   unfiltered for All, `only=highlight` for Highlights; the
+   per-room filter applies client-side by room ID, the endpoint
+   has no room parameter) covers notifications beyond loaded
+   timelines, merged with notifications evaluated locally from
+   sync and deduplicated by event ID, newest first. E2EE caveat:
+   the server cannot see encrypted event type or contents, so it
    cannot reliably evaluate push rules or mentions for encrypted
    rooms (MSC4451 proposes deprecating that endpoint for this
    reason) — the endpoint alone is incomplete. Follow the Cinny
