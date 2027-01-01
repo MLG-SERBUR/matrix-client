@@ -102,3 +102,6 @@ build ready; automated rows run in CI on every push.
 | 48 | GPU loss / sleep-wake | Sleep, wake, and alt-tab the Windows app during use | Rendering recovers, no blank window, scroll and session intact | M | both |
 | 49 | Screenshare stereo audio | Share a stereo source; listen on another client | Stereo, full-range, no voice processing, per-track volume applies | M | both |
 | 50 | MatrixRTC interop join | Join an Element Call room from each app | Membership, media keys, participants, and hang-up behave; no ghost after leave | M | both |
+| 51 | State events human/hidden | Open a room with joins/leaves/invites and call join/leave events | Compact human lines ("X joined the room/call"); no raw `m.room.member`/`call.member`/other state event types in timeline | A+M | both |
+| 52 | Video poster size/crop | Open videos: wide, portrait, and small/wide-aspect (e.g. 376x78) | Poster preserves aspect within a sane box, never upscaled or cover-cropped into a banner; play affordance visible | A+M | both |
+| 53 | Direct URL caption metadata | Open bridged media whose body is or contains `Direct URL: https://...` metadata | Metadata line hidden; real caption text (if any) still shows; filename-as-body still hidden | A+M | both |
