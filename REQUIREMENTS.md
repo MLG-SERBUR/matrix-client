@@ -112,7 +112,20 @@ not that every feature ships at once.
 1. Mentions/replies inbox; clicking an entry jumps to that exact
    event in its room, highlighted; notification
    centre; at-least-once delivery with deduplication; invites stay
-   in the room list.
+   in the room list. Inbox source is a merge, not one feed: the
+   server notifications endpoint
+   (`GET /_matrix/client/v3/notifications`, `only=highlight`,
+   paginated) covers mentions beyond loaded timelines, merged
+   with mentions/replies evaluated locally from sync and
+   deduplicated by event ID, newest first. E2EE caveat: the
+   server cannot see encrypted event type or contents, so it
+   cannot reliably evaluate push rules or mentions for encrypted
+   rooms (MSC4451 proposes deprecating that endpoint for this
+   reason) — the endpoint alone is incomplete. Follow the Cinny
+   pattern: evaluate push rules locally against decrypted events
+   so encrypted-room mentions still reach the inbox; treat the
+   endpoint as backfill for unloaded history, never as the sole
+   source of truth.
 2. Sender-controlled ping-on-reply with correct mention encoding.
 3. Jump-to-reply/search/pin with highlight and back navigation,
    always in-app. Compact discoverable pins.
