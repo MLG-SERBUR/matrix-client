@@ -65,7 +65,8 @@ public static class TokenStore
 }
 
 public sealed record MatrixEvent(string Id, string Sender, string Type, string Body,
-    string? Mxc, long Ts, string? ReplyTo, string? RelatesTo, string? ReactionKey);
+    string? Mxc, long Ts, string? ReplyTo, string? RelatesTo, string? ReactionKey,
+    string? MsgType = null, string? MediaMxc = null);
 public sealed class MatrixRoom
 {
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
@@ -399,6 +400,8 @@ public sealed class MatrixClient
         if (!Rooms.TryGetValue(id, out var room)) Rooms[id] = room = new MatrixRoom { Id = id };
         if (r.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
             room.Name = n.GetString()!;
+        if (r.TryGetProperty("topic", out var tp) && tp.ValueKind == JsonValueKind.String)
+            room.Topic = tp.GetString() ?? "";
         if (r.TryGetProperty("avatar", out var av) && av.ValueKind == JsonValueKind.String)
             room.AvatarMxc = av.GetString() ?? "";
         if (r.TryGetProperty("notification_count", out var nc)) room.NotificationCount = nc.GetInt32();
@@ -438,12 +441,18 @@ public sealed class MatrixClient
     {
         var type = ev.GetProperty("type").GetString()!;
         var content = ev.TryGetProperty("content", out var c) ? c : default;
-        string body = "", mxc = null!;
+        string body = "", mxc = null!, mediaMxc = null!;
+        string? msgtype = null;
         string? replyTo = null, relatesTo = null, reactionKey = null;
         if (type == "m.room.message")
         {
             body = content.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
-            if (content.TryGetProperty("url", out var u)) mxc = u.GetString()!;
+            msgtype = content.TryGetProperty("msgtype", out var mt) ? mt.GetString() : null;
+            if (content.TryGetProperty("url", out var u)) { mxc = u.GetString()!; mediaMxc = mxc; }
+            // Videos/files: render info.thumbnail_url, not the media itself.
+            if (msgtype != "m.image" && content.TryGetProperty("info", out var info)
+                && info.TryGetProperty("thumbnail_url", out var tu))
+                mxc = tu.GetString()!;
             if (content.TryGetProperty("m.relates_to", out var rel)
                 && rel.TryGetProperty("m.in_reply_to", out var irt))
                 replyTo = irt.GetProperty("event_id").GetString();
@@ -461,10 +470,45 @@ public sealed class MatrixClient
         return new MatrixEvent(ev.GetProperty("event_id").GetString()!,
             ev.GetProperty("sender").GetString()!, type, body, mxc,
             ev.TryGetProperty("origin_server_ts", out var ts) ? ts.GetInt64() : 0,
-            replyTo, relatesTo, reactionKey);
+            replyTo, relatesTo, reactionKey, msgtype, mediaMxc);
+    }
+
+    // Authenticated full media download -> cache file (video playback).
+    public async Task<string?> DownloadAsync(string mxc, string hintName)
+    {
+        if (!mxc.StartsWith("mxc://")) return null;
+        var parts = mxc[6..].Split('/', 2);
+        if (parts.Length != 2) return null;
+        var ext = Path.GetExtension(hintName);
+        if (ext.Length is 0 or > 6) ext = ".mp4";
+        var dir = Path.Combine(Path.GetTempPath(), "elephano-media");
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, parts[1] + ext.ToLowerInvariant());
+        if (File.Exists(file) && new FileInfo(file).Length > 0) return file;
+        foreach (var path in new[]
+        {
+            $"/_matrix/client/v1/media/download/{parts[0]}/{parts[1]}",
+            $"/_matrix/media/v3/download/{parts[0]}/{parts[1]}",
+        })
+        {
+            try
+            {
+                var resp = await SendAsync(HttpMethod.Get, path, null, default);
+                if (!resp.IsSuccessStatusCode) continue;
+                var bytes = await resp.Content.ReadAsByteArrayAsync();
+                if (bytes.Length < 1024) continue;
+                await File.WriteAllBytesAsync(file, bytes);
+                return file;
+            }
+            catch { }
+        }
+        return null;
     }
 
     // Authenticated media thumbnail -> local cache file path.
+    // Cache file MUST carry a real image extension: BitmapImage on
+    // Uno/WinUI will not decode an extensionless path, which left
+    // every image blank (filename text only).
     public async Task<string?> ThumbnailAsync(string mxc, int width = 440)
     {
         if (!mxc.StartsWith("mxc://")) return null;
@@ -472,14 +516,43 @@ public sealed class MatrixClient
         if (parts.Length != 2) return null;
         var dir = Path.Combine(Path.GetTempPath(), "elephano-media");
         Directory.CreateDirectory(dir);
-        var file = Path.Combine(dir, parts[1] + "-" + width);
-        if (File.Exists(file) && new FileInfo(file).Length > 0) return file;
-        var path = $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
-            + $"?width={width}&height={width}&method=scale";
-        var resp = await SendAsync(HttpMethod.Get, path, null, default);
-        if (!resp.IsSuccessStatusCode) return null;
-        await File.WriteAllBytesAsync(file, await resp.Content.ReadAsByteArrayAsync());
-        return file;
+        var stem = Path.Combine(dir, parts[1] + "-" + width);
+        foreach (var ext in new[] { ".png", ".jpg", ".gif", ".webp" })
+            if (File.Exists(stem + ext) && new FileInfo(stem + ext).Length > 0)
+                return stem + ext;
+        foreach (var path in new[]
+        {
+            $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
+                + $"?width={width}&height={width}&method=scale",
+            $"/_matrix/client/v1/media/download/{parts[0]}/{parts[1]}",
+            $"/_matrix/media/v3/thumbnail/{parts[0]}/{parts[1]}"
+                + $"?width={width}&height={width}&method=scale",
+        })
+        {
+            try
+            {
+                var resp = await SendAsync(HttpMethod.Get, path, null, default);
+                if (!resp.IsSuccessStatusCode) continue;
+                var bytes = await resp.Content.ReadAsByteArrayAsync();
+                if (bytes.Length < 16) continue;
+                var ext = resp.Content.Headers.ContentType?.MediaType switch
+                {
+                    "image/png" => ".png", "image/gif" => ".gif",
+                    "image/webp" => ".webp", _ => ".jpg",
+                };
+                // Trust magic bytes over a lying content-type.
+                if (bytes[0] == 0x89 && bytes[1] == 'P') ext = ".png";
+                else if (bytes[0] == 'G' && bytes[1] == 'I') ext = ".gif";
+                else if (bytes[0] == 0xFF && bytes[1] == 0xD8) ext = ".jpg";
+                else if (bytes[0] == 'R' && bytes[1] == 'I') ext = ".webp";
+                else continue; // not an image (error JSON etc.)
+                var file = stem + ext;
+                await File.WriteAllBytesAsync(file, bytes);
+                return file;
+            }
+            catch { /* try next endpoint */ }
+        }
+        return null;
     }
 }
 

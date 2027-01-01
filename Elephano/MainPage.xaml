@@ -37,7 +37,7 @@
               <Border CornerRadius="22" Background="#6D4C9F">
                 <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
               </Border>
-              <Image Source="{Binding Avatar}" Stretch="UniformToFill"/>
+              <Image Source="{Binding Avatar}" Width="44" Height="44" Stretch="UniformToFill"/>
             </Grid>
             <StackPanel Grid.Column="1" Margin="12,0,8,0" VerticalAlignment="Center">
               <TextBlock Text="{Binding Name}" Foreground="White" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
@@ -45,7 +45,7 @@
             </StackPanel>
             <StackPanel Grid.Column="2" Spacing="4">
               <TextBlock Text="{Binding Time}" Foreground="#9C8BB5" FontSize="11"/>
-              <Border Background="#8E6CC8" CornerRadius="9" Padding="7,1" HorizontalAlignment="Right">
+              <Border Background="#8E6CC8" CornerRadius="9" Padding="7,1" HorizontalAlignment="Right" Visibility="{Binding UnreadVisibility}">
                 <TextBlock Text="{Binding Unread}" Foreground="White" FontSize="11" FontWeight="Bold"/>
               </Border>
             </StackPanel>
@@ -57,22 +57,25 @@
       <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Padding="18,12" Background="#211832">
         <StackPanel>
           <TextBlock x:Name="RoomTitle" Text="Elephano" Foreground="White" FontSize="18" FontWeight="SemiBold"/>
-          <TextBlock x:Name="Status" Text="" Foreground="#B9A8CC" FontSize="12"/>
+          <TextBlock x:Name="RoomTopic" Text="" Foreground="#B9A8CC" FontSize="12" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
+          <TextBlock x:Name="Status" Text="" Foreground="#8E7CA8" FontSize="11"/>
         </StackPanel>
         <Button Grid.Column="1" Content="⋮" Click="Settings_Click"/>
       </Grid>
       <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent" Padding="8,8">
         <ListView.ItemTemplate><DataTemplate>
-          <Grid ColumnDefinitions="44,*" Padding="10,6">
-            <Border Width="36" Height="36" CornerRadius="18" Background="#6D4C9F" VerticalAlignment="Top">
+          <Grid ColumnDefinitions="44,*" Padding="10,3">
+            <Border Width="36" Height="36" CornerRadius="18" Background="#6D4C9F" VerticalAlignment="Top" Visibility="{Binding AvatarVisibility}">
               <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <StackPanel Grid.Column="1" Margin="10,0,0,0" Spacing="3">
-              <TextBlock Text="{Binding Header}" Foreground="#C9A7EB" FontWeight="SemiBold"/>
+              <TextBlock Text="{Binding Header}" Foreground="#C9A7EB" FontWeight="SemiBold" Visibility="{Binding HeaderVisibility}"/>
               <Border Background="#2A2135" CornerRadius="8" Padding="10" Visibility="{Binding ReplyVisibility}">
                 <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap"/></Border>
-              <Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" HorizontalAlignment="Left" Stretch="Uniform"/>
-              <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
+              <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Visibility="{Binding ThumbVisibility}"><Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" Stretch="Uniform"/></Border>
+              <Button Content="▶ Play video" Tag="{Binding}" Click="PlayVideo_Click" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
+              <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" MaxHeight="360" MaxWidth="560" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"/>
+              <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="{Binding BodyVisibility}"/>
               <TextBlock Text="{Binding Reactions}" Foreground="#B9A8CC" Visibility="{Binding ReactionsVisibility}"/>
             </StackPanel>
           </Grid>

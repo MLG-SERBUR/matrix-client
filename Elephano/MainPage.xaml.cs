@@ -1,47 +1,92 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Media.Core;
 
 namespace Elephano;
 
 public sealed partial class MainPage : Page
 {
-    public sealed class RoomVm
+    public abstract class Vm : INotifyPropertyChanged
+    {
+        public event PropertyChangedEventHandler? PropertyChanged;
+        protected void Raise([CallerMemberName] string? n = null) =>
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
+        protected void RaiseAll() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
+    }
+
+    public sealed class RoomVm : Vm
     {
         public required MatrixRoom Room { get; init; }
         public string Name => Room.Name;
         public string Initial => string.IsNullOrEmpty(Room.Name) ? "?" : Room.Name[..1].ToUpperInvariant();
         public string Preview => Room.Timeline.LastOrDefault(e => e.Type != "m.reaction") is { } e
-            ? $"{Short(e.Sender)}: {e.Body}" : Room.Topic;
+            ? $"{Short(e.Sender)}: {(e.Mxc != null && IsFilename(e.Body) ? "image" : e.Body)}" : Room.Topic;
         public string Time => Room.LastTs == 0 ? ""
             : DateTimeOffset.FromUnixTimeMilliseconds(Room.LastTs).LocalDateTime.ToString("HH:mm");
         public string Unread => Room.NotificationCount > 0 ? Room.NotificationCount.ToString() : "";
-        public BitmapImage? Avatar { get; set; }
+        public Visibility UnreadVisibility => Room.NotificationCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        private BitmapImage? _avatar;
+        public BitmapImage? Avatar { get => _avatar; set { _avatar = value; Raise(); } }
+        public bool AvatarRequested;
+        public void Refresh() => RaiseAll();
+        public static bool IsFilename(string b) =>
+            b.Contains('.') && !b.Contains(' ') && b.Length < 120;
         public static string Short(string mxid) =>
             mxid.StartsWith('@') && mxid.Contains(':') ? mxid[1..mxid.IndexOf(':')] : mxid;
     }
 
-    public sealed record Row(string Header, string Body, BitmapImage? Thumb)
+    public sealed class Row : Vm
     {
-        public string Reply { get; init; } = "";
-        public string Reactions { get; init; } = "";
-        public string Sender => Header.Split(' ')[0];
+        public required string EventId { get; init; }
+        public required string Sender { get; init; }
+        public string Header { get; set; } = "";
+        public string Body { get; set; } = "";
+        public string Reply { get; set; } = "";
+        public string Reactions { get; set; } = "";
+        public bool Grouped { get; set; }
+        private BitmapImage? _thumb;
+        public BitmapImage? Thumb { get => _thumb; set { _thumb = value; Raise(); Raise(nameof(ThumbVisibility)); } }
+        public bool ThumbRequested;
+        public string? MediaMxc; public string MediaName = "";
+        private string? _videoPath;
+        public string? VideoPath { get => _videoPath; set { _videoPath = value; Raise(); Raise(nameof(VideoVisibility)); Raise(nameof(PlayVisibility)); Raise(nameof(VideoSource)); } }
+        public bool IsVideo => MediaMxc != null;
+        public MediaSource? VideoSource => VideoPath == null ? null
+            : MediaSource.CreateFromUri(new Uri(VideoPath));
+        public Visibility VideoVisibility => VideoPath != null ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility PlayVisibility => IsVideo && VideoPath == null ? Visibility.Visible : Visibility.Collapsed;
         public string Initial => Sender.Length > 0 ? Sender[..1].ToUpperInvariant() : "?";
         public Visibility ReplyVisibility => Reply.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         public Visibility ReactionsVisibility => Reactions.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility BodyVisibility => Body.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility ThumbVisibility => Thumb != null ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility HeaderVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
+        public Visibility AvatarVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
+        public void Refresh() => RaiseAll();
     }
 
     private readonly MatrixClient _client = new();
     private readonly ObservableCollection<Row> _messages = new();
     private readonly Dictionary<string, Row> _rowByEvent = new();
+    private readonly ObservableCollection<RoomVm> _rooms = new();
+    private readonly Dictionary<string, RoomVm> _roomVmById = new();
+    private string _spacesSignature = "";
     private MatrixRoom? _current;
     private CancellationTokenSource? _syncCts;
+    private bool _suppressSelection;
+    private bool _pinnedBottom = true;
+    private ScrollViewer? _scroller;
 
     public MainPage()
     {
         InitializeComponent();
         Timeline.ItemsSource = _messages;
+        Rooms.ItemsSource = _rooms;
         if (_client.Restore()) { LoginOverlay.Visibility = Visibility.Collapsed; StartSync(); }
     }
 
@@ -66,11 +111,7 @@ public sealed partial class MainPage : Page
             StartSync();
         }
         catch (Exception ex) { LoginStatus.Text = "Login failed: " + ex.Message; }
-        finally
-        {
-            LoginButton.IsEnabled = true;
-            PasswordLoginButton.IsEnabled = true;
-        }
+        finally { LoginButton.IsEnabled = true; PasswordLoginButton.IsEnabled = true; }
     }
 
     private void StartSync()
@@ -98,104 +139,254 @@ public sealed partial class MainPage : Page
         }
     }
 
+    // Incremental: persistent collections, in-place VM updates, moves
+    // only when order actually changes. No ItemsSource replacement,
+    // no selection reset, no timeline clear on sync.
     private void Refresh(List<string> changed)
     {
-        var selectedId = _current?.Id;
-        RebuildSpaces();
-        var vms = _client.Rooms.Values.Where(r => !r.IsSpace)
-            .OrderByDescending(r => r.LastTs).Select(r => new RoomVm { Room = r }).ToList();
-        foreach (var vm in vms.Where(v => v.Room.AvatarMxc.Length > 0))
-            _ = LoadAvatarAsync(vm);
-        Rooms.ItemsSource = FilterRooms(vms);
-        if (selectedId != null)
-            Rooms.SelectedItem = vms.FirstOrDefault(v => v.Room.Id == selectedId);
-        else if (vms.Count > 0 && _current == null) Rooms.SelectedIndex = 0;
-        if (_current != null && changed.Contains(_current.Id))
-            RenderTimeline(keepScroll: true);
-        Status.Text = _current?.Alias is { Length: > 0 } a ? a : $"{_client.Rooms.Count} rooms";
+        RebuildSpacesIfChanged();
+        var ordered = _client.Rooms.Values.Where(r => !r.IsSpace)
+            .Where(r => string.IsNullOrWhiteSpace(RoomSearch.Text)
+                || r.Name.Contains(RoomSearch.Text, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(r => r.LastTs).ToList();
+        var wanted = new HashSet<string>(ordered.Select(r => r.Id));
+        for (int i = _rooms.Count - 1; i >= 0; i--)
+            if (!wanted.Contains(_rooms[i].Room.Id)) _rooms.RemoveAt(i);
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            var room = ordered[i];
+            if (!_roomVmById.TryGetValue(room.Id, out var vm))
+                _roomVmById[room.Id] = vm = new RoomVm { Room = room };
+            int at = _rooms.IndexOf(vm);
+            if (at < 0) _rooms.Insert(Math.Min(i, _rooms.Count), vm);
+            else if (at != i) _rooms.Move(at, i);
+            if (changed.Contains(room.Id)) vm.Refresh();
+            if (!vm.AvatarRequested && room.AvatarMxc.Length > 0)
+            { vm.AvatarRequested = true; _ = LoadAvatarAsync(vm); }
+        }
+        if (_current == null && _rooms.Count > 0)
+        {
+            _suppressSelection = true;
+            Rooms.SelectedIndex = 0;
+            _suppressSelection = false;
+            SelectRoom(_rooms[0].Room, scrollBottom: true);
+        }
+        else if (_current != null)
+        {
+            var vm = _rooms.FirstOrDefault(v => v.Room.Id == _current.Id);
+            if (vm != null && !ReferenceEquals(Rooms.SelectedItem, vm))
+            {
+                _suppressSelection = true;
+                Rooms.SelectedItem = vm;
+                _suppressSelection = false;
+            }
+            if (changed.Contains(_current.Id)) UpdateTimeline();
+            UpdateHeader();
+        }
         UpdateJumpButtons();
+    }
+
+    private void UpdateHeader()
+    {
+        if (_current == null) return;
+        RoomTitle.Text = _current.Name;
+        // Topic like Eleflant; alias only as fallback.
+        RoomTopic.Text = _current.Topic.Length > 0 ? _current.Topic : _current.Alias;
+        RoomTopic.Visibility = RoomTopic.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async Task<BitmapImage?> LoadBitmapAsync(string mxc, int width)
+    {
+        var file = await _client.ThumbnailAsync(mxc, width);
+        if (file == null) return null;
+        var bmp = new BitmapImage { DecodePixelWidth = width };
+        // Stream source, not Uri(path): extensionless/odd paths failed
+        // to decode, leaving images blank.
+        using var fs = File.OpenRead(file);
+        await bmp.SetSourceAsync(fs.AsRandomAccessStream());
+        return bmp;
     }
 
     private async Task LoadAvatarAsync(RoomVm vm)
     {
-        var file = await _client.ThumbnailAsync(vm.Room.AvatarMxc, 96);
-        if (file == null) return;
-        DispatcherQueue.TryEnqueue(() =>
+        try
         {
-            vm.Avatar = new BitmapImage(new Uri(file)) { DecodePixelWidth = 96 };
-            var items = (Rooms.ItemsSource as IEnumerable<RoomVm>)?.ToList();
-            if (items != null) Rooms.ItemsSource = items;
-        });
+            var bmp = await LoadBitmapAsync(vm.Room.AvatarMxc, 96);
+            if (bmp != null) DispatcherQueue.TryEnqueue(() => vm.Avatar = bmp);
+        }
+        catch { vm.AvatarRequested = false; }
     }
 
-    private void RebuildSpaces()
+    private void RebuildSpacesIfChanged()
     {
+        var spaces = _client.Rooms.Values.Where(r => r.IsSpace)
+            .OrderBy(r => r.Name).ToList();
+        var sig = string.Join("|", spaces.Select(s => s.Id + s.Name));
+        if (sig == _spacesSignature) return;
+        _spacesSignature = sig;
         SpacesRail.Children.Clear();
         var home = new Button { Content = "⌂", Tag = "Home", Width = 44, Height = 44, CornerRadius = new CornerRadius(22) };
         home.Click += Space_Click; SpacesRail.Children.Add(home);
-        foreach (var sp in _client.Rooms.Values.Where(r => r.IsSpace).OrderBy(r => r.Name))
+        foreach (var sp in spaces)
         {
-            var b = new Button { Content = sp.Name.Length > 0 ? sp.Name[..1].ToUpperInvariant() : "?",
-                Tag = sp.Name, Width = 44, Height = 44, CornerRadius = new CornerRadius(22) };
+            var b = new Button
+            {
+                Content = sp.Name.Length > 0 ? sp.Name[..1].ToUpperInvariant() : "?",
+                Tag = sp.Name, Width = 44, Height = 44, CornerRadius = new CornerRadius(22)
+            };
             b.Click += Space_Click; SpacesRail.Children.Add(b);
         }
     }
 
-    private List<RoomVm> FilterRooms(List<RoomVm> vms) =>
-        string.IsNullOrWhiteSpace(RoomSearch.Text) ? vms
-        : vms.Where(v => v.Name.Contains(RoomSearch.Text, StringComparison.OrdinalIgnoreCase)).ToList();
-
     private void Rooms_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (Rooms.SelectedItem is not RoomVm vm) return;
-        _current = vm.Room;
-        _client.Subscribe(_current.Id);
-        RoomTitle.Text = _current.Name;
-        Status.Text = _current.Alias;
-        RenderTimeline(keepScroll: false);
+        if (_suppressSelection) return;
+        if (Rooms.SelectedItem is RoomVm vm && vm.Room.Id != _current?.Id)
+            SelectRoom(vm.Room, scrollBottom: true);
     }
 
-    private void RenderTimeline(bool keepScroll)
+    private void SelectRoom(MatrixRoom room, bool scrollBottom)
+    {
+        _current = room;
+        _client.Subscribe(room.Id);
+        UpdateHeader();
+        _messages.Clear(); _rowByEvent.Clear();
+        UpdateTimeline(forceBottom: scrollBottom);
+    }
+
+    private ScrollViewer? TimelineScroller()
+    {
+        static ScrollViewer? Find(DependencyObject root)
+        {
+            for (int i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+            {
+                var child = VisualTreeHelper.GetChild(root, i);
+                if (child is ScrollViewer sv) return sv;
+                if (Find(child) is { } found) return found;
+            }
+            return null;
+        }
+        return Find(Timeline);
+    }
+
+    // Diff by event id: append new, update changed, drop stale.
+    // Scroll offset preserved unless already at bottom.
+    private void UpdateTimeline(bool forceBottom = false)
     {
         if (_current == null) return;
+        var sv = TimelineScroller();
+        double offset = sv?.VerticalOffset ?? 0;
+        bool atBottom = sv == null || sv.ScrollableHeight - offset < 80;
+
         var reactions = _current.Timeline.Where(e => e.Type == "m.reaction"
                 && e.RelatesTo != null && e.ReactionKey != null)
             .GroupBy(e => e.RelatesTo!)
             .ToDictionary(g => g.Key, g => string.Join("  ",
                 g.GroupBy(e => e.ReactionKey!).Select(k => $"{k.Key} {k.Count()}")));
         var byId = _current.Timeline.ToDictionary(e => e.Id);
-        Timeline.ItemsSource = _messages;
-        _messages.Clear(); _rowByEvent.Clear();
-        foreach (var e in _current.Timeline.Where(e => e.Type != "m.reaction"))
+        var events = _current.Timeline.Where(e => e.Type != "m.reaction").ToList();
+        var wanted = new HashSet<string>(events.Select(e => e.Id));
+        for (int i = _messages.Count - 1; i >= 0; i--)
+            if (!wanted.Contains(_messages[i].EventId))
+            { _rowByEvent.Remove(_messages[i].EventId); _messages.RemoveAt(i); }
+
+        string? prevSender = null; long prevTs = 0;
+        for (int i = 0; i < events.Count; i++)
         {
-            var row = new Row(
-                $"{RoomVm.Short(e.Sender)} · {DateTimeOffset.FromUnixTimeMilliseconds(e.Ts).LocalDateTime:HH:mm}",
-                e.Body, null)
+            var e = events[i];
+            var sender = RoomVm.Short(e.Sender);
+            bool grouped = sender == prevSender && e.Ts - prevTs < 5 * 60_000
+                && e.ReplyTo == null;
+            prevSender = sender; prevTs = e.Ts;
+            // Caption text kept; bare filename under an image is noise.
+            var body = e.Mxc != null && RoomVm.IsFilename(e.Body) ? "" : e.Body;
+            var reply = e.ReplyTo != null && byId.TryGetValue(e.ReplyTo, out var target)
+                ? $"↩ {RoomVm.Short(target.Sender)}: {target.Body}" : "";
+            var reacts = reactions.GetValueOrDefault(e.Id, "");
+            if (!_rowByEvent.TryGetValue(e.Id, out var row))
             {
-                Reply = e.ReplyTo != null && byId.TryGetValue(e.ReplyTo, out var target)
-                    ? $"↩ {RoomVm.Short(target.Sender)}: {target.Body}" : "",
-                Reactions = reactions.GetValueOrDefault(e.Id, ""),
-            };
-            _messages.Add(row); _rowByEvent[e.Id] = row;
-            if (e.Mxc != null) _ = LoadThumbAsync(e.Mxc, row);
+                row = new Row { EventId = e.Id, Sender = sender };
+                _rowByEvent[e.Id] = row;
+                _messages.Insert(Math.Min(i, _messages.Count), row);
+            }
+            else
+            {
+                int at = _messages.IndexOf(row);
+                if (at >= 0 && at != i) _messages.Move(at, i);
+            }
+            var header = $"{sender}  {DateTimeOffset.FromUnixTimeMilliseconds(e.Ts).LocalDateTime:HH:mm}";
+            if (row.Header != header || row.Body != body || row.Reply != reply
+                || row.Reactions != reacts || row.Grouped != grouped)
+            {
+                row.Header = header; row.Body = body; row.Reply = reply;
+                row.Reactions = reacts; row.Grouped = grouped;
+                row.Refresh();
+            }
+            if (e.MsgType == "m.video" && e.MediaMxc != null)
+            { row.MediaMxc = e.MediaMxc; row.MediaName = e.Body; row.Refresh(); }
+            if (e.Mxc != null && !row.ThumbRequested)
+            { row.ThumbRequested = true; _ = LoadThumbAsync(e.Mxc, row); }
         }
-        if (!keepScroll && _messages.Count > 0) Timeline.ScrollIntoView(_messages[^1]);
+        if (forceBottom) _pinnedBottom = true;
+        if (_messages.Count > 0 && (forceBottom || atBottom || _pinnedBottom))
+            QueueScrollToBottom();
+        else if (sv != null && offset > 0)
+            DispatcherQueue.TryEnqueue(() => sv.ChangeView(null, offset, null, true));
         UpdateJumpButtons();
+    }
+
+    // ScrollIntoView lands short: row heights (reply quote, media)
+    // settle after layout. Scroll the viewer to max after layout,
+    // twice, only while pinned to bottom.
+    private void QueueScrollToBottom()
+    {
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (!_pinnedBottom) return;
+            var sv = TimelineScroller();
+            if (sv == null) return;
+            HookScroller(sv);
+            sv.UpdateLayout();
+            sv.ChangeView(null, sv.ScrollableHeight, null, true);
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (_pinnedBottom)
+                { sv.UpdateLayout(); sv.ChangeView(null, sv.ScrollableHeight, null, true); }
+            });
+        });
+    }
+
+    private void HookScroller(ScrollViewer sv)
+    {
+        if (ReferenceEquals(_scroller, sv)) return;
+        _scroller = sv;
+        sv.ViewChanged += (_, _) =>
+        {
+            // User scrolling up unpins; returning to bottom re-pins.
+            _pinnedBottom = sv.ScrollableHeight - sv.VerticalOffset < 80;
+        };
+        sv.SizeChanged += (_, _) => { if (_pinnedBottom) QueueScrollToBottom(); };
     }
 
     private async Task LoadThumbAsync(string mxc, Row row)
     {
-        var file = await _client.ThumbnailAsync(mxc);
-        if (file == null) return;
-        DispatcherQueue.TryEnqueue(() =>
+        try
         {
-            var idx = _messages.IndexOf(row);
-            if (idx < 0) return;
-            _messages[idx] = row with
-            { Thumb = new BitmapImage(new Uri(file)) { DecodePixelWidth = 440 } };
-            var ev = _rowByEvent.FirstOrDefault(kv => kv.Value == row).Key;
-            if (ev != null) _rowByEvent[ev] = _messages[idx];
-        });
+            var bmp = await LoadBitmapAsync(mxc, 440);
+            if (bmp != null) DispatcherQueue.TryEnqueue(() => { row.Thumb = bmp; if (_pinnedBottom) QueueScrollToBottom(); });
+            else row.ThumbRequested = false;
+        }
+        catch { row.ThumbRequested = false; }
+    }
+
+    private async void PlayVideo_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not Row row || row.MediaMxc == null) return;
+        Status.Text = "downloading video…";
+        var file = await _client.DownloadAsync(row.MediaMxc, row.MediaName);
+        if (file == null) { Status.Text = "video download failed"; return; }
+        Status.Text = "";
+        row.VideoPath = file;
     }
 
     private void UpdateJumpButtons() =>
@@ -203,19 +394,17 @@ public sealed partial class MainPage : Page
             ? Visibility.Visible : Visibility.Collapsed;
 
     private void JumpBottom_Click(object sender, RoutedEventArgs e)
-    { if (_messages.Count > 0) Timeline.ScrollIntoView(_messages[^1]); }
+    { _pinnedBottom = true; QueueScrollToBottom(); }
 
     private void JumpUnread_Click(object sender, RoutedEventArgs e)
     {
         if (_current == null) return;
         var target = UnreadTarget(_current);
         if (target != null && _rowByEvent.TryGetValue(target.Id, out var row))
-        { Timeline.ScrollIntoView(row); Status.Text = "jumped to first unread"; }
+        { _pinnedBottom = false; Timeline.ScrollIntoView(row); Status.Text = "jumped to first unread"; }
         else Status.Text = "unread marker not in loaded timeline";
     }
 
-    // First event after own read receipt; fallback: notification_count
-    // from the end.
     public static MatrixEvent? UnreadTarget(MatrixRoom room)
     {
         var msgs = room.Timeline.Where(e => e.Type != "m.reaction").ToList();
@@ -230,28 +419,28 @@ public sealed partial class MainPage : Page
 
     private void JumpToEvent(MatrixRoom room, MatrixEvent ev)
     {
-        var vm = (Rooms.ItemsSource as IEnumerable<RoomVm>)?
-            .FirstOrDefault(v => v.Room.Id == room.Id);
-        if (vm != null) Rooms.SelectedItem = vm;
-        else { _current = room; _client.Subscribe(room.Id); RoomTitle.Text = room.Name; RenderTimeline(false); }
-        if (_rowByEvent.TryGetValue(ev.Id, out var row)) Timeline.ScrollIntoView(row);
+        if (_current?.Id != room.Id)
+        {
+            var vm = _rooms.FirstOrDefault(v => v.Room.Id == room.Id);
+            if (vm != null)
+            {
+                _suppressSelection = true;
+                Rooms.SelectedItem = vm;
+                _suppressSelection = false;
+            }
+            SelectRoom(room, scrollBottom: false);
+        }
+        if (_rowByEvent.TryGetValue(ev.Id, out var row)) { _pinnedBottom = false; Timeline.ScrollIntoView(row); }
         Panel.Visibility = Visibility.Collapsed;
     }
 
-    private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) => Refresh(new());
+    private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) =>
+        Refresh(_client.Rooms.Keys.ToList());
 
     private void Space_Click(object sender, RoutedEventArgs e) =>
         Status.Text = $"space: {(sender as Button)?.Tag}";
 
-    private void Reply_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "Sending disabled";
-    private void React_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "Sending disabled";
-    private void Attach_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "Sending disabled";
-    private void Send_Click(object sender, RoutedEventArgs e) =>
-        Status.Text = "Sending disabled";
-    private void Composer_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e) { }
+    private void Attach_Click(object sender, RoutedEventArgs e) => Status.Text = "Sending disabled";
     private void CancelReply_Click(object sender, RoutedEventArgs e) =>
         ReplyBanner.Visibility = Visibility.Collapsed;
 
@@ -266,8 +455,11 @@ public sealed partial class MainPage : Page
         Panel.Visibility = Visibility.Collapsed;
 
     private static TextBlock Text(string s) => new()
-        { Text = s, Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
-            Windows.UI.Color.FromArgb(255, 233, 237, 239)), TextWrapping = TextWrapping.Wrap };
+    {
+        Text = s,
+        Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 233, 237, 239)),
+        TextWrapping = TextWrapping.Wrap
+    };
 
     private void Inbox_Click(object sender, RoutedEventArgs e)
     {
@@ -331,7 +523,8 @@ public sealed partial class MainPage : Page
         {
             _syncCts?.Cancel();
             await _client.LogoutAsync();
-            _current = null; _messages.Clear(); Rooms.ItemsSource = null;
+            _current = null; _messages.Clear(); _rowByEvent.Clear();
+            _rooms.Clear(); _roomVmById.Clear(); _spacesSignature = "";
             Panel.Visibility = Visibility.Collapsed;
             LoginStatus.Text = "Logged out.";
             LoginOverlay.Visibility = Visibility.Visible;
@@ -345,5 +538,4 @@ public sealed partial class MainPage : Page
             logout,
         });
     }
-
 }
