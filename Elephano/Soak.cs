@@ -8,7 +8,14 @@ namespace Elephano;
 // "media-fixture/", or set MATRIX_FIXTURE to its path.
 public static class Soak
 {
-    public sealed partial record Row(string Header, string Body, BitmapImage? Thumb);
+    public sealed partial record Row(string Header, string Body, BitmapImage? Thumb)
+    {
+        public string Reply { get; init; } = "";
+        public string Reactions { get; init; } = "";
+        public Microsoft.UI.Xaml.Visibility ReplyVisibility =>
+            string.IsNullOrEmpty(Reply) ? Microsoft.UI.Xaml.Visibility.Collapsed
+                                        : Microsoft.UI.Xaml.Visibility.Visible;
+    }
 
     public static string? FixtureDir()
     {
