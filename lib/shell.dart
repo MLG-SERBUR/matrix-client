@@ -2,13 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
-import 'loopback_page.dart';
 import 'matrix.dart';
 import 'smooth_scroll.dart';
-import 'soak_page.dart';
 
-// Element X-inspired shell over real sliding-sync data. Read-only:
-// sending disabled as a testing precaution (composer inert).
+// Element X-inspired shell over real sliding-sync data.
+// Sending disabled for now (composer inert).
 class ShellPage extends StatefulWidget {
   const ShellPage({super.key, required this.client, required this.onLogout});
   final MatrixClient client;
@@ -22,7 +20,6 @@ class _ShellPageState extends State<ShellPage> {
   String _query = '';
   String? _roomId;
   String? _highlightEventId;
-  final _volumes = <double>[1, .7, 1.4, .3];
   final _timelines = <String, SmoothScrollController>{};
   final _eventKeys = <String, GlobalKey>{};
   StreamSubscription<void>? _sub;
@@ -43,7 +40,10 @@ class _ShellPageState extends State<ShellPage> {
       }
       setState(() {});
     });
-    if (c.roomList.isNotEmpty) { _roomId = c.roomList.first.id; c.selectedRoomId = _roomId; }
+    if (c.roomList.isNotEmpty) {
+      _roomId = c.roomList.first.id;
+      c.selectedRoomId = _roomId;
+    }
     if (c.autoSync) c.startSync();
   }
 
@@ -200,8 +200,8 @@ class _ShellPageState extends State<ShellPage> {
 
   Widget _roomList() {
     final rooms = c.roomList
-        .where((r) =>
-            r.displayName.toLowerCase().contains(_query.toLowerCase()))
+        .where(
+            (r) => r.displayName.toLowerCase().contains(_query.toLowerCase()))
         .toList();
     return Material(
       color: const Color(0xFF1B1F26),
@@ -250,9 +250,8 @@ class _ShellPageState extends State<ShellPage> {
                         trailing: r.notificationCount == 0
                             ? null
                             : Badge(
-                                backgroundColor: r.highlightCount > 0
-                                    ? Colors.red
-                                    : null,
+                                backgroundColor:
+                                    r.highlightCount > 0 ? Colors.red : null,
                                 label: Text('${r.notificationCount}')),
                         onTap: () => _select(r.id, jumpBottom: true),
                       );
@@ -280,10 +279,9 @@ class _ShellPageState extends State<ShellPage> {
       itemBuilder: (_, i) {
         final (r, e) = hits[i];
         return ListTile(
-          title: Text(r.displayName,
-              maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle:
-              Text(e.body, maxLines: 2, overflow: TextOverflow.ellipsis),
+          title:
+              Text(r.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text(e.body, maxLines: 2, overflow: TextOverflow.ellipsis),
           onTap: () => _select(r.id, eventId: e.id),
         );
       },
@@ -304,38 +302,26 @@ class _ShellPageState extends State<ShellPage> {
           _avatar(room),
           const SizedBox(width: 10),
           Expanded(
-            child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(room.displayName, overflow: TextOverflow.ellipsis),
-                  Text(room.encrypted ? 'Encrypted' : (room.topic ?? ''),
-                      style: const TextStyle(fontSize: 12),
-                      overflow: TextOverflow.ellipsis),
-                ]),
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(room.displayName, overflow: TextOverflow.ellipsis),
+              Text(room.encrypted ? 'Encrypted' : (room.topic ?? ''),
+                  style: const TextStyle(fontSize: 12),
+                  overflow: TextOverflow.ellipsis),
+            ]),
           ),
         ]),
         actions: [
           IconButton(
               icon: const Icon(Icons.call),
               onPressed: () => setState(() => _tab = 2)),
-          IconButton(
-              icon: const Icon(Icons.photo_library),
-              tooltip: 'Media soak',
-              onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const SoakPage()))),
-          IconButton(
-              icon: const Icon(Icons.volume_up),
-              tooltip: 'Volume loopback',
-              onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute(builder: (_) => const LoopbackPage()))),
         ],
       ),
       Expanded(
         child: Stack(children: [
           NotificationListener<ScrollNotification>(
             onNotification: (n) {
-              final show =
-                  n.metrics.maxScrollExtent - n.metrics.pixels > 600;
+              final show = n.metrics.maxScrollExtent - n.metrics.pixels > 600;
               if (show != _showBottomButton) {
                 setState(() => _showBottomButton = show);
               }
@@ -416,7 +402,7 @@ class _ShellPageState extends State<ShellPage> {
         child: TextField(
           enabled: false,
           decoration: InputDecoration(
-            hintText: 'Sending disabled (read-only test)',
+            hintText: 'Sending disabled',
             prefixIcon: Icon(Icons.lock),
             filled: true,
             border: OutlineInputBorder(
@@ -452,7 +438,8 @@ class _ShellPageState extends State<ShellPage> {
         CircleAvatar(child: Text(who.characters.first)),
         const SizedBox(width: 10),
         Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('$who  $hhmm',
                 style: const TextStyle(fontWeight: FontWeight.w700)),
             if (thumb != null)
@@ -505,53 +492,10 @@ class _ShellPageState extends State<ShellPage> {
     );
   }
 
-  Widget _call() {
-    const names = ['Mina (camera)', 'Jon (screen)', 'Ana (camera)', 'Kai'];
-    return Scaffold(
-      appBar: AppBar(title: Text('Call — ${_room?.displayName ?? ''} (mock)')),
-      body: Column(children: [
-        Expanded(
-          child: GridView.count(
-            crossAxisCount: 2,
-            padding: const EdgeInsets.all(12),
-            mainAxisSpacing: 12,
-            crossAxisSpacing: 12,
-            children: [
-              for (var i = 0; i < names.length; i++)
-                Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(14),
-                    gradient: LinearGradient(colors: [
-                      Colors.primaries[i * 3 % Colors.primaries.length],
-                      Colors.black87
-                    ]),
-                  ),
-                  child: Column(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: [
-                        Text(names[i]),
-                        Row(children: [
-                          const Icon(Icons.volume_up, size: 18),
-                          Expanded(
-                            child: Slider(
-                              value: _volumes[i],
-                              max: 2,
-                              divisions: 40,
-                              label: '${(_volumes[i] * 100).round()}%',
-                              onChanged: (v) =>
-                                  setState(() => _volumes[i] = v),
-                            ),
-                          ),
-                          Text('${(_volumes[i] * 100).round()}%'),
-                        ]),
-                      ]),
-                ),
-            ],
-          ),
-        ),
-      ]),
-    );
-  }
+  Widget _call() => Scaffold(
+        appBar: AppBar(title: Text('Call — ${_room?.displayName ?? ''}')),
+        body: const Center(child: Text('No active call')),
+      );
 
   Widget _settings() => Scaffold(
         appBar: AppBar(title: const Text('Settings')),
@@ -562,7 +506,7 @@ class _ShellPageState extends State<ShellPage> {
               subtitle: Text(c.session?.baseUrl ?? '')),
           ListTile(
               leading: const Icon(Icons.lock),
-              title: const Text('Read-only test mode'),
+              title: const Text('Sending'),
               subtitle: const Text('Sending disabled')),
           ListTile(
               leading: const Icon(Icons.logout),

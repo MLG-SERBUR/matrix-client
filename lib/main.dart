@@ -1,126 +1,18 @@
 import 'package:flutter/material.dart';
 
-import 'loopback_page.dart';
 import 'matrix.dart';
 import 'shell.dart';
-import 'soak_page.dart';
 
-// Eleflant slice: 10k rich variable-height timeline rows.
-// Measures nothing by itself; CI/device runs add frame timing.
-// LiveKit dependency is resolved in pubspec to prove pub.dev +
-// native plugin build on Windows/Android; call join is next slice
-// (needs real Element Call room + devices for acoustic test).
-
-void main(List<String> args) {
-  // --soak[=<fixture dir>] starts straight into media soak mode.
-  final soak = args.where((a) => a == '--soak' || a.startsWith('--soak='));
-  runApp(EleflantApp(
-    soakDir: soak.isEmpty
-        ? null
-        : (soak.first.contains('=') ? soak.first.split('=').last : ''),
-  ));
-}
+void main() => runApp(const EleflantApp());
 
 class EleflantApp extends StatelessWidget {
-  const EleflantApp({super.key, this.soakDir});
-  final String? soakDir; // non-null: soak mode ('' = auto-find fixture)
+  const EleflantApp({super.key});
   @override
   Widget build(BuildContext context) => MaterialApp(
         title: 'Eleflant',
         theme: ThemeData.dark(useMaterial3: true),
-        home: soakDir != null
-            ? SoakPage(argDir: soakDir!.isEmpty ? null : soakDir)
-            : const LoginGate(),
+        home: const LoginGate(),
       );
-}
-
-class TimelinePage extends StatefulWidget {
-  const TimelinePage({super.key});
-  @override
-  State<TimelinePage> createState() => _TimelinePageState();
-}
-
-class _TimelinePageState extends State<TimelinePage> {
-  final _controller = ScrollController();
-  final _composer = TextEditingController();
-  static const _count = 10000;
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Timeline 10k'), actions: [
-        IconButton(
-          icon: const Icon(Icons.photo_library),
-          tooltip: 'Media soak (fixture beside exe)',
-          onPressed: () => Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => const SoakPage()),
-          ),
-        ),
-        IconButton(
-          icon: const Icon(Icons.volume_up),
-          tooltip: 'Acoustic volume loopback',
-          onPressed: () => Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => const LoopbackPage()),
-          ),
-        ),
-      ]),
-      body: Column(children: [
-        Expanded(
-          child: ListView.builder(
-            controller: _controller,
-            reverse: true,
-            itemCount: _count,
-            itemBuilder: (context, i) => _row(_count - 1 - i),
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.all(8),
-          child: TextField(
-            controller: _composer,
-            decoration: const InputDecoration(
-              hintText: 'Message (IME/composer probe)',
-              border: OutlineInputBorder(),
-            ),
-          ),
-        ),
-      ]),
-    );
-  }
-
-  Widget _row(int i) {
-    final kind = i % 7;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        CircleAvatar(radius: 16, child: Text('${i % 26}')),
-        const SizedBox(width: 10),
-        Expanded(
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('user${i % 97}  12:${(i % 60).toString().padLeft(2, '0')}',
-                style: const TextStyle(fontWeight: FontWeight.bold)),
-            if (kind == 3)
-              Container(
-                height: 120 + (i % 5) * 40,
-                color: Colors.blueGrey.shade800,
-                alignment: Alignment.center,
-                child: Text('image placeholder $i'),
-              )
-            else
-              Text('Message $i ' * (1 + i % 9)),
-            if (kind == 5)
-              const Wrap(spacing: 6, children: [
-                Chip(label: Text('👍 3')),
-                Chip(label: Text('❤️ 1')),
-              ]),
-            if (kind == 6)
-              const Text('↩ reply to earlier message',
-                  style: TextStyle(color: Colors.grey)),
-          ]),
-        ),
-      ]),
-    );
-  }
 }
 
 class LoginGate extends StatefulWidget {
@@ -207,7 +99,7 @@ class _LoginGateState extends State<LoginGate> {
               const SizedBox(height: 16),
               const Text('Eleflant',
                   style: TextStyle(fontSize: 32, fontWeight: FontWeight.w700)),
-              const Text('Read-only test build. Sending disabled.'),
+              const Text('Sending is disabled for now.'),
               const SizedBox(height: 24),
               TextField(
                 controller: _server,

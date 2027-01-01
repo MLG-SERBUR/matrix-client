@@ -9,8 +9,7 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  # Calls gate: proves pub.dev resolution + native plugin builds
-  # (Windows/Android) in CI. Join/volume acoustic test is next slice.
+  # Calls: LiveKit join + per-track volume.
   livekit_client: ^2.3.0
   flutter_webrtc: ^1.8.0
   crypto: ^3.0.8

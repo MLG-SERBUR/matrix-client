@@ -1,6 +1,5 @@
 name: eleflant
-# Spike builds: Windows + Android artifacts without user devices.
-# Manual + path-filtered push. Artifacts only, no release.
+# Windows + Android builds and rolling release.
 on:
   workflow_dispatch:
   push:
@@ -17,7 +16,7 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: Analyze + fake-media volume tests
+      - name: Analyze + tests
         working-directory: .
         run: |
           flutter pub get
@@ -92,4 +91,4 @@ jobs:
           cd win && zip -qr ../eleflant-windows.zip . && cd ..
           cp apk/app-release.apk eleflant-android.apk || cp apk/*.apk eleflant-android.apk
           gh release delete eleflant-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
-          gh release create eleflant-latest eleflant-windows.zip eleflant-android.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Download Eleflant" --notes "Rolling build from flutter branch ($GITHUB_SHA). Windows: unzip, run eleflant.exe. Android: install eleflant-android.apk (arm64 primary). Sending is disabled in current test builds."
+          gh release create eleflant-latest eleflant-windows.zip eleflant-android.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Download Eleflant" --notes "Rolling build from flutter branch ($GITHUB_SHA). Windows: unzip, run eleflant.exe. Android: install eleflant-android.apk (arm64 primary). Sending is disabled for now."

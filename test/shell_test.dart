@@ -65,15 +65,14 @@ void main() {
     expect(find.text('Unread'), findsOneWidget);
   });
 
-  testWidgets('call panel volume sliders', (t) async {
+  testWidgets('no test pages in chat header', (t) async {
     t.view.physicalSize = const Size(1400, 900);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
     await t.pumpWidget(
         MaterialApp(home: ShellPage(client: fakeClient(), onLogout: () {})));
     await t.pump();
-    await t.tap(find.byTooltip('Call'));
-    await t.pumpAndSettle();
-    expect(find.byType(Slider), findsNWidgets(4));
+    expect(find.byTooltip('Media soak'), findsNothing);
+    expect(find.byTooltip('Volume loopback'), findsNothing);
   });
 }
