@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'loopback_page.dart';
+import 'smooth_scroll.dart';
 import 'soak_page.dart';
 
 // Element X-inspired shell (layout patterns only, no copied assets/code).
@@ -37,6 +38,18 @@ class _ShellPageState extends State<ShellPage> {
   final _sent = <int, List<String>>{};
   final _volumes = <double>[1, .7, 1.4, .3];
   bool _reply = false;
+  final _timelines = <int, SmoothScrollController>{};
+  SmoothScrollController get _timeline =>
+      _timelines.putIfAbsent(_room, SmoothScrollController.new);
+
+  @override
+  void dispose() {
+    for (final c in _timelines.values) {
+      c.dispose();
+    }
+    _composer.dispose();
+    super.dispose();
+  }
 
   List<_Room> get _visible => _rooms
       .where((r) =>
@@ -201,7 +214,10 @@ class _ShellPageState extends State<ShellPage> {
         ],
       ),
       Expanded(
-        child: ListView.builder(
+        child: SmoothTimeline(
+          controller: _timeline,
+          child: ListView.builder(
+          controller: _timeline,
           key: ValueKey('timeline-${room.name}'),
           padding: const EdgeInsets.all(16),
           itemCount: _messageCount(room) + (_sent[_room]?.length ?? 0),
@@ -212,6 +228,7 @@ class _ShellPageState extends State<ShellPage> {
             }
             return _roomMessage(room, i);
           },
+          ),
         ),
       ),
       if (_reply)
