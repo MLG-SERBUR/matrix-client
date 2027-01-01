@@ -79,6 +79,9 @@ public sealed class MatrixRoom
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
     public int NotificationCount, HighlightCount;
     public bool Encrypted, IsSpace;
+    // Seen in sliding sync (joined). Hierarchy/search may add
+    // unjoined rooms; those show inside their space, not Home.
+    public bool Joined;
     public string Alias = "";
     // Direct children of a space: child room id -> m.space.child
     // "order" hint (lexicographic, may be empty).
@@ -410,6 +413,7 @@ public sealed class MatrixClient
     private void ApplyRoom(string id, JsonElement r)
     {
         if (!Rooms.TryGetValue(id, out var room)) Rooms[id] = room = new MatrixRoom { Id = id };
+        room.Joined = true;
         if (r.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
             room.Name = n.GetString()!;
         if (r.TryGetProperty("topic", out var tp) && tp.ValueKind == JsonValueKind.String)
@@ -518,9 +522,11 @@ public sealed class MatrixClient
 
     // Space children via /hierarchy: sliding sync only returns the
     // first 200 rooms by recency, so a space's rooms (and the space
-    // itself) may be missing locally. Populates name/avatar/topic/
-    // type for every room in the hierarchy and the space's direct
-    // children with their order hints.
+    // itself) may be missing locally. No max_depth: server recurses
+    // into subspaces. Populates name/avatar/topic/type for every
+    // room in the hierarchy and every space's direct children
+    // (children_state) with their order hints, so the client can
+    // walk the tree recursively.
     public async Task<bool> LoadSpaceHierarchyAsync(MatrixRoom space,
         CancellationToken ct = default)
     {
@@ -529,7 +535,7 @@ public sealed class MatrixClient
         for (int page = 0; page < 10; page++)
         {
             var path = $"/_matrix/client/v1/rooms/{Uri.EscapeDataString(space.Id)}/hierarchy"
-                + "?limit=100&max_depth=1"
+                + "?limit=100"
                 + (from == null ? "" : $"&from={Uri.EscapeDataString(from)}");
             var resp = await SendAsync(HttpMethod.Get, path, null, ct);
             if (!resp.IsSuccessStatusCode) return any;
@@ -548,14 +554,13 @@ public sealed class MatrixClient
                     if (item.TryGetProperty("avatar_url", out var av)
                         && av.GetString() is { Length: > 0 } avatar) room.AvatarMxc = avatar;
                     if (item.TryGetProperty("topic", out var tp)
-                        && tp.GetString() is { } topic) room.Topic = topic;
+                        && tp.GetString() is { Length: > 0 } topic) room.Topic = topic;
                     if (item.TryGetProperty("canonical_alias", out var al)
                         && al.GetString() is { Length: > 0 } alias) room.Alias = alias;
-                    room.IsSpace = item.TryGetProperty("room_type", out var rt)
-                        && rt.GetString() == "m.space";
+                    if (item.TryGetProperty("room_type", out var rt))
+                        room.IsSpace = rt.GetString() == "m.space";
                     if (string.IsNullOrEmpty(room.Name)) room.Name = id;
-                    if (id == space.Id
-                        && item.TryGetProperty("children_state", out var children))
+                    if (item.TryGetProperty("children_state", out var children))
                         foreach (var child in children.EnumerateArray())
                         {
                             if (child.TryGetProperty("type", out var ctype)
@@ -569,10 +574,10 @@ public sealed class MatrixClient
                                 && content.TryGetProperty("via", out var via)
                                 && via.ValueKind == JsonValueKind.Array
                                 && via.GetArrayLength() > 0)
-                                space.Children[childId] =
+                                room.Children[childId] =
                                     content.TryGetProperty("order", out var ord)
                                         ? ord.GetString() ?? "" : "";
-                            else space.Children.Remove(childId);
+                            else room.Children.Remove(childId);
                         }
                     any = true;
                 }

@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.Media.Core;
 
 namespace Elephano;
@@ -25,7 +26,9 @@ public sealed partial class MainPage : Page
         public string Name => Room.Name;
         public string Initial => string.IsNullOrEmpty(Room.Name) ? "?"
             : System.Globalization.StringInfo.GetNextTextElement(Room.Name).ToUpperInvariant();
-        public string Preview => Room.Timeline.LastOrDefault(e => e.Type != "m.reaction") is { } e
+        public string Preview => Room.IsSpace
+            ? "Space" + (Room.Topic.Length > 0 ? " · " + Room.Topic : "")
+            : Room.Timeline.LastOrDefault(e => e.Type != "m.reaction") is { } e
             ? $"{Short(e.Sender)}: {(e.Mxc != null && IsFilename(e.Body) ? "image" : e.Body)}" : Room.Topic;
         public string Time => Room.LastTs == 0 ? ""
             : DateTimeOffset.FromUnixTimeMilliseconds(Room.LastTs).LocalDateTime.ToString("HH:mm");
@@ -81,6 +84,9 @@ public sealed partial class MainPage : Page
     private readonly Dictionary<string, RoomVm> _roomVmById = new();
     private string _spacesSignature = "";
     private string? _selectedSpaceId; // null = Home (all rooms)
+    // Decoded space avatars by mxc: rail rebuilds (selection/unread)
+    // must not flash initials while the cache file re-decodes.
+    private readonly Dictionary<string, BitmapImage> _spaceAvatars = new();
     private MatrixRoom? _current;
     private CancellationTokenSource? _syncCts;
     private bool _suppressSelection;
@@ -174,11 +180,18 @@ public sealed partial class MainPage : Page
             && _client.Rooms.TryGetValue(_selectedSpaceId, out var sp) ? sp : null;
         var title = space?.Name ?? "Home";
         if (HomeTitle.Text != title) HomeTitle.Text = title;
-        var ordered = _client.Rooms.Values.Where(r => !r.IsSpace)
-            .Where(r => space == null || space.Children.ContainsKey(r.Id))
+        // Home: every joined room. Space: recursive descendants —
+        // rooms under nested subspaces included, subspaces listed
+        // themselves (tap navigates into them).
+        var descendants = space == null ? null : DescendantIds(space);
+        var ordered = _client.Rooms.Values
+            .Where(r => descendants == null
+                ? r.Joined && !r.IsSpace
+                : descendants.Contains(r.Id))
             .Where(r => string.IsNullOrWhiteSpace(RoomSearch.Text)
                 || r.Name.Contains(RoomSearch.Text, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(r => r.LastTs).ToList();
+            .OrderByDescending(r => r.IsSpace)
+            .ThenByDescending(r => r.LastTs).ToList();
         var wanted = new HashSet<string>(ordered.Select(r => r.Id));
         for (int i = _rooms.Count - 1; i >= 0; i--)
             if (!wanted.Contains(_rooms[i].Room.Id)) _rooms.RemoveAt(i);
@@ -194,20 +207,20 @@ public sealed partial class MainPage : Page
             if (!vm.AvatarRequested && room.AvatarMxc.Length > 0)
             { vm.AvatarRequested = true; _ = LoadAvatarAsync(vm); }
         }
-        if (_current == null && _rooms.Count > 0)
+        if (_current == null && _rooms.FirstOrDefault(v => !v.Room.IsSpace) is { } first)
         {
             _suppressSelection = true;
-            Rooms.SelectedIndex = 0;
+            Rooms.SelectedItem = first;
             _suppressSelection = false;
-            SelectRoom(_rooms[0].Room, scrollBottom: true);
+            SelectRoom(first.Room, scrollBottom: true);
         }
         else if (_current != null)
         {
             var vm = _rooms.FirstOrDefault(v => v.Room.Id == _current.Id);
-            if (vm != null && !ReferenceEquals(Rooms.SelectedItem, vm))
+            if (!ReferenceEquals(Rooms.SelectedItem, vm))
             {
                 _suppressSelection = true;
-                Rooms.SelectedItem = vm;
+                Rooms.SelectedItem = vm; // null when filtered out
                 _suppressSelection = false;
             }
             if (changed.Contains(_current.Id)) UpdateTimeline();
@@ -253,8 +266,26 @@ public sealed partial class MainPage : Page
         string.IsNullOrEmpty(name) ? "?"
         : System.Globalization.StringInfo.GetNextTextElement(name).ToUpperInvariant();
 
-    private int SpaceUnread(MatrixRoom space) => space.Children.Keys
-        .Sum(id => _client.Rooms.TryGetValue(id, out var r) ? r.NotificationCount : 0);
+    // All ids under a space, walking m.space.child through nested
+    // subspaces. Cycle-safe; a room in two subspaces counts once.
+    private HashSet<string> DescendantIds(MatrixRoom space)
+    {
+        var seen = new HashSet<string>();
+        var stack = new Stack<string>(space.Children.Keys);
+        while (stack.Count > 0)
+        {
+            var id = stack.Pop();
+            if (!seen.Add(id)) continue;
+            if (_client.Rooms.TryGetValue(id, out var child))
+                foreach (var grand in child.Children.Keys) stack.Push(grand);
+        }
+        seen.Remove(space.Id);
+        return seen;
+    }
+
+    private int SpaceUnread(MatrixRoom space) => DescendantIds(space)
+        .Sum(id => _client.Rooms.TryGetValue(id, out var r) && !r.IsSpace
+            ? r.NotificationCount : 0);
 
     // Rail: Home + every joined space, recency order (like Eleflant,
     // not alphabetical), avatar image with initial fallback, tooltip
@@ -269,11 +300,15 @@ public sealed partial class MainPage : Page
             spaces.Select(s => $"{s.Id};{s.Name};{s.AvatarMxc};{SpaceUnread(s)}"));
         if (sig == _spacesSignature) return;
         _spacesSignature = sig;
+        double offset = SpacesScroll.VerticalOffset;
         SpacesRail.Children.Clear();
         SpacesRail.Children.Add(SpaceButton(null, "Home", "⌂", "", 0));
         foreach (var sp in spaces)
             SpacesRail.Children.Add(SpaceButton(sp.Id, sp.Name,
                 InitialOf(sp.Name), sp.AvatarMxc, SpaceUnread(sp)));
+        if (offset > 0) DispatcherQueue.TryEnqueue(
+            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+            () => SpacesScroll.ChangeView(null, offset, null, true));
     }
 
     private Button SpaceButton(string? id, string name, string initial,
@@ -294,8 +329,13 @@ public sealed partial class MainPage : Page
                 VerticalAlignment = VerticalAlignment.Center,
             },
         });
-        var img = new Image { Width = 44, Height = 44, Stretch = Stretch.UniformToFill };
-        grid.Children.Add(img);
+        // Ellipse clips the avatar to the circle; a square Image
+        // over the round initial left square corners. No avatar /
+        // load failure: brush stays empty, initial shows through.
+        var brush = new ImageBrush { Stretch = Stretch.UniformToFill };
+        if (_spaceAvatars.TryGetValue(avatarMxc, out var cached))
+            brush.ImageSource = cached;
+        grid.Children.Add(new Ellipse { Width = 44, Height = 44, Fill = brush });
         if (unread > 0)
             grid.Children.Add(new Border
             {
@@ -326,17 +366,20 @@ public sealed partial class MainPage : Page
         };
         ToolTipService.SetToolTip(b, name);
         b.Click += Space_Click;
-        if (avatarMxc.Length > 0)
-            _ = LoadSpaceAvatarAsync(avatarMxc, img);
+        if (avatarMxc.Length > 0 && brush.ImageSource == null)
+            _ = LoadSpaceAvatarAsync(avatarMxc, brush);
         return b;
     }
 
-    private async Task LoadSpaceAvatarAsync(string mxc, Image img)
+    private async Task LoadSpaceAvatarAsync(string mxc, ImageBrush brush)
     {
         try
         {
+            // Authenticated mxc thumbnail (ThumbnailAsync sends the
+            // bearer token); failure leaves the initial fallback.
             var bmp = await LoadBitmapAsync(mxc, 96);
-            if (bmp != null) DispatcherQueue.TryEnqueue(() => img.Source = bmp);
+            if (bmp != null) DispatcherQueue.TryEnqueue(() =>
+            { _spaceAvatars[mxc] = bmp; brush.ImageSource = bmp; });
         }
         catch { /* initial fallback stays */ }
     }
@@ -344,7 +387,9 @@ public sealed partial class MainPage : Page
     private void Rooms_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressSelection) return;
-        if (Rooms.SelectedItem is RoomVm vm && vm.Room.Id != _current?.Id)
+        if (Rooms.SelectedItem is not RoomVm vm) return;
+        if (vm.Room.IsSpace) SelectSpace(vm.Room.Id); // nested space
+        else if (vm.Room.Id != _current?.Id)
             SelectRoom(vm.Room, scrollBottom: true);
     }
 
@@ -611,12 +656,14 @@ public sealed partial class MainPage : Page
     private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) =>
         Refresh(_client.Rooms.Keys.ToList());
 
-    // Home = all rooms. A space filters the room list to its direct
-    // children; hierarchy fetch first so children outside the
-    // sliding-sync window still appear.
-    private async void Space_Click(object sender, RoutedEventArgs e)
+    private void Space_Click(object sender, RoutedEventArgs e) =>
+        SelectSpace((sender as Button)?.Tag as string);
+
+    // Home = all joined rooms. A space filters the room list to its
+    // recursive descendants; hierarchy fetch so children outside
+    // the sliding-sync window (and nested subspaces) still appear.
+    private async void SelectSpace(string? id)
     {
-        var id = (sender as Button)?.Tag as string;
         _selectedSpaceId = id;
         _spacesSignature = "";
         Refresh(_client.Rooms.Keys.ToList());
@@ -629,7 +676,9 @@ public sealed partial class MainPage : Page
             {
                 _spacesSignature = "";
                 Refresh(_client.Rooms.Keys.ToList());
-                Status.Text = $"space: {space.Name} · {space.Children.Count} rooms";
+                int rooms = DescendantIds(space).Count(cid =>
+                    !_client.Rooms.TryGetValue(cid, out var cr) || !cr.IsSpace);
+                Status.Text = $"space: {space.Name} · {rooms} rooms";
             }
         }
         catch (Exception ex) { Status.Text = "space load failed: " + ex.Message; }
