@@ -1,0 +1,475 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:app_links/app_links.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+// Real Matrix core, Dart HTTP implementation of MSC4186 simplified
+// sliding sync (deployed unstable endpoint). Chosen over Rust FFI for
+// this slice: no native build matrix, same code Windows/Android, and
+// sliding-sync is a plain POST long-poll. Rust SDK remains the path
+// when E2EE lands (Dart SDK has no sliding sync). Read-only: this
+// client never sends events; composer is disabled in the UI.
+
+class MxEvent {
+  MxEvent(this.id, this.type, this.sender, this.ts, this.content);
+  final String id, type, sender;
+  final int ts;
+  final Map<String, dynamic> content;
+  String get body => (content['body'] ?? '') as String;
+  String? get msgtype => content['msgtype'] as String?;
+  String? get mxc => content['url'] as String?;
+  bool get isMedia =>
+      msgtype == 'm.image' || msgtype == 'm.video' || msgtype == 'm.file';
+  bool mentions(String userId) {
+    final m = content['m.mentions'];
+    if (m is Map && m['user_ids'] is List) {
+      return (m['user_ids'] as List).contains(userId);
+    }
+    return body.contains(userId);
+  }
+
+  factory MxEvent.fromJson(Map<String, dynamic> j) => MxEvent(
+        j['event_id'] as String? ?? '',
+        j['type'] as String? ?? '',
+        j['sender'] as String? ?? '',
+        (j['origin_server_ts'] as num?)?.toInt() ?? 0,
+        (j['content'] as Map?)?.cast<String, dynamic>() ?? {},
+      );
+}
+
+class MxRoom {
+  MxRoom(this.id);
+  final String id;
+  String name = '';
+  String? avatarMxc;
+  String? topic;
+  bool isSpace = false;
+  bool encrypted = false;
+  int notificationCount = 0;
+  int highlightCount = 0;
+  String? prevBatch;
+  final events = <MxEvent>[];
+  final _ids = <String>{};
+  String get displayName => name.isEmpty ? id : name;
+  String get preview {
+    for (final e in events.reversed) {
+      if (e.type == 'm.room.message') {
+        return '${_local(e.sender)}: ${e.body}';
+      }
+      if (e.type == 'm.room.encrypted') return 'Encrypted message';
+    }
+    return topic ?? '';
+  }
+
+  static String _local(String mxid) =>
+      mxid.startsWith('@') ? mxid.substring(1).split(':').first : mxid;
+
+  void addEvents(List<dynamic> raw, {bool prepend = false}) {
+    final fresh = <MxEvent>[];
+    for (final r in raw) {
+      if (r is! Map) continue;
+      final e = MxEvent.fromJson(r.cast<String, dynamic>());
+      if (e.id.isEmpty || !_ids.add(e.id)) continue;
+      fresh.add(e);
+    }
+    if (prepend) {
+      events.insertAll(0, fresh);
+    } else {
+      events.addAll(fresh);
+      events.sort((a, b) => a.ts.compareTo(b.ts));
+    }
+  }
+}
+
+class Session {
+  Session({
+    required this.baseUrl,
+    required this.accessToken,
+    this.refreshToken,
+    required this.clientId,
+    required this.deviceId,
+    required this.tokenEndpoint,
+    this.revocationEndpoint,
+    this.userId = '',
+    this.expiresAt = 0,
+  });
+  String baseUrl, accessToken, clientId, deviceId, tokenEndpoint, userId;
+  String? refreshToken, revocationEndpoint;
+  int expiresAt;
+  Map<String, dynamic> toJson() => {
+        'baseUrl': baseUrl,
+        'accessToken': accessToken,
+        'refreshToken': refreshToken,
+        'clientId': clientId,
+        'deviceId': deviceId,
+        'tokenEndpoint': tokenEndpoint,
+        'revocationEndpoint': revocationEndpoint,
+        'userId': userId,
+        'expiresAt': expiresAt,
+      };
+  factory Session.fromJson(Map<String, dynamic> j) => Session(
+        baseUrl: j['baseUrl'] as String,
+        accessToken: j['accessToken'] as String,
+        refreshToken: j['refreshToken'] as String?,
+        clientId: j['clientId'] as String,
+        deviceId: j['deviceId'] as String,
+        tokenEndpoint: j['tokenEndpoint'] as String,
+        revocationEndpoint: j['revocationEndpoint'] as String?,
+        userId: j['userId'] as String? ?? '',
+        expiresAt: (j['expiresAt'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class MatrixClient {
+  MatrixClient({FlutterSecureStorage? storage})
+      : _storage = storage ?? const FlutterSecureStorage();
+  final FlutterSecureStorage _storage;
+  final _http = HttpClient();
+  Session? session;
+  final rooms = <String, MxRoom>{};
+  String? _pos;
+  bool _running = false;
+  bool autoSync = true;
+  String? selectedRoomId;
+  final changes = StreamController<void>.broadcast();
+  String? lastError;
+
+  List<MxRoom> get roomList {
+    final list = rooms.values.where((r) => !r.isSpace).toList()
+      ..sort((a, b) {
+        final at = a.events.isEmpty ? 0 : a.events.last.ts;
+        final bt = b.events.isEmpty ? 0 : b.events.last.ts;
+        return bt.compareTo(at);
+      });
+    return list;
+  }
+
+  List<MxRoom> get spaces =>
+      rooms.values.where((r) => r.isSpace).toList();
+
+  Future<dynamic> _req(String method, Uri uri,
+      {Object? json, Map<String, String>? form, bool auth = true}) async {
+    final req = await _http.openUrl(method, uri);
+    req.headers.set('accept', 'application/json');
+    if (auth && session != null) {
+      req.headers.set('authorization', 'Bearer ${session!.accessToken}');
+    }
+    if (json != null) {
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode(json));
+    } else if (form != null) {
+      req.headers.contentType =
+          ContentType('application', 'x-www-form-urlencoded');
+      req.write(Uri(queryParameters: form).query);
+    }
+    final res = await req.close();
+    final text = await utf8.decoder.bind(res).join();
+    if (res.statusCode == 401 && auth && session?.refreshToken != null) {
+      await _refresh();
+      return _req(method, uri, json: json, form: form, auth: auth);
+    }
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw Exception('HTTP ${res.statusCode}: $text');
+    }
+    return text.isEmpty ? null : jsonDecode(text);
+  }
+
+  Future<void> restore() async {
+    final raw = await _storage.read(key: 'eleflant_session');
+    if (raw == null) return;
+    session = Session.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+    if (session!.expiresAt > 0 &&
+        DateTime.now().millisecondsSinceEpoch > session!.expiresAt &&
+        session!.refreshToken != null) {
+      await _refresh();
+    }
+  }
+
+  Future<void> _save() => _storage.write(
+      key: 'eleflant_session', value: jsonEncode(session!.toJson()));
+
+  Future<void> _refresh() async {
+    final s = session!;
+    final j = await _req('POST', Uri.parse(s.tokenEndpoint), auth: false,
+        form: {
+          'grant_type': 'refresh_token',
+          'refresh_token': s.refreshToken!,
+          'client_id': s.clientId,
+        }) as Map<String, dynamic>;
+    s.accessToken = j['access_token'] as String;
+    if (j['refresh_token'] is String) s.refreshToken = j['refresh_token'];
+    s.expiresAt = DateTime.now().millisecondsSinceEpoch +
+        ((j['expires_in'] as num?)?.toInt() ?? 300) * 1000;
+    await _save();
+  }
+
+  String _rand(int bytes) {
+    final r = Random.secure();
+    return base64Url
+        .encode(List.generate(bytes, (_) => r.nextInt(256)))
+        .replaceAll('=', '');
+  }
+
+  /// OIDC authorization-code + PKCE against MAS (matrix.org SSO).
+  /// Windows/Linux: loopback redirect. Android: eleflant:// scheme.
+  Future<void> login(String server) async {
+    var base = server.trim();
+    if (!base.startsWith('http')) base = 'https://$base';
+    // .well-known discovery
+    try {
+      final wk = await _req(
+          'GET', Uri.parse('$base/.well-known/matrix/client'),
+          auth: false) as Map<String, dynamic>;
+      base = (wk['m.homeserver'] as Map)['base_url'] as String;
+    } catch (_) {/* base may already be the client URL */}
+    final meta = await _req(
+        'GET', Uri.parse('$base/_matrix/client/v1/auth_metadata'),
+        auth: false) as Map<String, dynamic>;
+    final isAndroid = Platform.isAndroid;
+    final redirect = isAndroid
+        ? 'eleflant://callback'
+        : 'http://127.0.0.1/callback'; // registered port-less (RFC 8252)
+    final reg = await _req(
+        'POST', Uri.parse(meta['registration_endpoint'] as String),
+        auth: false,
+        json: {
+          'client_name': 'Eleflant',
+          'client_uri': 'https://github.com/MLG-SERBUR/matrix-client',
+          'application_type': 'native',
+          'token_endpoint_auth_method': 'none',
+          'redirect_uris': [redirect],
+          'grant_types': ['authorization_code', 'refresh_token'],
+          'response_types': ['code'],
+        }) as Map<String, dynamic>;
+    final clientId = reg['client_id'] as String;
+    final deviceId =
+        List.generate(10, (_) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[Random.secure().nextInt(36)]).join();
+    final verifier = _rand(32);
+    final challenge =
+        base64Url.encode(sha256.convert(utf8.encode(verifier)).bytes).replaceAll('=', '');
+    final state = _rand(16);
+
+    HttpServer? server_;
+    var actualRedirect = redirect;
+    Future<Uri> callbackFuture;
+    if (isAndroid) {
+      callbackFuture = AppLinks()
+          .uriLinkStream
+          .firstWhere((u) => u.scheme == 'eleflant')
+          .timeout(const Duration(minutes: 5));
+    } else {
+      server_ = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      actualRedirect = 'http://127.0.0.1:${server_.port}/callback';
+      callbackFuture = server_.first.then((req) async {
+        req.response
+          ..headers.contentType = ContentType.html
+          ..write('<h2>Eleflant signed in. You can close this tab.</h2>');
+        await req.response.close();
+        return req.uri;
+      }).timeout(const Duration(minutes: 5));
+    }
+    final authUri = Uri.parse(meta['authorization_endpoint'] as String)
+        .replace(queryParameters: {
+      'response_type': 'code',
+      'response_mode': 'query',
+      'client_id': clientId,
+      'redirect_uri': actualRedirect,
+      'scope': 'urn:matrix:client:api:* urn:matrix:client:device:$deviceId',
+      'state': state,
+      'code_challenge': challenge,
+      'code_challenge_method': 'S256',
+    });
+    if (!await launchUrl(authUri, mode: LaunchMode.externalApplication)) {
+      throw Exception('Could not open browser for sign-in');
+    }
+    final callback = await callbackFuture;
+    await server_?.close(force: true);
+    if (callback.queryParameters['state'] != state) {
+      throw Exception('Sign-in state mismatch');
+    }
+    final code = callback.queryParameters['code'];
+    if (code == null) {
+      throw Exception(
+          'Sign-in failed: ${callback.queryParameters['error'] ?? 'no code'}');
+    }
+    final tok = await _req(
+        'POST', Uri.parse(meta['token_endpoint'] as String),
+        auth: false,
+        form: {
+          'grant_type': 'authorization_code',
+          'code': code,
+          'redirect_uri': actualRedirect,
+          'client_id': clientId,
+          'code_verifier': verifier,
+        }) as Map<String, dynamic>;
+    session = Session(
+      baseUrl: base,
+      accessToken: tok['access_token'] as String,
+      refreshToken: tok['refresh_token'] as String?,
+      clientId: clientId,
+      deviceId: deviceId,
+      tokenEndpoint: meta['token_endpoint'] as String,
+      revocationEndpoint: meta['revocation_endpoint'] as String?,
+      expiresAt: DateTime.now().millisecondsSinceEpoch +
+          ((tok['expires_in'] as num?)?.toInt() ?? 300) * 1000,
+    );
+    final who = await _req(
+        'GET', Uri.parse('$base/_matrix/client/v3/account/whoami'))
+        as Map<String, dynamic>;
+    session!.userId = who['user_id'] as String? ?? '';
+    await _save();
+  }
+
+  Future<void> logout() async {
+    stopSync();
+    final s = session;
+    if (s?.revocationEndpoint != null) {
+      try {
+        await _req('POST', Uri.parse(s!.revocationEndpoint!), auth: false,
+            form: {
+              'token': s.refreshToken ?? s.accessToken,
+              'client_id': s.clientId,
+            });
+      } catch (_) {}
+    }
+    session = null;
+    rooms.clear();
+    _pos = null;
+    await _storage.delete(key: 'eleflant_session');
+    changes.add(null);
+  }
+
+  static const _requiredState = [
+    ['m.room.name', ''],
+    ['m.room.avatar', ''],
+    ['m.room.topic', ''],
+    ['m.room.create', ''],
+    ['m.room.encryption', ''],
+    ['m.room.member', r'$LAZY'],
+  ];
+
+  Map<String, dynamic> syncRequest() => {
+        'conn_id': 'eleflant',
+        'lists': {
+          'all': {
+            'ranges': [
+              [0, 199]
+            ],
+            'sort': ['by_recency', 'by_name'],
+            'timeline_limit': 20,
+            'required_state': _requiredState,
+          }
+        },
+        if (selectedRoomId != null)
+          'room_subscriptions': {
+            selectedRoomId: {
+              'timeline_limit': 50,
+              'required_state': _requiredState,
+            }
+          },
+        'extensions': {
+          'receipts': {'enabled': true},
+        },
+      };
+
+  void applySync(Map<String, dynamic> j) {
+    _pos = j['pos'] as String? ?? _pos;
+    final rawRooms = (j['rooms'] as Map?) ?? {};
+    rawRooms.forEach((id, raw) {
+      if (raw is! Map) return;
+      final r = rooms.putIfAbsent(id as String, () => MxRoom(id));
+      final m = raw.cast<String, dynamic>();
+      if (m['name'] is String) r.name = m['name'];
+      if (m['avatar'] is String) r.avatarMxc = m['avatar'];
+      r.notificationCount =
+          (m['notification_count'] as num?)?.toInt() ?? r.notificationCount;
+      r.highlightCount =
+          (m['highlight_count'] as num?)?.toInt() ?? r.highlightCount;
+      if (m['prev_batch'] is String) r.prevBatch = m['prev_batch'];
+      for (final s in (m['required_state'] as List?) ?? []) {
+        if (s is! Map) continue;
+        final c = (s['content'] as Map?) ?? {};
+        switch (s['type']) {
+          case 'm.room.name':
+            if (c['name'] is String) r.name = c['name'];
+          case 'm.room.avatar':
+            if (c['url'] is String) r.avatarMxc = c['url'];
+          case 'm.room.topic':
+            if (c['topic'] is String) r.topic = c['topic'];
+          case 'm.room.create':
+            r.isSpace = c['type'] == 'm.space';
+          case 'm.room.encryption':
+            r.encrypted = true;
+        }
+      }
+      r.addEvents((m['timeline'] as List?) ?? []);
+    });
+    changes.add(null);
+  }
+
+  Future<void> syncOnce({int timeoutMs = 0}) async {
+    final s = session!;
+    final uri = Uri.parse(
+            '${s.baseUrl}/_matrix/client/unstable/org.matrix.simplified_msc3575/sync')
+        .replace(queryParameters: {
+      if (_pos != null) 'pos': _pos!,
+      'timeout': '$timeoutMs',
+    });
+    final j = await _req('POST', uri, json: syncRequest())
+        as Map<String, dynamic>;
+    applySync(j);
+  }
+
+  Future<void> loadOlder(MxRoom room) async {
+    if (room.prevBatch == null) return;
+    final s = session!;
+    final uri = Uri.parse(
+            '${s.baseUrl}/_matrix/client/v3/rooms/${Uri.encodeComponent(room.id)}/messages')
+        .replace(queryParameters: {
+      'dir': 'b',
+      'from': room.prevBatch!,
+      'limit': '50',
+    });
+    final j = await _req('GET', uri) as Map<String, dynamic>;
+    final chunk = ((j['chunk'] as List?) ?? []).reversed.toList();
+    room.addEvents(chunk, prepend: true);
+    room.prevBatch = j['end'] as String?;
+    changes.add(null);
+  }
+
+  void startSync() {
+    if (_running) return;
+    _running = true;
+    () async {
+      var first = true;
+      while (_running) {
+        try {
+          await syncOnce(timeoutMs: first ? 0 : 30000);
+          first = false;
+          lastError = null;
+        } catch (e) {
+          lastError = '$e';
+          changes.add(null);
+          await Future<void>.delayed(const Duration(seconds: 5));
+        }
+      }
+    }();
+  }
+
+  void stopSync() => _running = false;
+
+  String? thumbnailUrl(String? mxc, {int width = 800, int height = 600}) {
+    if (mxc == null || !mxc.startsWith('mxc://')) return null;
+    final parts = mxc.substring(6).split('/');
+    if (parts.length < 2) return null;
+    return '${session!.baseUrl}/_matrix/client/v1/media/thumbnail/${parts[0]}/${parts[1]}?width=$width&height=$height&method=scale';
+  }
+
+  Map<String, String> get authHeaders =>
+      {'authorization': 'Bearer ${session!.accessToken}'};
+}

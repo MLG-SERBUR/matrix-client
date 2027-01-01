@@ -2,3 +2,6 @@ build/
 .dart_tool/
 .packages
 *.iml
+.flutter-plugins-dependencies
+.idea/
+Elephano/

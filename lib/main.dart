@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'loopback_page.dart';
+import 'matrix.dart';
 import 'shell.dart';
 import 'soak_page.dart';
 
@@ -29,7 +30,7 @@ class EleflantApp extends StatelessWidget {
         theme: ThemeData.dark(useMaterial3: true),
         home: soakDir != null
             ? SoakPage(argDir: soakDir!.isEmpty ? null : soakDir)
-            : const ShellPage(),
+            : const LoginGate(),
       );
 }
 
@@ -119,6 +120,94 @@ class _TimelinePageState extends State<TimelinePage> {
               ]),
         ),
       ]),
+    );
+  }
+}
+
+class LoginGate extends StatefulWidget {
+  const LoginGate({super.key});
+  @override
+  State<LoginGate> createState() => _LoginGateState();
+}
+
+class _LoginGateState extends State<LoginGate> {
+  final _client = MatrixClient();
+  final _server = TextEditingController(text: 'matrix.org');
+  bool _ready = false;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _client.restore().then((_) {
+      if (mounted) setState(() => _ready = true);
+    }).catchError((Object e) {
+      if (mounted) setState(() { _ready = true; _error = '$e'; });
+    });
+  }
+
+  Future<void> _login() async {
+    setState(() { _busy = true; _error = null; });
+    try {
+      await _client.login(_server.text);
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_ready) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (_client.session != null) {
+      return ShellPage(
+          client: _client, onLogout: () => setState(() {}));
+    }
+    return Scaffold(
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const Icon(Icons.forum, size: 64, color: Colors.teal),
+              const SizedBox(height: 16),
+              const Text('Eleflant',
+                  style: TextStyle(fontSize: 32, fontWeight: FontWeight.w700)),
+              const Text('Read-only test build. Sending disabled.'),
+              const SizedBox(height: 24),
+              TextField(
+                controller: _server,
+                decoration: const InputDecoration(
+                    labelText: 'Homeserver', border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: _busy ? null : _login,
+                icon: _busy
+                    ? const SizedBox(
+                        width: 18, height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.login),
+                label: Text(_busy
+                    ? 'Waiting for browser sign-in…'
+                    : 'Sign in with SSO'),
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 16),
+                  child: Text(_error!,
+                      style: const TextStyle(color: Colors.redAccent)),
+                ),
+            ]),
+          ),
+        ),
+      ),
     );
   }
 }

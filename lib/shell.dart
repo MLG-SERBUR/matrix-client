@@ -1,61 +1,122 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'loopback_page.dart';
+import 'matrix.dart';
 import 'smooth_scroll.dart';
 import 'soak_page.dart';
 
-// Element X-inspired shell (layout patterns only, no copied assets/code).
-// Mock data; login/sync/calls wiring are later slices.
-class _Room {
-  const _Room(this.name, this.preview, this.unread, this.space, this.color);
-  final String name, preview, space;
-  final int unread;
-  final Color color;
-}
-
-const _spaces = ['Home', 'Dev', 'Friends', 'Matrix'];
-const _rooms = [
-  _Room('General', 'Mina: shipped the fix', 12, 'Dev', Colors.teal),
-  _Room('Design', 'Jon: new mock attached', 3, 'Dev', Colors.indigo),
-  _Room('Weekend plans', 'Ana: trail at 9?', 0, 'Friends', Colors.orange),
-  _Room('Announcements', 'Release notes posted', 1, 'Matrix', Colors.green),
-  _Room('Random', '2500 messages, photo dump', 47, 'Friends', Colors.purple),
-  _Room('Support', 'Kai: thanks, resolved', 0, 'Matrix', Colors.blueGrey),
-];
-
+// Element X-inspired shell over real sliding-sync data. Read-only:
+// sending disabled as a testing precaution (composer inert).
 class ShellPage extends StatefulWidget {
-  const ShellPage({super.key});
+  const ShellPage({super.key, required this.client, required this.onLogout});
+  final MatrixClient client;
+  final VoidCallback onLogout;
   @override
   State<ShellPage> createState() => _ShellPageState();
 }
 
 class _ShellPageState extends State<ShellPage> {
-  int _space = 0;
-  int _room = 0;
-  int _tab = 0; // 0 chat, 1 inbox, 2 call, 3 settings
+  int _tab = 0;
   String _query = '';
-  final _composer = TextEditingController();
-  final _sent = <int, List<String>>{};
+  String? _roomId;
+  String? _highlightEventId;
   final _volumes = <double>[1, .7, 1.4, .3];
-  bool _reply = false;
-  final _timelines = <int, SmoothScrollController>{};
+  final _timelines = <String, SmoothScrollController>{};
+  final _eventKeys = <String, GlobalKey>{};
+  StreamSubscription<void>? _sub;
+  bool _showBottomButton = false;
+
+  MatrixClient get c => widget.client;
+  MxRoom? get _room => _roomId == null ? null : c.rooms[_roomId];
   SmoothScrollController get _timeline =>
-      _timelines.putIfAbsent(_room, SmoothScrollController.new);
+      _timelines.putIfAbsent(_roomId ?? '', SmoothScrollController.new);
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = c.changes.stream.listen((_) {
+      if (!mounted) return;
+      if (_roomId == null && c.roomList.isNotEmpty) {
+        _select(c.roomList.first.id, jumpBottom: true);
+      }
+      setState(() {});
+    });
+    if (c.roomList.isNotEmpty) { _roomId = c.roomList.first.id; c.selectedRoomId = _roomId; }
+    if (c.autoSync) c.startSync();
+  }
 
   @override
   void dispose() {
-    for (final c in _timelines.values) {
-      c.dispose();
+    _sub?.cancel();
+    for (final t in _timelines.values) {
+      t.dispose();
     }
-    _composer.dispose();
     super.dispose();
   }
 
-  List<_Room> get _visible => _rooms
-      .where((r) =>
-          (_space == 0 || r.space == _spaces[_space]) &&
-          r.name.toLowerCase().contains(_query.toLowerCase()))
-      .toList();
+  void _select(String roomId, {String? eventId, bool jumpBottom = false}) {
+    setState(() {
+      _roomId = roomId;
+      _tab = 0;
+      _highlightEventId = eventId;
+    });
+    c.selectedRoomId = roomId;
+    if (c.autoSync) c.syncOnce().catchError((_) {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (eventId != null) {
+        _jumpToEvent(eventId);
+      } else if (jumpBottom) {
+        _jumpBottom(animate: false);
+      }
+    });
+  }
+
+  void _jumpToEvent(String eventId) {
+    final ctx = _eventKeys[eventId]?.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(ctx,
+          alignment: 0.3, duration: const Duration(milliseconds: 350));
+      return;
+    }
+    // Not built yet (virtualized): estimate by index fraction, then retry.
+    final room = _room;
+    if (room == null || !_timeline.hasClients) return;
+    final i = room.events.indexWhere((e) => e.id == eventId);
+    if (i < 0) return;
+    final max = _timeline.position.maxScrollExtent;
+    _timeline.jumpTo(max * i / room.events.length);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx2 = _eventKeys[eventId]?.currentContext;
+      if (ctx2 != null) {
+        Scrollable.ensureVisible(ctx2, alignment: 0.3);
+      }
+    });
+  }
+
+  void _jumpBottom({bool animate = true}) {
+    if (!_timeline.hasClients) return;
+    final max = _timeline.position.maxScrollExtent;
+    if (animate) {
+      _timeline.animateTo(max,
+          duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
+    } else {
+      _timeline.jumpTo(max);
+    }
+  }
+
+  void _jumpUnread() {
+    final room = _room;
+    if (room == null || room.events.isEmpty) return;
+    final unread = room.notificationCount;
+    final i = unread > 0
+        ? (room.events.length - unread).clamp(0, room.events.length - 1)
+        : room.events.length - 1;
+    _highlightEventId = room.events[i].id;
+    _jumpToEvent(room.events[i].id);
+    setState(() {});
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -93,23 +154,22 @@ class _ShellPageState extends State<ShellPage> {
         color: const Color(0xFF15181D),
         child: Column(children: [
           const SizedBox(height: 14),
-          for (var i = 0; i < _spaces.length; i++)
+          Tooltip(
+            message: 'Home',
+            child: CircleAvatar(
+                radius: 22,
+                backgroundColor: Colors.teal,
+                child: const Icon(Icons.home)),
+          ),
+          for (final s in c.spaces.take(8))
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 5),
               child: Tooltip(
-                message: _spaces[i],
-                child: InkWell(
-                  onTap: () => setState(() {
-                    _space = i;
-                    _tab = 0;
-                  }),
-                  child: CircleAvatar(
+                message: s.displayName,
+                child: CircleAvatar(
                     radius: 22,
-                    backgroundColor:
-                        i == _space ? Colors.teal : const Color(0xFF2A2F36),
-                    child: Text(_spaces[i][0]),
-                  ),
-                ),
+                    backgroundColor: const Color(0xFF2A2F36),
+                    child: Text(s.displayName.characters.first)),
               ),
             ),
           const Spacer(),
@@ -129,78 +189,135 @@ class _ShellPageState extends State<ShellPage> {
         ]),
       );
 
-  Widget _roomList() => Material(
-        color: const Color(0xFF1B1F26),
-        child: Column(children: [
-          Padding(
-            padding: const EdgeInsets.all(14),
-            child: Column(children: [
-              Row(children: [
-                Text(_spaces[_space],
-                    style: const TextStyle(
-                        fontSize: 20, fontWeight: FontWeight.w700)),
-                const Spacer(),
-                IconButton(
-                    icon: const Icon(Icons.edit_square),
-                    onPressed: () {}),
-              ]),
-              TextField(
-                onChanged: (v) => setState(() => _query = v),
-                decoration: const InputDecoration(
-                  hintText: 'Search rooms',
-                  prefixIcon: Icon(Icons.search),
-                  filled: true,
-                  border: OutlineInputBorder(
-                      borderSide: BorderSide.none,
-                      borderRadius: BorderRadius.all(Radius.circular(10))),
-                ),
-              ),
+  Widget _avatar(MxRoom r) {
+    final url = c.thumbnailUrl(r.avatarMxc, width: 96, height: 96);
+    return CircleAvatar(
+      backgroundImage:
+          url == null ? null : NetworkImage(url, headers: c.authHeaders),
+      child: url == null ? Text(r.displayName.characters.first) : null,
+    );
+  }
+
+  Widget _roomList() {
+    final rooms = c.roomList
+        .where((r) =>
+            r.displayName.toLowerCase().contains(_query.toLowerCase()))
+        .toList();
+    return Material(
+      color: const Color(0xFF1B1F26),
+      child: Column(children: [
+        Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(children: [
+            Row(children: [
+              const Text('Home',
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+              const Spacer(),
+              if (c.lastError != null)
+                Tooltip(
+                    message: c.lastError!,
+                    child: const Icon(Icons.cloud_off, color: Colors.orange)),
             ]),
-          ),
-          Expanded(
-            child: ListView.builder(
-              itemCount: _visible.length,
-              itemBuilder: (_, i) {
-                final r = _visible[i];
-                return ListTile(
-                  selected: _rooms.indexOf(r) == _room,
-                  leading: CircleAvatar(
-                      backgroundColor: r.color, child: Text(r.name[0])),
-                  title: Text(r.name,
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(r.preview,
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
-                  trailing: r.unread == 0
-                      ? const Text('12:04')
-                      : Badge(label: Text('${r.unread}')),
-                  onTap: () => setState(() {
-                    _room = _rooms.indexOf(r);
-                    _tab = 0;
-                  }),
-                );
-              },
+            TextField(
+              onChanged: (v) => setState(() => _query = v),
+              decoration: const InputDecoration(
+                hintText: 'Search rooms and messages',
+                prefixIcon: Icon(Icons.search),
+                filled: true,
+                border: OutlineInputBorder(
+                    borderSide: BorderSide.none,
+                    borderRadius: BorderRadius.all(Radius.circular(10))),
+              ),
             ),
+          ]),
+        ),
+        if (_query.isNotEmpty) Expanded(child: _searchResults()),
+        if (_query.isEmpty)
+          Expanded(
+            child: rooms.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : ListView.builder(
+                    itemCount: rooms.length,
+                    itemBuilder: (_, i) {
+                      final r = rooms[i];
+                      return ListTile(
+                        selected: r.id == _roomId,
+                        leading: _avatar(r),
+                        title: Text(r.displayName,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(r.preview,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        trailing: r.notificationCount == 0
+                            ? null
+                            : Badge(
+                                backgroundColor: r.highlightCount > 0
+                                    ? Colors.red
+                                    : null,
+                                label: Text('${r.notificationCount}')),
+                        onTap: () => _select(r.id, jumpBottom: true),
+                      );
+                    },
+                  ),
           ),
-        ]),
-      );
+      ]),
+    );
+  }
+
+  Widget _searchResults() {
+    final q = _query.toLowerCase();
+    final hits = <(MxRoom, MxEvent)>[];
+    for (final r in c.roomList) {
+      for (final e in r.events) {
+        if (e.body.toLowerCase().contains(q)) hits.add((r, e));
+        if (hits.length >= 100) break;
+      }
+    }
+    if (hits.isEmpty) {
+      return const Center(child: Text('No loaded messages match'));
+    }
+    return ListView.builder(
+      itemCount: hits.length,
+      itemBuilder: (_, i) {
+        final (r, e) = hits[i];
+        return ListTile(
+          title: Text(r.displayName,
+              maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle:
+              Text(e.body, maxLines: 2, overflow: TextOverflow.ellipsis),
+          onTap: () => _select(r.id, eventId: e.id),
+        );
+      },
+    );
+  }
 
   Widget _chat() {
-    final room = _rooms[_room];
+    final room = _room;
+    if (room == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final unreadStart = room.notificationCount > 0
+        ? room.events.length - room.notificationCount
+        : -1;
     return Column(children: [
       AppBar(
         title: Row(children: [
-          CircleAvatar(backgroundColor: room.color, child: Text(room.name[0])),
+          _avatar(room),
           const SizedBox(width: 10),
-          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(room.name),
-            const Text('128 members', style: TextStyle(fontSize: 12)),
-          ]),
+          Expanded(
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(room.displayName, overflow: TextOverflow.ellipsis),
+                  Text(room.encrypted ? 'Encrypted' : (room.topic ?? ''),
+                      style: const TextStyle(fontSize: 12),
+                      overflow: TextOverflow.ellipsis),
+                ]),
+          ),
         ]),
         actions: [
           IconButton(
               icon: const Icon(Icons.call),
               onPressed: () => setState(() => _tab = 2)),
-          IconButton(icon: const Icon(Icons.search), onPressed: _search),
           IconButton(
               icon: const Icon(Icons.photo_library),
               tooltip: 'Media soak',
@@ -214,190 +331,184 @@ class _ShellPageState extends State<ShellPage> {
         ],
       ),
       Expanded(
-        child: SmoothTimeline(
-          controller: _timeline,
-          child: ListView.builder(
-          controller: _timeline,
-          key: ValueKey('timeline-${room.name}'),
-          padding: const EdgeInsets.all(16),
-          itemCount: _messageCount(room) + (_sent[_room]?.length ?? 0),
-          itemBuilder: (_, i) {
-            final sent = _sent[_room] ?? const <String>[];
-            if (i >= _messageCount(room)) {
-              return _msg('You', sent[i - _messageCount(room)], 'now');
-            }
-            return _roomMessage(room, i);
-          },
-          ),
-        ),
-      ),
-      if (_reply)
-        ListTile(
-          dense: true,
-          leading: const Icon(Icons.reply),
-          title: const Text('Replying to Mina'),
-          trailing: IconButton(
-              icon: const Icon(Icons.close),
-              onPressed: () => setState(() => _reply = false)),
-        ),
-      Padding(
-        padding: const EdgeInsets.all(10),
-        child: Row(children: [
-          IconButton(icon: const Icon(Icons.add_circle), onPressed: () {}),
-          Expanded(
-            child: TextField(
-              controller: _composer,
-              decoration: InputDecoration(
-                hintText: 'Message ${room.name}',
-                filled: true,
-                border: OutlineInputBorder(
-                    borderSide: BorderSide.none,
-                    borderRadius: BorderRadius.circular(22)),
+        child: Stack(children: [
+          NotificationListener<ScrollNotification>(
+            onNotification: (n) {
+              final show =
+                  n.metrics.maxScrollExtent - n.metrics.pixels > 600;
+              if (show != _showBottomButton) {
+                setState(() => _showBottomButton = show);
+              }
+              return false;
+            },
+            child: SmoothTimeline(
+              controller: _timeline,
+              child: ListView.builder(
+                controller: _timeline,
+                key: ValueKey('timeline-${room.id}'),
+                padding: const EdgeInsets.all(16),
+                itemCount: room.events.length + 1,
+                itemBuilder: (_, i) {
+                  if (i == 0) {
+                    return Center(
+                      child: TextButton(
+                        onPressed: () => c.loadOlder(room),
+                        child: const Text('Load older messages'),
+                      ),
+                    );
+                  }
+                  final e = room.events[i - 1];
+                  return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (i - 1 == unreadStart)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 8),
+                            child: Row(children: [
+                              Expanded(child: Divider(color: Colors.red)),
+                              Padding(
+                                  padding: EdgeInsets.symmetric(horizontal: 8),
+                                  child: Text('Unread',
+                                      style: TextStyle(color: Colors.red))),
+                              Expanded(child: Divider(color: Colors.red)),
+                            ]),
+                          ),
+                        Container(
+                          key: _eventKeys.putIfAbsent(e.id, GlobalKey.new),
+                          color: e.id == _highlightEventId
+                              ? Colors.teal.withValues(alpha: .25)
+                              : null,
+                          child: _event(room, e),
+                        ),
+                      ]);
+                },
               ),
-              onSubmitted: (_) => _send(),
             ),
           ),
-          IconButton(icon: const Icon(Icons.emoji_emotions), onPressed: () {}),
-          IconButton(
-              icon: const Icon(Icons.send),
-              onPressed: _send),
+          Positioned(
+            right: 16,
+            bottom: 16,
+            child: Column(children: [
+              if (room.notificationCount > 0)
+                FloatingActionButton.small(
+                  heroTag: 'unread',
+                  tooltip: 'Jump to unread',
+                  onPressed: _jumpUnread,
+                  child: Badge(
+                      label: Text('${room.notificationCount}'),
+                      child: const Icon(Icons.mark_chat_unread)),
+                ),
+              if (_showBottomButton) ...[
+                const SizedBox(height: 8),
+                FloatingActionButton.small(
+                  heroTag: 'bottom',
+                  tooltip: 'Scroll to bottom',
+                  onPressed: () => _jumpBottom(),
+                  child: const Icon(Icons.arrow_downward),
+                ),
+              ],
+            ]),
+          ),
         ]),
+      ),
+      const Padding(
+        padding: EdgeInsets.all(10),
+        child: TextField(
+          enabled: false,
+          decoration: InputDecoration(
+            hintText: 'Sending disabled (read-only test)',
+            prefixIcon: Icon(Icons.lock),
+            filled: true,
+            border: OutlineInputBorder(
+                borderSide: BorderSide.none,
+                borderRadius: BorderRadius.all(Radius.circular(22))),
+          ),
+        ),
       ),
     ]);
   }
 
-
-  int _messageCount(_Room room) => room.name == 'Random' ? 2500 : 120;
-
-  Widget _roomMessage(_Room room, int i) {
-    if (i == 0) {
-      return _msg('Mina', '${room.name} timeline starts here.', '09:41');
+  Widget _event(MxRoom room, MxEvent e) {
+    final who = e.sender.startsWith('@')
+        ? e.sender.substring(1).split(':').first
+        : e.sender;
+    final time = DateTime.fromMillisecondsSinceEpoch(e.ts);
+    final hhmm =
+        '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+    String body;
+    if (e.type == 'm.room.encrypted') {
+      body = '🔒 Encrypted message (decryption not yet supported)';
+    } else if (e.type == 'm.room.message') {
+      body = e.body;
+    } else if (e.type == 'm.reaction') {
+      return const SizedBox.shrink();
+    } else {
+      body = e.type;
     }
-    if (i == 1) {
-      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        _replyQuote('Jon', '${room.name}: latest update',
-            'Reply with image + caption in one message:', '09:43'),
-        _media(caption: '${room.name} caption travels with the image.'),
-      ]);
-    }
-    if (i % 5 == 4) {
-      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        _msg('Ana', '${room.name} media post ${i + 1}', '10:${(i % 60).toString().padLeft(2, '0')}',
-            reactions: i % 20 == 4 ? '👍 4   ❤️ 2   🎉 1' : null),
-        _media(caption: '${room.name} photo ${i + 1} caption'),
-      ]);
-    }
-    const people = ['Mina', 'Jon', 'Ana', 'Kai', 'Rin', 'Theo'];
-    return _msg(people[i % people.length],
-        '${room.name} message ${i + 1}: scroll, sync, replies and media stay in this room.',
-        '${9 + i ~/ 60}:${(i % 60).toString().padLeft(2, '0')}');
+    final thumb = e.isMedia ? c.thumbnailUrl(e.mxc) : null;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        CircleAvatar(child: Text(who.characters.first)),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('$who  $hhmm',
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            if (thumb != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Image.network(thumb,
+                      headers: c.authHeaders,
+                      width: 420,
+                      fit: BoxFit.cover,
+                      cacheWidth: 840,
+                      errorBuilder: (_, __, ___) =>
+                          const Icon(Icons.broken_image, size: 48)),
+                ),
+              ),
+            if (body.isNotEmpty) SelectableText(body),
+          ]),
+        ),
+      ]),
+    );
   }
 
-  void _send() {
-    final t = _composer.text.trim();
-    if (t.isEmpty) return;
-    setState(() {
-      (_sent[_room] ??= []).add(t);
-      _composer.clear();
-      _reply = false;
-    });
+  Widget _inbox() {
+    final userId = c.session?.userId ?? '';
+    final hits = <(MxRoom, MxEvent)>[];
+    for (final r in c.roomList) {
+      for (final e in r.events) {
+        if (e.sender != userId && e.mentions(userId)) hits.add((r, e));
+      }
+    }
+    hits.sort((a, b) => b.$2.ts.compareTo(a.$2.ts));
+    return Scaffold(
+      appBar: AppBar(title: const Text('Inbox')),
+      body: hits.isEmpty
+          ? const Center(child: Text('No mentions in loaded messages'))
+          : ListView.builder(
+              itemCount: hits.length,
+              itemBuilder: (_, i) {
+                final (r, e) = hits[i];
+                return ListTile(
+                  leading: _avatar(r),
+                  title: Text('${r.displayName} — mentioned you'),
+                  subtitle: Text(e.body,
+                      maxLines: 2, overflow: TextOverflow.ellipsis),
+                  onTap: () => _select(r.id, eventId: e.id),
+                );
+              },
+            ),
+    );
   }
-
-  Widget _msg(String who, String body, String time, {String? reactions}) =>
-      Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          CircleAvatar(child: Text(who[0])),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('$who  $time',
-                      style: const TextStyle(fontWeight: FontWeight.w700)),
-                  Text(body),
-                  if (reactions != null)
-                    Padding(
-                        padding: const EdgeInsets.only(top: 5),
-                        child: Chip(label: Text(reactions))),
-                ]),
-          ),
-          IconButton(
-              icon: const Icon(Icons.reply, size: 18),
-              onPressed: () => setState(() => _reply = true)),
-        ]),
-      );
-
-  Widget _replyQuote(String who, String quote, String body, String time) =>
-      Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          CircleAvatar(child: Text(who[0])),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('$who  $time',
-                      style: const TextStyle(fontWeight: FontWeight.w700)),
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                        border: const Border(
-                            left: BorderSide(color: Colors.teal, width: 3)),
-                        color: const Color(0xFF22272F)),
-                    child: Text(quote),
-                  ),
-                  Text(body),
-                ]),
-          ),
-        ]),
-      );
-
-  Widget _media({String caption = 'Caption travels with the image, mentions included.'}) => Padding(
-        padding: const EdgeInsets.only(left: 50, bottom: 8),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          ClipRRect(
-            borderRadius: BorderRadius.circular(12),
-            child: Container(
-              width: 420,
-              height: 230,
-              decoration: const BoxDecoration(
-                  gradient: LinearGradient(
-                      colors: [Colors.teal, Colors.indigo, Colors.orange])),
-              child: const Center(
-                  child: Icon(Icons.image, size: 64, color: Colors.white70)),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.only(top: 6),
-            child: Text(caption),
-          ),
-        ]),
-      );
-
-  Widget _inbox() => Scaffold(
-        appBar: AppBar(title: const Text('Inbox')),
-        body: ListView(children: [
-          for (final (who, what, room) in [
-            ('Mina', 'mentioned you', 'General'),
-            ('Ana', 'replied to you', 'Weekend plans'),
-            ('Kai', 'invited you to a call', 'Support'),
-          ])
-            ListTile(
-              leading: CircleAvatar(child: Text(who[0])),
-              title: Text('$who $what'),
-              subtitle: Text(room),
-              trailing: const Badge(label: Text('1')),
-              onTap: () => setState(() => _tab = 0),
-            ),
-        ]),
-      );
 
   Widget _call() {
     const names = ['Mina (camera)', 'Jon (screen)', 'Ana (camera)', 'Kai'];
     return Scaffold(
-      appBar: AppBar(title: const Text('Call — General')),
+      appBar: AppBar(title: Text('Call — ${_room?.displayName ?? ''} (mock)')),
       body: Column(children: [
         Expanded(
           child: GridView.count(
@@ -438,23 +549,6 @@ class _ShellPageState extends State<ShellPage> {
             ],
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-            IconButton.filled(icon: const Icon(Icons.mic), onPressed: () {}),
-            const SizedBox(width: 12),
-            IconButton.filled(
-                icon: const Icon(Icons.videocam), onPressed: () {}),
-            const SizedBox(width: 12),
-            IconButton.filled(
-                icon: const Icon(Icons.screen_share), onPressed: () {}),
-            const SizedBox(width: 12),
-            IconButton.filled(
-                style: IconButton.styleFrom(backgroundColor: Colors.red),
-                icon: const Icon(Icons.call_end),
-                onPressed: () => setState(() => _tab = 0)),
-          ]),
-        ),
       ]),
     );
   }
@@ -462,66 +556,21 @@ class _ShellPageState extends State<ShellPage> {
   Widget _settings() => Scaffold(
         appBar: AppBar(title: const Text('Settings')),
         body: ListView(children: [
-          const ListTile(
-              leading: CircleAvatar(child: Text('Y')),
-              title: Text('You'),
-              subtitle: Text('@you:example.org')),
-          for (final (icon, title, sub) in [
-            (Icons.notifications, 'Notifications', 'Mentions and replies'),
-            (Icons.lock, 'Encryption', 'Key backup and verification'),
-            (Icons.palette, 'Appearance', 'Dark, compact timeline'),
-            (Icons.call, 'Calls', 'Devices, echo cancellation'),
-            (Icons.storage, 'Storage', 'Media cache limits'),
-          ])
-            ListTile(
-                leading: Icon(icon),
-                title: Text(title),
-                subtitle: Text(sub),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () {}),
+          ListTile(
+              leading: const CircleAvatar(child: Icon(Icons.person)),
+              title: Text(c.session?.userId ?? ''),
+              subtitle: Text(c.session?.baseUrl ?? '')),
+          ListTile(
+              leading: const Icon(Icons.lock),
+              title: const Text('Read-only test mode'),
+              subtitle: const Text('Sending disabled')),
+          ListTile(
+              leading: const Icon(Icons.logout),
+              title: const Text('Log out'),
+              onTap: () async {
+                await c.logout();
+                widget.onLogout();
+              }),
         ]),
       );
-
-  void _search() => showSearch(
-        context: context,
-        delegate: _RoomSearch(_rooms, (r) {
-          setState(() {
-            _room = _rooms.indexOf(r);
-            _tab = 0;
-          });
-        }),
-      );
-}
-
-class _RoomSearch extends SearchDelegate<void> {
-  _RoomSearch(this.rooms, this.pick);
-  final List<_Room> rooms;
-  final void Function(_Room) pick;
-  @override
-  List<Widget> buildActions(BuildContext context) => [
-        IconButton(icon: const Icon(Icons.clear), onPressed: () => query = '')
-      ];
-  @override
-  Widget buildLeading(BuildContext context) => IconButton(
-      icon: const Icon(Icons.arrow_back),
-      onPressed: () => close(context, null));
-  @override
-  Widget buildResults(BuildContext context) => buildSuggestions(context);
-  @override
-  Widget buildSuggestions(BuildContext context) {
-    final hits = rooms
-        .where((r) => r.name.toLowerCase().contains(query.toLowerCase()))
-        .toList();
-    return ListView.builder(
-      itemCount: hits.length,
-      itemBuilder: (_, i) => ListTile(
-        title: Text(hits[i].name),
-        subtitle: Text(hits[i].preview),
-        onTap: () {
-          pick(hits[i]);
-          close(context, null);
-        },
-      ),
-    );
-  }
 }
