@@ -138,7 +138,9 @@ not that every feature ships at once.
    deleted-event view, bulk redact, chat export, directory
    browsing, moderation tooling.
 6. Auditable builds, no hidden scanning, updates preserve data,
-   regression discipline.
+   regression discipline: every reported bug is recorded in
+   [TESTS.md](TESTS.md) with steps and expected behaviour, and
+   both branches must pass it.
 7. Readable adaptable UI: theme/font/density controls, skimmable
    layout, same product model with platform-appropriate forms.
 

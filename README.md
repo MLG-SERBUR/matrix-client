@@ -16,6 +16,8 @@ companion to the other.
 - [REQUIREMENTS.md](REQUIREMENTS.md) — what the client must do.
 - [BENCHMARKS.md](BENCHMARKS.md) — measured stack comparisons.
   Newer results replace older ones; superseded numbers are marked.
+- [TESTS.md](TESTS.md) — regression checklist for both branches.
+  Every reported bug gets a row.
 
 ## Download
 
