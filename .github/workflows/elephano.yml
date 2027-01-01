@@ -5,6 +5,9 @@ on:
     branches: [uno]
 permissions:
   contents: write
+concurrency:
+  group: elephano-release
+  cancel-in-progress: false
 jobs:
   elephano-windows:
     runs-on: windows-latest
