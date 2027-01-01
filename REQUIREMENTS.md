@@ -19,6 +19,10 @@ not that every feature ships at once.
   Android arm64 is the primary target; armeabi (ARM32) is secondary.
 - **E2EE is a v1 gate**, not optional scope. Unencrypted rooms stay
   usable when verification or recovery fails.
+- **Element X is the UI base**: layout and interaction patterns
+  start from Element X, adapted to the product model above.
+- **Both sign-in methods**: SSO/OIDC (including matrix.org MAS)
+  and regular username/password login, on every platform.
 
 ## P0 — foundation
 
@@ -40,7 +44,13 @@ not that every feature ships at once.
    edits arrive, or history backfills; pinned to bottom only when
    the user is at the bottom; media previews reserve correct
    aspect ratio before load.
-6. Search that covers history: all-room and in-room, literal
+6. Timeline navigation: jump-to-unread (unread divider at the
+   read marker), scroll-to-bottom button when scrolled up,
+   jump-to-event from inbox/search/pins with highlight and back.
+   Smooth scrolling: animated mouse-wheel with accumulating
+   notches, natural trackpad, draggable scrollbar,
+   PageUp/PageDown/Home/End, per-room scroll position preserved.
+7. Search that covers history: all-room and in-room, literal
    substring/URL/stop-word search, filters (sender, room, date,
    has-media/link), encrypted rooms searched locally, honest
    coverage indicator, jump-to-message with highlight and back
@@ -93,7 +103,8 @@ not that every feature ships at once.
 
 ## P1 — finding things and notifications
 
-1. Mentions/replies inbox with jump-to-message; notification
+1. Mentions/replies inbox; clicking an entry jumps to that exact
+   event in its room, highlighted; notification
    centre; at-least-once delivery with deduplication; invites stay
    in the room list.
 2. Sender-controlled ping-on-reply with correct mention encoding.
@@ -114,23 +125,25 @@ not that every feature ships at once.
 
 ## P1 — account, encryption, trust
 
-1. Verification and key backup work first try, guided recovery,
+1. Sign-in: SSO/OIDC and regular username/password both offered,
+   homeserver discovery, secure token storage, refresh handling,
+   logout revokes; login failures explained in plain words.
+2. Verification and key backup work first try, guided recovery,
    never hard-block non-E2EE use behind verification.
-2. Session integrity: local data loss never silently logs out;
+3. Session integrity: local data loss never silently logs out;
    accurate device/session list; login failures explained.
-3. Presence with invisible mode and multi-account are candidates;
+4. Presence with invisible mode and multi-account are candidates;
    defaults and timing open.
-4. Power/moderation tools: hidden events/source view, raw state,
+5. Power/moderation tools: hidden events/source view, raw state,
    deleted-event view, bulk redact, chat export, directory
    browsing, moderation tooling.
-5. Auditable builds, no hidden scanning, updates preserve data,
+6. Auditable builds, no hidden scanning, updates preserve data,
    regression discipline.
-6. Readable adaptable UI: theme/font/density controls, skimmable
+7. Readable adaptable UI: theme/font/density controls, skimmable
    layout, same product model with platform-appropriate forms.
 
 ## Open decisions
 
-- Visual direction (original design vs familiar chat layout).
 - Thread model: contained vs forum/searchable.
 - Removed-from-room history visibility.
 - Presence defaults and invisible scope.
