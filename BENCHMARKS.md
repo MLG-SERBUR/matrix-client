@@ -62,10 +62,12 @@ crash at start after the same fix, `resources.pri` present.
 Verdict: NativeAOT viable for Avalonia and Uno in these spikes;
 not yet for MAUI/WinUI.
 
-## Android (ARM32, Android 9, 3.6 GB free, one APK at a time)
+## Android
 
-Floor device; newer devices will be faster. Timeline builds
-unless noted.
+Android arm64 is the primary target; armeabi (ARM32) is secondary.
+Results below are secondary ARM32 floor-device evidence (Android 9,
+3.6 GB free, one APK at a time); newer arm64 devices will be
+faster. Timeline builds unless noted.
 
 | Stack | Cold start | Memory | Notes |
 |---|---|---|---|

@@ -12,12 +12,11 @@ not that every feature ships at once.
 ## Decisions
 
 - **Sliding sync (MSC4186) hard-required.** No sync-v2 fallback.
-- **Accessibility weighted, not a gate.** Considered in stack
-  choice; not a pass/fail criterion and not device-tested currently.
 - **Push deferred.** Gateway/ringing design decided later.
 - **No upstream contribution.** Greenfield or fork only.
 - **Windows and Android co-priority.** Performance non-negotiable.
   Standalone/self-contained builds preferred everywhere possible.
+  Android arm64 is the primary target; armeabi (ARM32) is secondary.
 - **E2EE is a v1 gate**, not optional scope. Unencrypted rooms stay
   usable when verification or recovery fails.
 
