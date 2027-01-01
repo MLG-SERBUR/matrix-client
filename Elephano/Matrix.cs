@@ -87,21 +87,104 @@ public sealed class MatrixClient
     private static string B64Url(byte[] b) =>
         Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
-    // ---- OIDC login (authorization code + PKCE, dynamic registration) ----
-    public async Task LoginSsoAsync(string serverName, Action<string> status,
+    // Homeserver discovery: bare name or URL -> base_url via
+    // .well-known/matrix/client; input may already be the base URL.
+    private async Task<string> DiscoverHomeserverAsync(string serverName,
         CancellationToken ct)
     {
         var hs = serverName.Trim().TrimEnd('/');
-        if (!hs.StartsWith("http")) hs = "https://" + hs;
-        // Well-known discovery for bare server names.
+        if (hs.Length == 0) throw new InvalidOperationException("Enter a homeserver.");
+        if (!hs.StartsWith("http", StringComparison.OrdinalIgnoreCase)) hs = "https://" + hs;
         try
         {
             var wk = JsonDocument.Parse(await _http.GetStringAsync(
                 hs + "/.well-known/matrix/client", ct)).RootElement;
             hs = wk.GetProperty("m.homeserver").GetProperty("base_url").GetString()!.TrimEnd('/');
         }
+        catch (OperationCanceledException) { throw; }
         catch { /* hs may already be base url */ }
         Session.Homeserver = hs;
+        return hs;
+    }
+
+    // ---- Username/password login (m.login.password) ----
+    public async Task LoginPasswordAsync(string serverName, string username,
+        string password, Action<string> status, CancellationToken ct)
+    {
+        username = username.Trim();
+        if (username.Length == 0) throw new InvalidOperationException("Enter a username.");
+        if (password.Length == 0) throw new InvalidOperationException("Enter a password.");
+        // Full MXID @user:server with untouched homeserver field: discover
+        // from the MXID's server part.
+        if (username.StartsWith('@') && username.Contains(':')
+            && serverName.Trim() is "" or "matrix.org")
+            serverName = username[(username.IndexOf(':') + 1)..];
+        status("Finding homeserver…");
+        var hs = await DiscoverHomeserverAsync(serverName, ct);
+
+        // Check the server actually offers password login (some are SSO-only).
+        try
+        {
+            var flows = JsonDocument.Parse(await _http.GetStringAsync(
+                hs + "/_matrix/client/v3/login", ct)).RootElement;
+            var types = flows.GetProperty("flows").EnumerateArray()
+                .Select(f => f.GetProperty("type").GetString()).ToList();
+            if (!types.Contains("m.login.password"))
+                throw new InvalidOperationException(
+                    "This homeserver does not offer username/password login. Use SSO.");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (InvalidOperationException) { throw; }
+        catch { /* flow check best-effort; login attempt decides */ }
+
+        status("Signing in…");
+        var body = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["type"] = "m.login.password",
+            ["identifier"] = new Dictionary<string, object>
+            { ["type"] = "m.id.user", ["user"] = username },
+            ["password"] = password,
+            ["initial_device_display_name"] = "Elephano",
+        });
+        var resp = await _http.PostAsync(hs + "/_matrix/client/v3/login",
+            new StringContent(body, Encoding.UTF8, "application/json"), ct);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            string detail = text;
+            try
+            {
+                var err = JsonDocument.Parse(text).RootElement;
+                var code = err.TryGetProperty("errcode", out var c) ? c.GetString() : null;
+                var msg = err.TryGetProperty("error", out var m) ? m.GetString() : null;
+                detail = code switch
+                {
+                    "M_FORBIDDEN" => "Invalid username or password.",
+                    "M_USER_DEACTIVATED" => "This account has been deactivated.",
+                    "M_LIMIT_EXCEEDED" => "Too many attempts. Wait and try again.",
+                    _ => msg ?? text,
+                };
+            }
+            catch { }
+            throw new InvalidOperationException(detail);
+        }
+        var j = JsonDocument.Parse(text).RootElement;
+        Session = new MatrixSession
+        {
+            Homeserver = hs,
+            AccessToken = j.GetProperty("access_token").GetString()!,
+            UserId = j.GetProperty("user_id").GetString()!,
+            DeviceId = j.TryGetProperty("device_id", out var d) ? d.GetString() ?? "" : "",
+            RefreshToken = j.TryGetProperty("refresh_token", out var r) ? r.GetString() ?? "" : "",
+        };
+        TokenStore.Save(Session);
+    }
+
+    // ---- OIDC login (authorization code + PKCE, dynamic registration) ----
+    public async Task LoginSsoAsync(string serverName, Action<string> status,
+        CancellationToken ct)
+    {
+        var hs = await DiscoverHomeserverAsync(serverName, ct);
         var meta = JsonDocument.Parse(await _http.GetStringAsync(
             hs + "/_matrix/client/v1/auth_metadata", ct)).RootElement;
         Session.Issuer = meta.GetProperty("issuer").GetString()!;
@@ -217,7 +300,8 @@ public sealed class MatrixClient
         if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
         var resp = await _http.SendAsync(req, ct);
         if (resp.StatusCode == HttpStatusCode.Unauthorized && retry
-            && !string.IsNullOrEmpty(Session.RefreshToken))
+            && !string.IsNullOrEmpty(Session.RefreshToken)
+            && !string.IsNullOrEmpty(Session.ClientId))
         {
             var meta = JsonDocument.Parse(await _http.GetStringAsync(
                 Session.Homeserver + "/_matrix/client/v1/auth_metadata", ct)).RootElement;

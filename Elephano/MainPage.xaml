@@ -91,8 +91,12 @@
   <Grid x:Name="LoginOverlay" Background="#0B141A">
     <StackPanel MaxWidth="420" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="14" Padding="24">
       <TextBlock Text="Elephano" FontSize="34" FontWeight="Bold" Foreground="#00A884"/>
-      <TextBlock Text="Sign in with SSO. Read-only test build: sending is disabled." Foreground="#8696A0" TextWrapping="Wrap"/>
+      <TextBlock Text="Read-only test build: sending is disabled." Foreground="#8696A0" TextWrapping="Wrap"/>
       <TextBox x:Name="HomeserverBox" Text="matrix.org" Header="Homeserver"/>
+      <TextBox x:Name="UsernameBox" Header="Username" PlaceholderText="@user:matrix.org"/>
+      <PasswordBox x:Name="PasswordBox" Header="Password"/>
+      <Button x:Name="PasswordLoginButton" Content="Sign in" Click="PasswordLogin_Click" HorizontalAlignment="Stretch"/>
+      <TextBlock Text="or" HorizontalAlignment="Center" Foreground="#8696A0"/>
       <Button x:Name="LoginButton" Content="Sign in with SSO" Click="Login_Click" HorizontalAlignment="Stretch"/>
       <TextBlock x:Name="LoginStatus" Foreground="#E9EDEF" TextWrapping="Wrap"/>
     </StackPanel>

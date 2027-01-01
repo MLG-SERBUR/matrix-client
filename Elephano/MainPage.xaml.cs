@@ -41,18 +41,32 @@ public sealed partial class MainPage : Page
         if (_client.Restore()) { LoginOverlay.Visibility = Visibility.Collapsed; StartSync(); }
     }
 
-    private async void Login_Click(object sender, RoutedEventArgs e)
+    private async void Login_Click(object sender, RoutedEventArgs e) =>
+        await LoginAsync(() => _client.LoginSsoAsync(HomeserverBox.Text,
+            s => LoginStatus.Text = s, CancellationToken.None));
+
+    private async void PasswordLogin_Click(object sender, RoutedEventArgs e) =>
+        await LoginAsync(() => _client.LoginPasswordAsync(HomeserverBox.Text,
+            UsernameBox.Text, PasswordBox.Password,
+            s => LoginStatus.Text = s, CancellationToken.None));
+
+    private async Task LoginAsync(Func<Task> login)
     {
         LoginButton.IsEnabled = false;
+        PasswordLoginButton.IsEnabled = false;
         try
         {
-            await _client.LoginSsoAsync(HomeserverBox.Text,
-                s => LoginStatus.Text = s, CancellationToken.None);
+            await login();
+            PasswordBox.Password = "";
             LoginOverlay.Visibility = Visibility.Collapsed;
             StartSync();
         }
         catch (Exception ex) { LoginStatus.Text = "Login failed: " + ex.Message; }
-        finally { LoginButton.IsEnabled = true; }
+        finally
+        {
+            LoginButton.IsEnabled = true;
+            PasswordLoginButton.IsEnabled = true;
+        }
     }
 
     private void StartSync()
