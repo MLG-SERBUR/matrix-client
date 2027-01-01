@@ -67,6 +67,9 @@ public sealed partial class MainPage : Page
         public Visibility ThumbVisibility => Thumb != null ? Visibility.Visible : Visibility.Collapsed;
         public Visibility HeaderVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
         public Visibility AvatarVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
+        private bool _highlight;
+        public bool Highlight { get => _highlight; set { _highlight = value; Raise(); Raise(nameof(HighlightVisibility)); } }
+        public Visibility HighlightVisibility => Highlight ? Visibility.Visible : Visibility.Collapsed;
         public void Refresh() => RaiseAll();
     }
 
@@ -81,6 +84,9 @@ public sealed partial class MainPage : Page
     private bool _suppressSelection;
     private bool _pinnedBottom = true;
     private ScrollViewer? _scroller;
+    private DateTime _forceBottomUntil = DateTime.MinValue;
+    private bool _loadingOlder;
+    private int _searchSeq;
 
     public MainPage()
     {
@@ -128,7 +134,14 @@ public sealed partial class MainPage : Page
             try
             {
                 var changed = await _client.SyncOnceAsync(ct);
-                DispatcherQueue.TryEnqueue(() => Refresh(changed));
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    Refresh(changed);
+                    var synced = $"signed in {_client.Session.UserId} · synced {DateTime.Now:HH:mm}";
+                    if (Status.Text != synced && !Status.Text.StartsWith("jumped")
+                        && !Status.Text.StartsWith("downloading"))
+                        Status.Text = synced;
+                });
             }
             catch (OperationCanceledException) { return; }
             catch (Exception ex)
@@ -253,6 +266,8 @@ public sealed partial class MainPage : Page
     private void SelectRoom(MatrixRoom room, bool scrollBottom)
     {
         _current = room;
+        if (scrollBottom)
+        { _pinnedBottom = true; _forceBottomUntil = DateTime.UtcNow.AddSeconds(3); }
         _client.Subscribe(room.Id);
         UpdateHeader();
         _messages.Clear(); _rowByEvent.Clear();
@@ -327,7 +342,8 @@ public sealed partial class MainPage : Page
                 row.Reactions = reacts; row.Grouped = grouped;
                 row.Refresh();
             }
-            if (e.MsgType == "m.video" && e.MediaMxc != null)
+            if (e.MsgType == "m.video" && e.MediaMxc != null
+                && row.MediaMxc != e.MediaMxc)
             { row.MediaMxc = e.MediaMxc; row.MediaName = e.Body; row.Refresh(); }
             if (e.Mxc != null && !row.ThumbRequested)
             { row.ThumbRequested = true; _ = LoadThumbAsync(e.Mxc, row); }
@@ -335,7 +351,7 @@ public sealed partial class MainPage : Page
         if (forceBottom) _pinnedBottom = true;
         if (_messages.Count > 0 && (forceBottom || atBottom || _pinnedBottom))
             QueueScrollToBottom();
-        else if (sv != null && offset > 0)
+        else if (!_loadingOlder && sv != null && offset > 0)
             DispatcherQueue.TryEnqueue(() => sv.ChangeView(null, offset, null, true));
         UpdateJumpButtons();
     }
@@ -345,20 +361,21 @@ public sealed partial class MainPage : Page
     // twice, only while pinned to bottom.
     private void QueueScrollToBottom()
     {
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        // Room switch: rows/virtualization settle over several layout
+        // passes; keep forcing until the force window expires.
+        void Pass(int left) => DispatcherQueue.TryEnqueue(
+            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
-            if (!_pinnedBottom) return;
+            if (!_pinnedBottom && DateTime.UtcNow > _forceBottomUntil) return;
             var sv = TimelineScroller();
             if (sv == null) return;
             HookScroller(sv);
+            if (_messages.Count > 0) Timeline.ScrollIntoView(_messages[^1]);
             sv.UpdateLayout();
             sv.ChangeView(null, sv.ScrollableHeight, null, true);
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
-            {
-                if (_pinnedBottom)
-                { sv.UpdateLayout(); sv.ChangeView(null, sv.ScrollableHeight, null, true); }
-            });
+            if (left > 0) Pass(left - 1);
         });
+        Pass(3);
     }
 
     private void HookScroller(ScrollViewer sv)
@@ -367,10 +384,40 @@ public sealed partial class MainPage : Page
         _scroller = sv;
         sv.ViewChanged += (_, _) =>
         {
-            // User scrolling up unpins; returning to bottom re-pins.
-            _pinnedBottom = sv.ScrollableHeight - sv.VerticalOffset < 80;
+            // Programmatic room-switch scroll must not unpin itself.
+            if (DateTime.UtcNow <= _forceBottomUntil) _pinnedBottom = true;
+            else _pinnedBottom = sv.ScrollableHeight - sv.VerticalOffset < 80;
+            if (sv.VerticalOffset < 250) _ = LoadOlderAsync();
         };
         sv.SizeChanged += (_, _) => { if (_pinnedBottom) QueueScrollToBottom(); };
+    }
+
+    private async Task LoadOlderAsync()
+    {
+        if (_loadingOlder || _current == null
+            || string.IsNullOrEmpty(_current.PrevBatch)) return;
+        var room = _current;
+        var sv = TimelineScroller();
+        double oldHeight = sv?.ScrollableHeight ?? 0;
+        double oldOffset = sv?.VerticalOffset ?? 0;
+        _loadingOlder = true;
+        try
+        {
+            int added = await _client.LoadOlderAsync(room);
+            if (added == 0 || _current != room) return;
+            _pinnedBottom = false;
+            UpdateTimeline();
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                var sv2 = TimelineScroller();
+                if (sv2 == null) return;
+                sv2.UpdateLayout();
+                // Anchor: keep the previously-top message in place.
+                sv2.ChangeView(null, oldOffset + (sv2.ScrollableHeight - oldHeight), null, true);
+            });
+        }
+        catch (Exception ex) { Status.Text = "load older failed: " + ex.Message; }
+        finally { _loadingOlder = false; }
     }
 
     private async Task LoadThumbAsync(string mxc, Row row)
@@ -425,8 +472,11 @@ public sealed partial class MainPage : Page
             ? msgs[Math.Max(0, msgs.Count - room.NotificationCount)] : null;
     }
 
-    private void JumpToEvent(MatrixRoom room, MatrixEvent ev)
+    private async void JumpToEvent(MatrixRoom room, MatrixEvent ev)
     {
+        Panel.Visibility = Visibility.Collapsed;
+        Status.Text = "jumping…";
+        try { await _client.EnsureEventAsync(room, ev.Id); } catch { }
         if (_current?.Id != room.Id)
         {
             var vm = _rooms.FirstOrDefault(v => v.Room.Id == room.Id);
@@ -436,10 +486,20 @@ public sealed partial class MainPage : Page
                 Rooms.SelectedItem = vm;
                 _suppressSelection = false;
             }
+            _forceBottomUntil = DateTime.MinValue;
             SelectRoom(room, scrollBottom: false);
         }
-        if (_rowByEvent.TryGetValue(ev.Id, out var row)) { _pinnedBottom = false; Timeline.ScrollIntoView(row); }
-        Panel.Visibility = Visibility.Collapsed;
+        else UpdateTimeline();
+        _pinnedBottom = false;
+        if (_rowByEvent.TryGetValue(ev.Id, out var row))
+        {
+            Timeline.ScrollIntoView(row, ScrollIntoViewAlignment.Leading);
+            foreach (var r in _messages) r.Highlight = r == row;
+            Status.Text = "jumped to message";
+            _ = Task.Delay(3000).ContinueWith(_ =>
+                DispatcherQueue.TryEnqueue(() => row.Highlight = false));
+        }
+        else Status.Text = "message not loadable";
     }
 
     private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) =>
@@ -469,19 +529,24 @@ public sealed partial class MainPage : Page
         TextWrapping = TextWrapping.Wrap
     };
 
-    private void Inbox_Click(object sender, RoutedEventArgs e)
+    private async void Inbox_Click(object sender, RoutedEventArgs e)
     {
+        ShowPanel("Inbox", new UIElement[] { Text("Loading mentions…") });
         var me = _client.Session.UserId;
         var local = RoomVm.Short(me);
-        var hits = _client.Rooms.Values
+        var loaded = _client.Rooms.Values
             .SelectMany(r => r.Timeline.Where(ev => ev.Type == "m.room.message"
                 && ev.Sender != me
-                && (ev.Body.Contains(me) || ev.Body.Contains("@" + local)
+                && (ev.MentionsMe || ev.Body.Contains(me) || ev.Body.Contains("@" + local)
                     || (ev.ReplyTo != null && r.Timeline.Any(t => t.Id == ev.ReplyTo && t.Sender == me))))
-                .Select(ev => (Room: r, Event: ev)))
+                .Select(ev => (Room: r, Event: ev)));
+        List<(MatrixRoom Room, MatrixEvent Event)> server = new();
+        try { server = await _client.NotificationsAsync(); } catch { }
+        var hits = server.Concat(loaded)
+            .GroupBy(h => h.Event.Id).Select(g => g.First())
             .OrderByDescending(h => h.Event.Ts).Take(50).ToList();
         var body = new List<UIElement>();
-        if (hits.Count == 0) body.Add(Text("No mentions or replies in loaded timelines."));
+        if (hits.Count == 0) body.Add(Text("No mentions or replies found."));
         foreach (var h in hits)
         {
             var btn = new Button
@@ -498,17 +563,28 @@ public sealed partial class MainPage : Page
 
     private void Search_Click(object sender, RoutedEventArgs e)
     {
-        var box = new TextBox { PlaceholderText = "Search loaded messages" };
+        var box = new TextBox { PlaceholderText = "Search messages" };
         var results = new StackPanel { Spacing = 6 };
-        box.TextChanged += (_, _) =>
+        box.TextChanged += async (_, _) =>
         {
+            int seq = ++_searchSeq;
             results.Children.Clear();
             if (string.IsNullOrWhiteSpace(box.Text)) return;
-            var hits = _client.Rooms.Values
-                .SelectMany(r => r.Timeline.Where(ev => ev.Type == "m.room.message"
-                    && ev.Body.Contains(box.Text, StringComparison.OrdinalIgnoreCase))
-                    .Select(ev => (Room: r, Event: ev)))
-                .OrderByDescending(h => h.Event.Ts).Take(30);
+            results.Children.Add(Text("Searching…"));
+            await Task.Delay(350);
+            if (seq != _searchSeq) return;
+            List<(MatrixRoom Room, MatrixEvent Event)> hits;
+            try { hits = await _client.SearchAsync(box.Text.Trim()); }
+            catch { hits = new(); }
+            if (hits.Count == 0) // loaded fallback (e.g. search disabled)
+                hits = _client.Rooms.Values
+                    .SelectMany(r => r.Timeline.Where(ev => ev.Type == "m.room.message"
+                        && ev.Body.Contains(box.Text, StringComparison.OrdinalIgnoreCase))
+                        .Select(ev => (Room: r, Event: ev)))
+                    .OrderByDescending(h => h.Event.Ts).Take(30).ToList();
+            if (seq != _searchSeq) return;
+            results.Children.Clear();
+            if (hits.Count == 0) results.Children.Add(Text("No results."));
             foreach (var h in hits)
             {
                 var btn = new Button
@@ -521,7 +597,7 @@ public sealed partial class MainPage : Page
                 results.Children.Add(btn);
             }
         };
-        ShowPanel("Search (loaded)", new UIElement[] { box, results });
+        ShowPanel("Search", new UIElement[] { box, results });
     }
 
     private void Settings_Click(object sender, RoutedEventArgs e)

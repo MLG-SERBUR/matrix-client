@@ -64,7 +64,7 @@
       </Grid>
       <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent" Padding="8,8">
         <ListView.ItemTemplate><DataTemplate>
-          <Grid ColumnDefinitions="44,*" Padding="10,3">
+          <Grid ColumnDefinitions="44,*" Padding="10,3"><Border Grid.ColumnSpan="2" Background="#3D2C55" CornerRadius="8" Visibility="{Binding HighlightVisibility}"/>
             <Border Width="36" Height="36" CornerRadius="18" Background="#6D4C9F" VerticalAlignment="Top" Visibility="{Binding AvatarVisibility}">
               <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
@@ -74,7 +74,7 @@
                 <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap"/></Border>
               <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Visibility="{Binding ThumbVisibility}"><Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" Stretch="Uniform"/></Border>
               <Button Content="▶ Play video" Tag="{Binding}" Click="PlayVideo_Click" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
-              <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" MaxHeight="360" MaxWidth="560" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"/>
+              <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="520" Height="300" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsFullWindowButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
               <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="{Binding BodyVisibility}"/>
               <TextBlock Text="{Binding Reactions}" Foreground="#B9A8CC" Visibility="{Binding ReactionsVisibility}"/>
             </StackPanel>

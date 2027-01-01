@@ -11,9 +11,15 @@ namespace Elephano;
 // design for now: no send endpoints are called anywhere.
 public sealed class MatrixSession
 {
-    public string Homeserver = "https://matrix-client.matrix.org";
-    public string Issuer = "", ClientId = "", AccessToken = "", RefreshToken = "";
-    public string UserId = "", DeviceId = "";
+    // Properties, not fields: JsonSerializer ignores fields by
+    // default, which saved "{}" and broke session restore.
+    public string Homeserver { get; set; } = "https://matrix-client.matrix.org";
+    public string Issuer { get; set; } = "";
+    public string ClientId { get; set; } = "";
+    public string AccessToken { get; set; } = "";
+    public string RefreshToken { get; set; } = "";
+    public string UserId { get; set; } = "";
+    public string DeviceId { get; set; } = "";
     public string ToJson() => JsonSerializer.Serialize(this);
     public static MatrixSession? FromJson(string s) =>
         JsonSerializer.Deserialize<MatrixSession>(s);
@@ -66,7 +72,8 @@ public static class TokenStore
 
 public sealed record MatrixEvent(string Id, string Sender, string Type, string Body,
     string? Mxc, long Ts, string? ReplyTo, string? RelatesTo, string? ReactionKey,
-    string? MsgType = null, string? MediaMxc = null);
+    string? MsgType = null, string? MediaMxc = null,
+    string? RoomId = null, bool MentionsMe = false);
 public sealed class MatrixRoom
 {
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
@@ -75,6 +82,7 @@ public sealed class MatrixRoom
     public string Alias = "";
     public List<MatrixEvent> Timeline = new();
     public string? ReadReceiptEventId;
+    public string? PrevBatch;
     public long LastTs;
 }
 
@@ -424,6 +432,8 @@ public sealed class MatrixClient
                   if (string.IsNullOrEmpty(room.Name)) room.Name = room.Alias; }
             }
         if (string.IsNullOrEmpty(room.Name)) room.Name = id;
+        if (r.TryGetProperty("prev_batch", out var pb) && pb.ValueKind == JsonValueKind.String)
+            room.PrevBatch = pb.GetString();
         if (r.TryGetProperty("timeline", out var timeline))
         {
             var initial = r.TryGetProperty("initial", out var ini) && ini.GetBoolean();
@@ -437,13 +447,14 @@ public sealed class MatrixClient
         }
     }
 
-    private static MatrixEvent? ParseEvent(JsonElement ev)
+    private MatrixEvent? ParseEvent(JsonElement ev)
     {
         var type = ev.GetProperty("type").GetString()!;
         var content = ev.TryGetProperty("content", out var c) ? c : default;
         string body = "", mxc = null!, mediaMxc = null!;
         string? msgtype = null;
         string? replyTo = null, relatesTo = null, reactionKey = null;
+        bool mentionsMe = false;
         if (type == "m.room.message")
         {
             body = content.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
@@ -456,6 +467,9 @@ public sealed class MatrixClient
             if (content.TryGetProperty("m.relates_to", out var rel)
                 && rel.TryGetProperty("m.in_reply_to", out var irt))
                 replyTo = irt.GetProperty("event_id").GetString();
+            if (content.TryGetProperty("m.mentions", out var men)
+                && men.TryGetProperty("user_ids", out var uids))
+                mentionsMe = uids.EnumerateArray().Any(u => u.GetString() == Session.UserId);
         }
         else if (type == "m.reaction")
         {
@@ -470,7 +484,114 @@ public sealed class MatrixClient
         return new MatrixEvent(ev.GetProperty("event_id").GetString()!,
             ev.GetProperty("sender").GetString()!, type, body, mxc,
             ev.TryGetProperty("origin_server_ts", out var ts) ? ts.GetInt64() : 0,
-            replyTo, relatesTo, reactionKey, msgtype, mediaMxc);
+            replyTo, relatesTo, reactionKey, msgtype, mediaMxc,
+            ev.TryGetProperty("room_id", out var rid) ? rid.GetString() : null,
+            mentionsMe);
+    }
+
+
+    private void MergeEvents(MatrixRoom room, IEnumerable<MatrixEvent> events)
+    {
+        foreach (var e in events)
+            if (room.Timeline.All(x => x.Id != e.Id)) room.Timeline.Add(e);
+        room.Timeline = room.Timeline.OrderBy(e => e.Ts).ToList();
+        if (room.Timeline.Count > 0) room.LastTs = Math.Max(room.LastTs, room.Timeline[^1].Ts);
+    }
+
+    // Older history via /messages from the sliding-sync prev_batch.
+    public async Task<int> LoadOlderAsync(MatrixRoom room, CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(room.PrevBatch)) return 0;
+        var path = $"/_matrix/client/v3/rooms/{Uri.EscapeDataString(room.Id)}/messages"
+            + $"?dir=b&from={Uri.EscapeDataString(room.PrevBatch)}&limit=50";
+        var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+        if (!resp.IsSuccessStatusCode) return 0;
+        var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
+        var before = room.Timeline.Count;
+        if (root.TryGetProperty("chunk", out var chunk))
+            MergeEvents(room, chunk.EnumerateArray().Select(ParseEvent)
+                .Where(e => e != null).Cast<MatrixEvent>());
+        room.PrevBatch = root.TryGetProperty("end", out var end)
+            && end.ValueKind == JsonValueKind.String ? end.GetString() : null;
+        if (room.Timeline.Count == before) room.PrevBatch = null;
+        return room.Timeline.Count - before;
+    }
+
+    // Make sure an event (inbox/search hit) is in the local timeline.
+    public async Task<bool> EnsureEventAsync(MatrixRoom room, string eventId,
+        CancellationToken ct = default)
+    {
+        if (room.Timeline.Any(e => e.Id == eventId)) return true;
+        var path = $"/_matrix/client/v3/rooms/{Uri.EscapeDataString(room.Id)}"
+            + $"/context/{Uri.EscapeDataString(eventId)}?limit=20";
+        var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+        if (!resp.IsSuccessStatusCode) return false;
+        var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
+        var events = new List<MatrixEvent>();
+        foreach (var key in new[] { "events_before", "events_after" })
+            if (root.TryGetProperty(key, out var arr))
+                events.AddRange(arr.EnumerateArray().Select(ParseEvent)
+                    .Where(e => e != null).Cast<MatrixEvent>());
+        if (root.TryGetProperty("event", out var ev) && ParseEvent(ev) is { } one)
+            events.Add(one);
+        MergeEvents(room, events);
+        return room.Timeline.Any(e => e.Id == eventId);
+    }
+
+    // Server notifications (mentions/highlights), broader than the
+    // loaded timelines the inbox used to scan.
+    public async Task<List<(MatrixRoom Room, MatrixEvent Event)>> NotificationsAsync(
+        CancellationToken ct = default)
+    {
+        var hits = new List<(MatrixRoom, MatrixEvent)>();
+        var resp = await SendAsync(HttpMethod.Get,
+            "/_matrix/client/v3/notifications?limit=50&only=highlight", null, ct);
+        if (!resp.IsSuccessStatusCode) return hits;
+        var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
+        if (!root.TryGetProperty("notifications", out var arr)) return hits;
+        foreach (var n in arr.EnumerateArray())
+        {
+            var roomId = n.TryGetProperty("room_id", out var r) ? r.GetString() : null;
+            if (roomId == null || !n.TryGetProperty("event", out var ev)) continue;
+            if (!Rooms.TryGetValue(roomId, out var room))
+                Rooms[roomId] = room = new MatrixRoom { Id = roomId, Name = roomId };
+            if (ParseEvent(ev) is { } parsed) hits.Add((room, parsed));
+        }
+        return hits;
+    }
+
+    // Server-side search across joined rooms; loaded-only was too narrow.
+    public async Task<List<(MatrixRoom Room, MatrixEvent Event)>> SearchAsync(
+        string term, CancellationToken ct = default)
+    {
+        var hits = new List<(MatrixRoom, MatrixEvent)>();
+        var body = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["search_categories"] = new Dictionary<string, object>
+            {
+                ["room_events"] = new Dictionary<string, object>
+                {
+                    ["search_term"] = term,
+                    ["order_by"] = "recent",
+                    ["filter"] = new Dictionary<string, object> { ["limit"] = 30 },
+                },
+            },
+        });
+        var resp = await SendAsync(HttpMethod.Post, "/_matrix/client/v3/search", body, ct);
+        if (!resp.IsSuccessStatusCode) return hits;
+        var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
+        if (!root.TryGetProperty("search_categories", out var cats)
+            || !cats.TryGetProperty("room_events", out var re)
+            || !re.TryGetProperty("results", out var results)) return hits;
+        foreach (var item in results.EnumerateArray())
+        {
+            if (!item.TryGetProperty("result", out var ev)) continue;
+            if (ParseEvent(ev) is not { } parsed || parsed.RoomId == null) continue;
+            if (!Rooms.TryGetValue(parsed.RoomId, out var room))
+                Rooms[parsed.RoomId] = room = new MatrixRoom { Id = parsed.RoomId, Name = parsed.RoomId };
+            hits.Add((room, parsed));
+        }
+        return hits;
     }
 
     // Authenticated full media download -> cache file (video playback).
