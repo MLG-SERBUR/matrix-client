@@ -86,6 +86,9 @@ public sealed class MatrixRoom
     // Direct children of a space: child room id -> m.space.child
     // "order" hint (lexicographic, may be empty).
     public Dictionary<string, string> Children = new();
+    // Eleflant parity: children present = space even before the
+    // m.room.create type lands.
+    public bool IsSpaceRoom => IsSpace || Children.Count > 0;
     public List<MatrixEvent> Timeline = new();
     public string? ReadReceiptEventId;
     public string? PrevBatch;
@@ -97,8 +100,12 @@ public sealed class MatrixClient
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(40) };
     public MatrixSession Session { get; private set; } = new();
     public Dictionary<string, MatrixRoom> Rooms { get; } = new();
+    // Sender avatar mxc by user id, from m.room.member state
+    // ($LAZY required_state + timeline member events).
+    public Dictionary<string, string> UserAvatars { get; } = new();
     private string? _pos;
     private string? _subscribed;
+    private string? _subscribedSpace;
 
     private static string B64Url(byte[] b) =>
         Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -340,6 +347,9 @@ public sealed class MatrixClient
     }
 
     public void Subscribe(string? roomId) => _subscribed = roomId;
+    // Eleflant parity: subscribe the selected space too, so its
+    // m.space.child state arrives even outside the list window.
+    public void SubscribeSpace(string? spaceId) => _subscribedSpace = spaceId;
 
     // One sliding-sync round. Returns room ids that changed.
     public async Task<List<string>> SyncOnceAsync(CancellationToken ct)
@@ -374,15 +384,20 @@ public sealed class MatrixClient
                 ["receipts"] = new Dictionary<string, object> { ["enabled"] = true },
             },
         };
-        if (_subscribed != null)
-            body["room_subscriptions"] = new Dictionary<string, object>
+        var subs = new Dictionary<string, object>();
+        if (_subscribedSpace != null)
+            subs[_subscribedSpace] = new Dictionary<string, object>
             {
-                [_subscribed] = new Dictionary<string, object>
-                {
-                    ["timeline_limit"] = 50,
-                    ["required_state"] = RequiredState(),
-                },
+                ["timeline_limit"] = 20,
+                ["required_state"] = RequiredState(),
             };
+        if (_subscribed != null)
+            subs[_subscribed] = new Dictionary<string, object>
+            {
+                ["timeline_limit"] = 50,
+                ["required_state"] = RequiredState(),
+            };
+        if (subs.Count > 0) body["room_subscriptions"] = subs;
         var path = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
             + (_pos == null ? "?timeout=0" : $"?pos={Uri.EscapeDataString(_pos)}&timeout=25000");
         var resp = await SendAsync(HttpMethod.Post, path, JsonSerializer.Serialize(body), ct);
@@ -423,41 +438,17 @@ public sealed class MatrixClient
         if (r.TryGetProperty("notification_count", out var nc)) room.NotificationCount = nc.GetInt32();
         if (r.TryGetProperty("highlight_count", out var hc)) room.HighlightCount = hc.GetInt32();
         if (r.TryGetProperty("required_state", out var state))
-            foreach (var ev in state.EnumerateArray())
-            {
-                var type = ev.GetProperty("type").GetString();
-                var content = ev.GetProperty("content");
-                if (type == "m.room.encryption") room.Encrypted = true;
-                if (type == "m.room.create")
-                    room.IsSpace = content.TryGetProperty("type", out var ct2)
-                        && ct2.GetString() == "m.space";
-                if (type == "m.space.child"
-                    && ev.TryGetProperty("state_key", out var sk)
-                    && sk.GetString() is { Length: > 0 } childId)
-                {
-                    // Empty content (no via) = child removed.
-                    if (content.TryGetProperty("via", out var via)
-                        && via.ValueKind == JsonValueKind.Array
-                        && via.GetArrayLength() > 0)
-                        room.Children[childId] =
-                            content.TryGetProperty("order", out var ord)
-                                ? ord.GetString() ?? "" : "";
-                    else room.Children.Remove(childId);
-                }
-                if (type == "m.room.avatar" && content.TryGetProperty("url", out var u))
-                    room.AvatarMxc = u.GetString() ?? "";
-                if (type == "m.room.topic" && content.TryGetProperty("topic", out var t))
-                    room.Topic = t.GetString() ?? "";
-                if (type == "m.room.canonical_alias"
-                    && content.TryGetProperty("alias", out var a))
-                { room.Alias = a.GetString() ?? "";
-                  if (string.IsNullOrEmpty(room.Name)) room.Name = room.Alias; }
-            }
+            foreach (var ev in state.EnumerateArray()) ApplyState(room, ev);
         if (string.IsNullOrEmpty(room.Name)) room.Name = id;
         if (r.TryGetProperty("prev_batch", out var pb) && pb.ValueKind == JsonValueKind.String)
             room.PrevBatch = pb.GetString();
         if (r.TryGetProperty("timeline", out var timeline))
         {
+            // State events in the timeline (child added/removed,
+            // rename, avatar, member) update the room too, in
+            // timeline order so the latest wins (Eleflant parity).
+            foreach (var ev in timeline.EnumerateArray())
+                if (ev.TryGetProperty("state_key", out _)) ApplyState(room, ev);
             var initial = r.TryGetProperty("initial", out var ini) && ini.GetBoolean();
             var events = timeline.EnumerateArray().Select(ParseEvent)
                 .Where(e => e != null).Cast<MatrixEvent>().ToList();
@@ -466,6 +457,64 @@ public sealed class MatrixClient
                 if (room.Timeline.All(x => x.Id != e.Id)) room.Timeline.Add(e);
             room.Timeline = room.Timeline.OrderBy(e => e.Ts).ToList();
             if (room.Timeline.Count > 0) room.LastTs = room.Timeline[^1].Ts;
+        }
+    }
+
+    private void ApplyState(MatrixRoom room, JsonElement ev)
+    {
+        if (!ev.TryGetProperty("type", out var tp)) return;
+        var type = tp.GetString();
+        var content = ev.TryGetProperty("content", out var c)
+            && c.ValueKind == JsonValueKind.Object ? c : default;
+        string? Str(string key) => content.ValueKind == JsonValueKind.Object
+            && content.TryGetProperty(key, out var v)
+            && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        switch (type)
+        {
+            case "m.room.name":
+                if (Str("name") is { } nm) room.Name = nm;
+                break;
+            case "m.room.avatar":
+                // Empty/missing url = avatar removed; clear, don't
+                // keep showing the old image.
+                room.AvatarMxc = Str("url") ?? "";
+                break;
+            case "m.room.topic":
+                room.Topic = Str("topic") ?? "";
+                break;
+            case "m.room.create":
+                room.IsSpace = Str("type") == "m.space";
+                break;
+            case "m.room.encryption":
+                room.Encrypted = Str("algorithm") != null;
+                break;
+            case "m.room.canonical_alias":
+                room.Alias = Str("alias") ?? "";
+                if (string.IsNullOrEmpty(room.Name)) room.Name = room.Alias;
+                break;
+            case "m.room.member":
+                if (ev.TryGetProperty("state_key", out var mk)
+                    && mk.GetString() is { Length: > 0 } userId)
+                {
+                    var avatar = Str("avatar_url");
+                    if (!string.IsNullOrEmpty(avatar))
+                        UserAvatars[userId] = avatar;
+                    else UserAvatars.Remove(userId);
+                }
+                break;
+            case "m.space.child":
+                if (ev.TryGetProperty("state_key", out var sk)
+                    && sk.GetString() is { Length: > 0 } childId)
+                {
+                    // Empty content (no via) = child removed.
+                    if (content.ValueKind == JsonValueKind.Object
+                        && content.TryGetProperty("via", out var via)
+                        && via.ValueKind == JsonValueKind.Array
+                        && via.GetArrayLength() > 0)
+                        room.Children[childId] = Str("order") ?? "";
+                    else room.Children.Remove(childId);
+                }
+                break;
         }
     }
 
@@ -770,24 +819,26 @@ public sealed class MatrixClient
     // Cache file MUST carry a real image extension: BitmapImage on
     // Uno/WinUI will not decode an extensionless path, which left
     // every image blank (filename text only).
-    public async Task<string?> ThumbnailAsync(string mxc, int width = 440)
+    public async Task<string?> ThumbnailAsync(string mxc, int width = 440,
+        bool crop = false)
     {
         if (!mxc.StartsWith("mxc://")) return null;
         var parts = mxc[6..].Split('/', 2);
         if (parts.Length != 2) return null;
         var dir = Path.Combine(Path.GetTempPath(), "elephano-media");
         Directory.CreateDirectory(dir);
-        var stem = Path.Combine(dir, parts[1] + "-" + width);
+        var stem = Path.Combine(dir, parts[1] + "-" + width + (crop ? "c" : ""));
         foreach (var ext in new[] { ".png", ".jpg", ".gif", ".webp" })
             if (File.Exists(stem + ext) && new FileInfo(stem + ext).Length > 0)
                 return stem + ext;
         foreach (var path in new[]
         {
             $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
-                + $"?width={width}&height={width}&method=scale",
+                + $"?width={width}&height={width}&method={(crop ? "crop" : "scale")}",
             $"/_matrix/client/v1/media/download/{parts[0]}/{parts[1]}",
             $"/_matrix/media/v3/thumbnail/{parts[0]}/{parts[1]}"
-                + $"?width={width}&height={width}&method=scale",
+                + $"?width={width}&height={width}&method={(crop ? "crop" : "scale")}",
+            $"/_matrix/media/v3/download/{parts[0]}/{parts[1]}",
         })
         {
             try

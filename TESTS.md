@@ -16,9 +16,10 @@
 | Search | Search term only in unloaded history | Server results; click jumps to room/event and highlights row |
 | Sync status | Wait after sign-in | Status changes syncing… → synced HH:mm, never stuck |
 | Video controls | Play a video | Player is a sane 520x300 box, transport controls (seek/volume/fullscreen) visible |
-| Spaces rail | Sign in with joined spaces | Home + every space, recency order, avatar image (initial fallback), tooltip full name, unread badge, rail scrolls when many |
-| Spaces filter | Click a space, then Home | Room list filters to recursive descendants (nested subspace rooms incl., rooms outside sync window via hierarchy), header shows space name, selected ring moves; Home restores all joined rooms (unjoined hierarchy rooms not in Home) |
-| Spaces nested | Space containing a subspace | Subspace listed in parent, tap opens it (header/ring move, its rooms filter); also reachable from rail |
+| Spaces rail | Sign in with joined/nested spaces | Home, divider, alphabetical tree with nested indented+smaller, avatar image circular crop (initial fallback), tooltip, selected ring, rail scrolls, bottom Inbox/Call/Settings |
+| Spaces filter | Click a space, then Home | Subspaces section + Rooms recursive joined descendants, header avatar+name+topic, ring moves, search clears, first room opens if current outside; Home restores all joined rooms |
+| Spaces nested | Space containing a subspace | Subspace in Subspaces section with chevron, tap opens it; also indented in rail tree |
+| Avatars | Room/space/user with avatar; avatar removed; non-square avatar | Circular crop, no distortion/square corners, authenticated mxc; initial fallback when absent/failed/removed; sender image in timeline |
 | Spaces sync | New message in a space room / idle heartbeat | Badge/preview update without whole-rail flicker; idle sync touches nothing |
 | Inbox pagination | Open Inbox with >50 server notifications, click Load more repeatedly | Older pages append via next_token, no duplicates, button disappears at end ("End of notifications.") |
 | Inbox read/unread | Mix of read and unread mentions | Unread bold with ●, read dimmed with ○, header counts unread/shown |

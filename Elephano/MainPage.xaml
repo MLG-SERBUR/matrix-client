@@ -20,22 +20,40 @@
     </Style>
   </Page.Resources>
   <Grid><Grid ColumnDefinitions="64,320,*,Auto">
-    <ScrollViewer x:Name="SpacesScroll" Grid.Column="0" Background="#1B1426" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-      <StackPanel x:Name="SpacesRail" Padding="10,14" Spacing="10"/>
-    </ScrollViewer>
+    <Grid Grid.Column="0" RowDefinitions="*,Auto" Background="#1B1426">
+      <ScrollViewer x:Name="SpacesScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel x:Name="SpacesRail" Padding="8,14" Spacing="6"/>
+      </ScrollViewer>
+      <StackPanel Grid.Row="1" Padding="8,6,8,14" Spacing="6">
+        <Button Content="✉" Click="Inbox_Click" ToolTipService.ToolTip="Inbox" Width="48" Height="40" CornerRadius="20"/>
+        <Button Content="📞" Click="Call_Click" ToolTipService.ToolTip="Call" Width="48" Height="40" CornerRadius="20"/>
+        <Button Content="⚙" Click="Settings_Click" ToolTipService.ToolTip="Settings" Width="48" Height="40" CornerRadius="20"/>
+      </StackPanel>
+    </Grid>
     <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Background="#1E1729">
-      <StackPanel Grid.Row="0" Padding="16,14,16,8" Spacing="10">
-        <TextBlock x:Name="HomeTitle" Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis"/>
-        <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms" TextChanged="RoomSearch_TextChanged"/>
+      <StackPanel Grid.Row="0" Padding="16,14,16,8" Spacing="8">
+        <Grid ColumnDefinitions="Auto,*,Auto">
+          <Grid x:Name="SpaceHeaderAvatar" Width="32" Height="32" Margin="0,0,8,0" VerticalAlignment="Center" Visibility="Collapsed">
+            <Border CornerRadius="16" Background="#6D4C9F">
+              <TextBlock x:Name="SpaceHeaderInitial" Text="" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <Ellipse Width="32" Height="32"><Ellipse.Fill><ImageBrush x:Name="SpaceHeaderBrush" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
+          </Grid>
+          <TextBlock Grid.Column="1" x:Name="HomeTitle" Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+          <Button Grid.Column="2" Content="🔍" Click="Search_Click" ToolTipService.ToolTip="Search messages (server)"/>
+        </Grid>
+        <TextBlock x:Name="SpaceTopic" Text="" Foreground="#B9A8CC" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
+        <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms and messages" TextChanged="RoomSearch_TextChanged"/>
       </StackPanel>
       <StackPanel Grid.Row="1" Orientation="Horizontal" Padding="16,2,16,8" Spacing="8">
         <Button Content="Inbox" Click="Inbox_Click"/>
-        <Button Content="Search" Click="Search_Click"/>
         <Button Content="Settings" Click="Settings_Click"/>
       </StackPanel>
       <ListView x:Name="Rooms" Grid.Row="2" SelectionChanged="Rooms_SelectionChanged" Background="Transparent">
         <ListView.ItemTemplate><DataTemplate>
-          <Grid ColumnDefinitions="48,*,Auto" Padding="10,8">
+          <Grid>
+          <TextBlock Text="{Binding SectionHeader}" Visibility="{Binding HeaderVisibility}" Foreground="#9C8BB5" FontWeight="Bold" FontSize="13" Margin="16,10,16,4"/>
+          <Grid ColumnDefinitions="48,*,Auto" Padding="10,8" Visibility="{Binding RowVisibility}">
             <Grid Width="44" Height="44">
               <Border CornerRadius="22" Background="#6D4C9F">
                 <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -52,6 +70,7 @@
                 <TextBlock Text="{Binding Unread}" Foreground="White" FontSize="11" FontWeight="Bold"/>
               </Border>
             </StackPanel>
+          </Grid>
           </Grid>
         </DataTemplate></ListView.ItemTemplate>
       </ListView>
@@ -72,7 +91,10 @@
           <TextBlock x:Name="RoomTopic" Text="" Foreground="#B9A8CC" FontSize="12" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
           <TextBlock x:Name="Status" Text="" Foreground="#8E7CA8" FontSize="11"/>
         </StackPanel>
-        <Button Grid.Column="2" Content="⋮" Click="Settings_Click" ToolTipService.ToolTip="Settings"/>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+          <Button Content="📞" Click="Call_Click" ToolTipService.ToolTip="Call"/>
+          <Button Content="⋮" Click="Settings_Click" ToolTipService.ToolTip="Settings"/>
+        </StackPanel>
       </Grid>
       <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent" Padding="8,8">
         <ListView.ItemTemplate><DataTemplate>
@@ -82,9 +104,12 @@
               <TextBlock Grid.Column="1" Text="  Unread  " Foreground="#E5484D" FontSize="12" FontWeight="SemiBold"/>
               <Border Grid.Column="2" Height="1" Background="#E5484D" VerticalAlignment="Center"/>
             </Grid>
-            <Border Grid.Row="1" Width="36" Height="36" CornerRadius="18" Background="#6D4C9F" VerticalAlignment="Top" Visibility="{Binding AvatarVisibility}">
-              <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
+            <Grid Grid.Row="1" Width="36" Height="36" VerticalAlignment="Top" Visibility="{Binding AvatarVisibility}">
+              <Border CornerRadius="18" Background="#6D4C9F">
+                <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <Ellipse Width="36" Height="36"><Ellipse.Fill><ImageBrush ImageSource="{Binding SenderAvatar}" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
+            </Grid>
             <StackPanel Grid.Row="1" Grid.Column="1" Margin="10,0,0,0" Spacing="3">
               <TextBlock Text="{Binding Header}" Foreground="#C9A7EB" FontWeight="SemiBold" Visibility="{Binding HeaderVisibility}"/>
               <Border Background="#2A2135" CornerRadius="8" Padding="10" Visibility="{Binding ReplyVisibility}">
