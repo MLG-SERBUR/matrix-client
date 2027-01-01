@@ -1,0 +1,142 @@
+# Requirements
+
+## Product model
+
+One home, spaces are lenses, rooms are places, attention is one
+queue. Cohesion means one product model across Windows and Android:
+same navigation, same feature set, same behaviour. Platform forms
+adapt (window, touch, keyboard); capabilities do not shrink on
+mobile. "No compromises" means shipped features work end to end,
+not that every feature ships at once.
+
+## Decisions
+
+- **Sliding sync (MSC4186) hard-required.** No sync-v2 fallback.
+- **Accessibility weighted, not a gate.** Considered in stack
+  choice; not a pass/fail criterion and not device-tested currently.
+- **Push deferred.** Gateway/ringing design decided later.
+- **No upstream contribution.** Greenfield or fork only.
+- **Windows and Android co-priority.** Performance non-negotiable.
+  Standalone/self-contained builds preferred everywhere possible.
+- **E2EE is a v1 gate**, not optional scope. Unencrypted rooms stay
+  usable when verification or recovery fails.
+
+## P0 — foundation
+
+1. Sliding sync, open-room-first. Cached timeline renders
+   instantly; sync never blocks reading or sending. Partial-history
+   states shown honestly, never as empty rooms.
+2. Performance and memory at large-account scale: many rooms,
+   media-heavy timelines, low idle CPU/RAM, smooth typing,
+   scrolling, room switching. Proposed acceptance: idle CPU ~0%,
+   cached room switch <100 ms perceived, no typing jank in a busy
+   room.
+3. Truthful send/state: pending/sent/failed with real error and
+   retry; no duplicated, missing, or wrong-room messages; no
+   phantom unread badges; room list without duplicate, stuck, or
+   missing entries.
+4. No crashes or freezes from ordinary actions or hostile content.
+   State restores after failure.
+5. Stable timeline: scroll position never jumps when media loads,
+   edits arrive, or history backfills; pinned to bottom only when
+   the user is at the bottom; media previews reserve correct
+   aspect ratio before load.
+6. Search that covers history: all-room and in-room, literal
+   substring/URL/stop-word search, filters (sender, room, date,
+   has-media/link), encrypted rooms searched locally, honest
+   coverage indicator, jump-to-message with highlight and back
+   navigation.
+
+## P0 — calls
+
+1. Multiview grid: all cameras and screenshares visible at once,
+   user-controlled stable layout, pin/focus/pop-out per tile.
+2. Per-track volume/mute: separate control for every participant
+   mic and every screenshare audio track, true zero, boost above
+   100%, level meters, persisted per user.
+3. Clean screenshare audio: stereo, full-range, no voice
+   processing on share audio by default, no echo or duplicate
+   tracks, processing toggles exposed.
+4. Accurate, quiet presence: participant list always correct, no
+   ghosts, hang-up always works, starting or joining never pings
+   the whole room, selective invites, shareable join link.
+5. Call entry always present and self-explaining; reconnect and
+   self-heal instead of rejoin; audio-only entry.
+6. Never modal: chat and other rooms usable during a call; call
+   docks as panel/mini-player/pop-out. Join muted/camera-off
+   defaults, push-to-talk, visible sharing state, system audio
+   stops when sharing stops.
+7. MatrixRTC/Element Call interop and E2EE media keys.
+
+## P0 — media and composer
+
+1. Text + attachment as one message, both directions: compose and
+   display caption text with media, edit it, mentions in it ping.
+2. Atomic reply + attachment + caption + mentions in one action on
+   every platform; reply state explicit; never silently becomes a
+   non-reply.
+3. Multi-upload/album: many files at once, shared plus per-file
+   text, reorder/remove before send, one album presentation.
+4. Upload/download reliability: progress, local echo, cancel/retry
+   without duplicates, background uploads survive room switching,
+   real errors with thumbnail fallback, size limits explained
+   before upload.
+5. Video/GIF streams and plays inline, common codecs, no
+   download-whole-file first, no surprise conversion.
+6. Quality/filename/metadata fidelity: original-quality option,
+   filename preserved, dimensions in event, copy/save original,
+   alt text.
+7. Paste/drag-drop/picker behave like a desktop app; multi-select.
+8. Per-room gallery/media index with search and jump-to-message;
+   spoiler media; link previews; sharp uncropped previews.
+9. No silent content scanning; no E2EE keys or plaintext to server
+   scanners without explicit visible consent.
+
+## P1 — finding things and notifications
+
+1. Mentions/replies inbox with jump-to-message; notification
+   centre; at-least-once delivery with deduplication; invites stay
+   in the room list.
+2. Sender-controlled ping-on-reply with correct mention encoding.
+3. Jump-to-reply/search/pin with highlight and back navigation,
+   always in-app. Compact discoverable pins.
+4. Threads searchable and navigable without cluttering or hiding
+   replies. Contained vs forum model still open.
+5. Custom emoji/stickers/freeform text reactions, searchable
+   picker, current Unicode set, who reacted visible.
+6. Read receipts visible in timeline with privacy opt-out.
+7. Spaces/room organization: separated DMs/rooms/spaces, recent
+   rooms, favourites, mutual rooms, member search, profiles,
+   power-level and space management.
+8. Polls; markdown fidelity with preview; mention autocomplete;
+   edit history; up-arrow edit; drafts survive room switching.
+9. Hide-attachments mode; home live chronological feed across
+   rooms; room tabs for recent-room jumping at large room counts.
+
+## P1 — account, encryption, trust
+
+1. Verification and key backup work first try, guided recovery,
+   never hard-block non-E2EE use behind verification.
+2. Session integrity: local data loss never silently logs out;
+   accurate device/session list; login failures explained.
+3. Presence with invisible mode and multi-account are candidates;
+   defaults and timing open.
+4. Power/moderation tools: hidden events/source view, raw state,
+   deleted-event view, bulk redact, chat export, directory
+   browsing, moderation tooling.
+5. Auditable builds, no hidden scanning, updates preserve data,
+   regression discipline.
+6. Readable adaptable UI: theme/font/density controls, skimmable
+   layout, same product model with platform-appropriate forms.
+
+## Open decisions
+
+- Visual direction (original design vs familiar chat layout).
+- Thread model: contained vs forum/searchable.
+- Removed-from-room history visibility.
+- Presence defaults and invisible scope.
+- Multi-account timing.
+- Verification/recovery UX acceptance criteria.
+- Calling stack details within MatrixRTC.
+- Push gateway operation (deferred).
+- Decision weights and numeric performance pass bars.
