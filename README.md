@@ -1,18 +1,11 @@
-# Matrix client
+# Eleflant
 
-One coherent Matrix client for Windows and Android. Same product
-model and feature set on both platforms; neither is a reduced
-companion to the other.
+Flutter Matrix client for Windows and Android. Requirements and
+benchmarks live on `master`.
 
-## Branches
+Status: scaffold from the investigation spike. 10k-row timeline,
+media soak mode (`--soak`, external fixture), call-volume loopback
+page, LiveKit dependency resolved. No login/sync yet.
 
-- `master` — distilled requirements and live benchmark results.
-  No implementation.
-- `flutter` — **Eleflant**, Flutter implementation.
-- `uno` — **Elephano**, Uno Platform implementation.
-
-## Documents
-
-- [REQUIREMENTS.md](REQUIREMENTS.md) — what the client must do.
-- [BENCHMARKS.md](BENCHMARKS.md) — measured stack comparisons.
-  Newer results replace older ones; superseded numbers are marked.
+CI: `.github/workflows/eleflant.yml` — analyze + tests, Windows
+release, Android APK.

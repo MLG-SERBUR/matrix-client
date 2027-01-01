@@ -1,0 +1,78 @@
+name: eleflant
+# Spike builds: Windows + Android artifacts without user devices.
+# Manual + path-filtered push. Artifacts only, no release.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "lib/**"
+      - ".github/workflows/eleflant.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Analyze + fake-media volume tests
+        working-directory: .
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Scaffold platform folders if absent
+        working-directory: .
+        shell: bash
+        run: |
+          flutter --version
+          [ -d windows ] || flutter create --platforms=windows,android,linux --project-name eleflant .
+          flutter pub get
+          rm -f test/widget_test.dart
+          flutter analyze --no-fatal-infos
+      - name: Build Windows release
+        working-directory: .
+        run: flutter build windows --release -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eleflant-windows
+          path: build/windows/x64/runner/Release/
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Scaffold platform folders if absent
+        working-directory: .
+        run: |
+          flutter --version
+          [ -d android ] || flutter create --platforms=windows,android,linux --project-name eleflant .
+          flutter pub get
+          rm -f test/widget_test.dart
+          flutter analyze --no-fatal-infos
+      - name: Build Android APK (debug + release unsigned)
+        working-directory: .
+        run: |
+          flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eleflant-android
+          path: build/app/outputs/flutter-apk/*.apk
