@@ -55,6 +55,7 @@ Map<String, dynamic> fakeSync() => {
 
 void main() {
   passwordLoginTests();
+  mediaTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -180,5 +181,78 @@ void passwordLoginTests() {
     );
     expect(c.session, isNull);
     expect(stored, isEmpty);
+  });
+}
+
+void mediaTests() {
+  MatrixClient client(MediaBytesRequest? media) {
+    final c = MatrixClient(mediaRequest: media);
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    return c;
+  }
+
+  test('MSC3916 authenticated thumbnail/download endpoints encoded', () {
+    final c = client(null);
+    expect(
+        c.mediaUri('mxc://kitty.haus/a+b/c').toString(),
+        'https://matrix-client.matrix.org/_matrix/client/v1/media/thumbnail/'
+        'kitty.haus/a%2Bb%2Fc?width=800&height=600&method=scale');
+    expect(c.mediaUri('mxc://kitty.haus/abc', thumbnail: false).toString(),
+        'https://matrix-client.matrix.org/_matrix/client/v1/media/download/kitty.haus/abc');
+    expect(c.mediaUri('mxc://kitty.haus/abc', authenticated: false).toString(),
+        contains('/_matrix/media/v3/thumbnail/kitty.haus/abc'));
+  });
+
+  test('media fetch falls back thumb -> download -> legacy, auth flags',
+      () async {
+    final seen = <String>[];
+    final c = client((uri, {required auth}) async {
+      seen.add('${uri.path} auth=$auth');
+      if (seen.length < 3) throw Exception('HTTP 404');
+      return Uint8List.fromList([1, 2, 3]);
+    });
+    expect(await c.fetchMedia('mxc://kitty.haus/abc'), [1, 2, 3]);
+    expect(seen, [
+      '/_matrix/client/v1/media/thumbnail/kitty.haus/abc auth=true',
+      '/_matrix/client/v1/media/download/kitty.haus/abc auth=true',
+      '/_matrix/media/v3/thumbnail/kitty.haus/abc auth=false',
+    ]);
+    // cached: no new requests
+    await c.fetchMedia('mxc://kitty.haus/abc');
+    expect(seen.length, 3);
+  });
+
+  test('caption vs filename, video poster mxc', () {
+    MxEvent ev(Map<String, dynamic> content) => MxEvent.fromJson({
+          'event_id': r'$x',
+          'type': 'm.room.message',
+          'sender': '@a:b',
+          'origin_server_ts': 1,
+          'content': content
+        });
+    expect(
+        ev({'msgtype': 'm.image', 'body': 'shot.png', 'url': 'mxc://b/1'})
+            .caption,
+        isNull);
+    expect(
+        ev({
+          'msgtype': 'm.image',
+          'body': 'nice shot',
+          'filename': 'shot.png',
+          'url': 'mxc://b/1'
+        }).caption,
+        'nice shot');
+    final v = ev({
+      'msgtype': 'm.video',
+      'body': 'clip.mp4',
+      'url': 'mxc://b/v',
+      'info': {'thumbnail_url': 'mxc://b/poster', 'w': 376, 'h': 78}
+    });
+    expect(v.posterMxc, 'mxc://b/poster');
+    expect(v.caption, isNull);
   });
 }

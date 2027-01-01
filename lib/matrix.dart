@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:app_links/app_links.dart';
 import 'package:crypto/crypto.dart';
@@ -23,8 +24,26 @@ class MxEvent {
   String get body => (content['body'] ?? '') as String;
   String? get msgtype => content['msgtype'] as String?;
   String? get mxc => content['url'] as String?;
+  Map<String, dynamic> get info =>
+      (content['info'] as Map?)?.cast<String, dynamic>() ?? {};
+  String? get filename => content['filename'] as String?;
+  String? get posterMxc => info['thumbnail_url'] as String?;
+  int? get mediaWidth => (info['w'] as num?)?.toInt();
+  int? get mediaHeight => (info['h'] as num?)?.toInt();
   bool get isMedia =>
       msgtype == 'm.image' || msgtype == 'm.video' || msgtype == 'm.file';
+
+  /// Caption text only: filename-as-body is not a caption.
+  String? get caption {
+    if (!isMedia) return body.isEmpty ? null : body;
+    if (body.isEmpty || body == filename) return null;
+    if (filename == null &&
+        RegExp(r'^[^\s/]+\.[A-Za-z0-9]{2,5}$').hasMatch(body)) {
+      return null;
+    }
+    return body;
+  }
+
   bool mentions(String userId) {
     final m = content['m.mentions'];
     if (m is Map && m['user_ids'] is List) {
@@ -127,13 +146,21 @@ class Session {
 
 typedef MatrixRequest = Future<dynamic> Function(String method, Uri uri,
     {Object? json, Map<String, String>? form, bool auth});
+typedef MediaBytesRequest = Future<Uint8List> Function(Uri uri,
+    {required bool auth});
 
 class MatrixClient {
-  MatrixClient({FlutterSecureStorage? storage, MatrixRequest? request})
+  MatrixClient(
+      {FlutterSecureStorage? storage,
+      MatrixRequest? request,
+      MediaBytesRequest? mediaRequest})
       : _storage = storage ?? const FlutterSecureStorage(),
-        _requestOverride = request;
+        _requestOverride = request,
+        _mediaRequestOverride = mediaRequest;
   final FlutterSecureStorage _storage;
   final MatrixRequest? _requestOverride;
+  final MediaBytesRequest? _mediaRequestOverride;
+  final _mediaCache = <String, Future<Uint8List>>{};
   final _http = HttpClient();
   Session? session;
   final rooms = <String, MxRoom>{};
@@ -440,6 +467,7 @@ class MatrixClient {
       } catch (_) {}
     }
     session = null;
+    _mediaCache.clear();
     rooms.clear();
     _pos = null;
     await _storage.delete(key: 'eleflant_session');
@@ -565,13 +593,83 @@ class MatrixClient {
 
   void stopSync() => _running = false;
 
-  String? thumbnailUrl(String? mxc, {int width = 800, int height = 600}) {
+  Uri? mediaUri(String? mxc,
+      {bool thumbnail = true,
+      bool authenticated = true,
+      int width = 800,
+      int height = 600}) {
     if (mxc == null || !mxc.startsWith('mxc://')) return null;
     final parts = mxc.substring(6).split('/');
-    if (parts.length < 2) return null;
-    return '${session!.baseUrl}/_matrix/client/v1/media/thumbnail/${parts[0]}/${parts[1]}?width=$width&height=$height&method=scale';
+    if (parts.length < 2 || parts[0].isEmpty || parts[1].isEmpty) return null;
+    final server = Uri.encodeComponent(parts[0]);
+    final media = Uri.encodeComponent(parts.sublist(1).join('/'));
+    final kind = thumbnail ? 'thumbnail' : 'download';
+    // MSC3916 authenticated media (Matrix 1.11); legacy v3 is the
+    // unauthenticated fallback for pre-freeze remote media.
+    final base = authenticated
+        ? '${session!.baseUrl}/_matrix/client/v1/media/$kind/$server/$media'
+        : '${session!.baseUrl}/_matrix/media/v3/$kind/$server/$media';
+    return Uri.parse(base).replace(
+        queryParameters: thumbnail
+            ? {'width': '$width', 'height': '$height', 'method': 'scale'}
+            : null);
   }
+
+  String? thumbnailUrl(String? mxc, {int width = 800, int height = 600}) =>
+      mediaUri(mxc, width: width, height: height)?.toString();
 
   Map<String, String> get authHeaders =>
       {'authorization': 'Bearer ${session!.accessToken}'};
+
+  Future<Uint8List> _fetchBytes(Uri uri,
+      {required bool auth, bool retried = false}) async {
+    if (_mediaRequestOverride != null) {
+      return _mediaRequestOverride(uri, auth: auth);
+    }
+    final req = await _http.getUrl(uri);
+    if (auth)
+      req.headers.set('authorization', 'Bearer ${session!.accessToken}');
+    final res = await req.close();
+    final bytes = await res.fold<BytesBuilder>(
+        BytesBuilder(), (b, chunk) => b..add(chunk));
+    if (res.statusCode == 401 &&
+        auth &&
+        !retried &&
+        session?.refreshToken != null) {
+      await _refresh();
+      return _fetchBytes(uri, auth: auth, retried: true);
+    }
+    final type = res.headers.contentType?.mimeType ?? '';
+    if (res.statusCode < 200 ||
+        res.statusCode >= 300 ||
+        type.contains('json')) {
+      throw Exception('media HTTP ${res.statusCode} $uri');
+    }
+    return bytes.takeBytes();
+  }
+
+  /// Authenticated thumbnail, then authenticated download (remote-media
+  /// thumbnails often 404 while the file itself fetches), then legacy
+  /// unauthenticated variants. Token only ever goes to our homeserver.
+  Future<Uint8List> fetchMedia(String mxc, {bool thumbnail = true}) {
+    final key = '$mxc|${thumbnail ? 'thumb' : 'full'}';
+    return _mediaCache.putIfAbsent(key, () async {
+      final attempts = <(Uri, bool)>[
+        if (thumbnail) (mediaUri(mxc)!, true),
+        (mediaUri(mxc, thumbnail: false)!, true),
+        if (thumbnail) (mediaUri(mxc, authenticated: false)!, false),
+        (mediaUri(mxc, thumbnail: false, authenticated: false)!, false),
+      ];
+      Object? last;
+      for (final (uri, auth) in attempts) {
+        try {
+          return await _fetchBytes(uri, auth: auth);
+        } catch (e) {
+          last = e;
+        }
+      }
+      _mediaCache.remove(key);
+      throw last ?? Exception('media fetch failed');
+    });
+  }
 }

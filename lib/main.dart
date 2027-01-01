@@ -1,9 +1,14 @@
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
 
 import 'matrix.dart';
 import 'shell.dart';
 
-void main() => runApp(const EleflantApp());
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  MediaKit.ensureInitialized();
+  runApp(const EleflantApp());
+}
 
 class EleflantApp extends StatelessWidget {
   const EleflantApp({super.key});

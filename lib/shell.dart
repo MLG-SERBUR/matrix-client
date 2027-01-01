@@ -1,6 +1,12 @@
 import 'dart:async';
+import 'dart:typed_data';
+
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'matrix.dart';
 import 'smooth_scroll.dart';
@@ -24,6 +30,7 @@ class _ShellPageState extends State<ShellPage> {
   final _eventKeys = <String, GlobalKey>{};
   StreamSubscription<void>? _sub;
   bool _showBottomButton = false;
+  bool _pinnedBottom = true;
 
   MatrixClient get c => widget.client;
   MxRoom? get _room => _roomId == null ? null : c.rooms[_roomId];
@@ -39,6 +46,10 @@ class _ShellPageState extends State<ShellPage> {
         _select(c.roomList.first.id, jumpBottom: true);
       }
       setState(() {});
+      if (_pinnedBottom) {
+        WidgetsBinding.instance
+            .addPostFrameCallback((_) => _jumpBottom(animate: false));
+      }
     });
     if (c.roomList.isNotEmpty) {
       _roomId = c.roomList.first.id;
@@ -57,6 +68,7 @@ class _ShellPageState extends State<ShellPage> {
   }
 
   void _select(String roomId, {String? eventId, bool jumpBottom = false}) {
+    _pinnedBottom = jumpBottom;
     setState(() {
       _roomId = roomId;
       _tab = 0;
@@ -96,6 +108,7 @@ class _ShellPageState extends State<ShellPage> {
   }
 
   void _jumpBottom({bool animate = true}) {
+    _pinnedBottom = true;
     if (!_timeline.hasClients) return;
     final max = _timeline.position.maxScrollExtent;
     if (animate) {
@@ -321,7 +334,9 @@ class _ShellPageState extends State<ShellPage> {
         child: Stack(children: [
           NotificationListener<ScrollNotification>(
             onNotification: (n) {
-              final show = n.metrics.maxScrollExtent - n.metrics.pixels > 600;
+              final distance = n.metrics.maxScrollExtent - n.metrics.pixels;
+              _pinnedBottom = distance < 80;
+              final show = distance > 600;
               if (show != _showBottomButton) {
                 setState(() => _showBottomButton = show);
               }
@@ -431,7 +446,7 @@ class _ShellPageState extends State<ShellPage> {
     } else {
       body = e.type;
     }
-    final thumb = e.isMedia ? c.thumbnailUrl(e.mxc) : null;
+    final caption = e.caption;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 7),
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -442,26 +457,37 @@ class _ShellPageState extends State<ShellPage> {
               Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text('$who  $hhmm',
                 style: const TextStyle(fontWeight: FontWeight.w700)),
-            if (thumb != null)
+            if (e.msgtype == 'm.image' && e.mxc != null)
+              _MxImage(client: c, mxc: e.mxc!, event: e),
+            if (e.msgtype == 'm.video' && e.mxc != null)
+              _MxVideo(client: c, event: e),
+            if (e.msgtype == 'm.file') _fileTile(Icons.attach_file, e),
+            if (e.isMedia && caption != null)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Image.network(thumb,
-                      headers: c.authHeaders,
-                      width: 420,
-                      fit: BoxFit.cover,
-                      cacheWidth: 840,
-                      errorBuilder: (_, __, ___) =>
-                          const Icon(Icons.broken_image, size: 48)),
-                ),
-              ),
-            if (body.isNotEmpty) SelectableText(body),
+                  padding: const EdgeInsets.only(top: 4),
+                  child: SelectableText(caption)),
+            if (!e.isMedia && body.isNotEmpty) SelectableText(body),
           ]),
         ),
       ]),
     );
   }
+
+  Widget _fileTile(IconData icon, MxEvent e) => Container(
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        padding: const EdgeInsets.all(12),
+        constraints: const BoxConstraints(maxWidth: 420),
+        decoration: BoxDecoration(
+            color: const Color(0xFF232833),
+            borderRadius: BorderRadius.circular(12)),
+        child: Row(children: [
+          Icon(icon, size: 34),
+          const SizedBox(width: 10),
+          Expanded(
+              child: Text(e.filename ?? e.body,
+                  maxLines: 2, overflow: TextOverflow.ellipsis)),
+        ]),
+      );
 
   Widget _inbox() {
     final userId = c.session?.userId ?? '';
@@ -516,5 +542,181 @@ class _ShellPageState extends State<ShellPage> {
                 widget.onLogout();
               }),
         ]),
+      );
+}
+
+class _MxImage extends StatefulWidget {
+  const _MxImage(
+      {required this.client, required this.mxc, required this.event});
+  final MatrixClient client;
+  final String mxc;
+  final MxEvent event;
+  @override
+  State<_MxImage> createState() => _MxImageState();
+}
+
+class _MxImageState extends State<_MxImage> {
+  late Future<Uint8List> _bytes;
+  @override
+  void initState() {
+    super.initState();
+    _bytes = widget.client.fetchMedia(widget.mxc);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget.event.mediaWidth ?? 4;
+    final h = widget.event.mediaHeight ?? 3;
+    final aspect = (w / h).clamp(0.5, 2.5);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: SizedBox(
+          width: 420,
+          child: AspectRatio(
+            aspectRatio: aspect,
+            child: FutureBuilder<Uint8List>(
+              future: _bytes,
+              builder: (_, snap) {
+                if (snap.hasData) {
+                  return Image.memory(snap.data!,
+                      fit: BoxFit.cover, cacheWidth: 840);
+                }
+                if (snap.hasError) {
+                  return ColoredBox(
+                    color: const Color(0xFF232833),
+                    child: Center(
+                      child: TextButton.icon(
+                        onPressed: () => setState(() =>
+                            _bytes = widget.client.fetchMedia(widget.mxc)),
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Image failed to load — retry'),
+                      ),
+                    ),
+                  );
+                }
+                return const ColoredBox(
+                    color: Color(0xFF232833),
+                    child: Center(child: CircularProgressIndicator()));
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MxVideo extends StatelessWidget {
+  const _MxVideo({required this.client, required this.event});
+  final MatrixClient client;
+  final MxEvent event;
+
+  Future<void> _play(BuildContext context) async {
+    showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => const AlertDialog(
+                content: Row(children: [
+              CircularProgressIndicator(),
+              SizedBox(width: 16),
+              Text('Downloading video…')
+            ])));
+    try {
+      final bytes = await client.fetchMedia(event.mxc!, thumbnail: false);
+      final dir = await getTemporaryDirectory();
+      final name = (event.filename ?? event.body)
+          .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      final file = File('${dir.path}/eleflant-${event.id.hashCode}-$name');
+      await file.writeAsBytes(bytes, flush: true);
+      if (!context.mounted) return;
+      Navigator.of(context).pop();
+      await showDialog<void>(
+          context: context,
+          builder: (_) =>
+              _VideoDialog(file: file, title: event.filename ?? event.body));
+    } catch (e) {
+      if (!context.mounted) return;
+      Navigator.of(context).pop();
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Video failed to load: $e')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dur = (event.info['duration'] as num?)?.toInt();
+    final label = [
+      event.filename ?? event.body,
+      if (dur != null) '${(dur / 1000).round()}s',
+    ].join(' · ');
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: InkWell(
+        onTap: () => _play(context),
+        borderRadius: BorderRadius.circular(12),
+        child: Stack(alignment: Alignment.center, children: [
+          if (event.posterMxc != null)
+            _MxImage(client: client, mxc: event.posterMxc!, event: event)
+          else
+            Container(
+              width: 420,
+              height: 236,
+              decoration: BoxDecoration(
+                  color: const Color(0xFF232833),
+                  borderRadius: BorderRadius.circular(12)),
+              alignment: Alignment.bottomLeft,
+              padding: const EdgeInsets.all(12),
+              child: Text(label, maxLines: 2, overflow: TextOverflow.ellipsis),
+            ),
+          const CircleAvatar(
+              radius: 28,
+              backgroundColor: Colors.black54,
+              child: Icon(Icons.play_arrow, size: 36)),
+        ]),
+      ),
+    );
+  }
+}
+
+class _VideoDialog extends StatefulWidget {
+  const _VideoDialog({required this.file, required this.title});
+  final File file;
+  final String title;
+  @override
+  State<_VideoDialog> createState() => _VideoDialogState();
+}
+
+class _VideoDialogState extends State<_VideoDialog> {
+  late final _player = Player();
+  late final _controller = VideoController(_player);
+  @override
+  void initState() {
+    super.initState();
+    _player.open(Media(widget.file.path));
+  }
+
+  @override
+  void dispose() {
+    _player.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Dialog(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 960),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            ListTile(
+              title: Text(widget.title, overflow: TextOverflow.ellipsis),
+              trailing: IconButton(
+                  icon: const Icon(Icons.close),
+                  onPressed: () => Navigator.of(context).pop()),
+            ),
+            AspectRatio(
+                aspectRatio: 16 / 9, child: Video(controller: _controller)),
+          ]),
+        ),
       );
 }

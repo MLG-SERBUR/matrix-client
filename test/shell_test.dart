@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:eleflant/matrix.dart';
 import 'package:eleflant/shell.dart';
 import 'package:flutter/material.dart';
@@ -63,6 +65,129 @@ void main() {
     await t.tap(find.byTooltip('Jump to unread'));
     await t.pumpAndSettle();
     expect(find.text('Unread'), findsOneWidget);
+  });
+
+  testWidgets('image + video poster render, caption not filename', (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=');
+    final c = MatrixClient(mediaRequest: (uri, {required auth}) async => png)
+      ..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            {
+              'event_id': r'$i',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 1000,
+              'content': {
+                'msgtype': 'm.image',
+                'body': 'look at this',
+                'filename': 'shot.png',
+                'url': 'mxc://kitty.haus/img',
+                'info': {'w': 800, 'h': 600}
+              }
+            },
+            {
+              'event_id': r'$v',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 2000,
+              'content': {
+                'msgtype': 'm.video',
+                'body': 'clip.mp4',
+                'url': 'mxc://kitty.haus/vid',
+                'info': {
+                  'thumbnail_url': 'mxc://kitty.haus/poster',
+                  'w': 640,
+                  'h': 360
+                }
+              }
+            },
+          ],
+        },
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.pump();
+    expect(find.byType(Image), findsNWidgets(2));
+    expect(find.text('look at this'), findsOneWidget);
+    expect(find.text('shot.png'), findsNothing);
+    expect(find.text('clip.mp4'), findsNothing);
+    expect(find.byIcon(Icons.play_arrow), findsOneWidget);
+    expect(find.byIcon(Icons.broken_image), findsNothing);
+  });
+
+  testWidgets('pinned bottom follows new messages, scrolled-up does not yank',
+      (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final c = fakeClient();
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    ScrollPosition pos() => t
+        .state<ScrollableState>(find
+            .descendant(
+                of: find.byKey(const ValueKey('timeline-!a:matrix.org')),
+                matching: find.byType(Scrollable))
+            .first)
+        .position;
+    pos().jumpTo(pos().maxScrollExtent);
+    await t.pump();
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'timeline': [
+            {
+              'event_id': r'$new1',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 5000,
+              'content': {'msgtype': 'm.text', 'body': 'fresh pinned'}
+            }
+          ]
+        }
+      }
+    });
+    await t.pump();
+    await t.pump();
+    expect(find.text('fresh pinned'), findsOneWidget);
+    expect(pos().maxScrollExtent - pos().pixels, lessThan(80));
+    pos().jumpTo(0);
+    await t.pump();
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'timeline': [
+            {
+              'event_id': r'$new2',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 6000,
+              'content': {'msgtype': 'm.text', 'body': 'fresh unpinned'}
+            }
+          ]
+        }
+      }
+    });
+    await t.pump();
+    await t.pump();
+    expect(pos().pixels, 0);
+    expect(find.byTooltip('Scroll to bottom'), findsOneWidget);
   });
 
   testWidgets('no test pages in chat header', (t) async {
