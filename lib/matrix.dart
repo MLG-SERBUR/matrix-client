@@ -91,9 +91,9 @@ class Session {
     required this.baseUrl,
     required this.accessToken,
     this.refreshToken,
-    required this.clientId,
+    this.clientId = '',
     required this.deviceId,
-    required this.tokenEndpoint,
+    this.tokenEndpoint = '',
     this.revocationEndpoint,
     this.userId = '',
     this.expiresAt = 0,
@@ -116,19 +116,24 @@ class Session {
         baseUrl: j['baseUrl'] as String,
         accessToken: j['accessToken'] as String,
         refreshToken: j['refreshToken'] as String?,
-        clientId: j['clientId'] as String,
-        deviceId: j['deviceId'] as String,
-        tokenEndpoint: j['tokenEndpoint'] as String,
+        clientId: j['clientId'] as String? ?? '',
+        deviceId: j['deviceId'] as String? ?? '',
+        tokenEndpoint: j['tokenEndpoint'] as String? ?? '',
         revocationEndpoint: j['revocationEndpoint'] as String?,
         userId: j['userId'] as String? ?? '',
         expiresAt: (j['expiresAt'] as num?)?.toInt() ?? 0,
       );
 }
 
+typedef MatrixRequest = Future<dynamic> Function(String method, Uri uri,
+    {Object? json, Map<String, String>? form, bool auth});
+
 class MatrixClient {
-  MatrixClient({FlutterSecureStorage? storage})
-      : _storage = storage ?? const FlutterSecureStorage();
+  MatrixClient({FlutterSecureStorage? storage, MatrixRequest? request})
+      : _storage = storage ?? const FlutterSecureStorage(),
+        _requestOverride = request;
   final FlutterSecureStorage _storage;
+  final MatrixRequest? _requestOverride;
   final _http = HttpClient();
   Session? session;
   final rooms = <String, MxRoom>{};
@@ -149,11 +154,13 @@ class MatrixClient {
     return list;
   }
 
-  List<MxRoom> get spaces =>
-      rooms.values.where((r) => r.isSpace).toList();
+  List<MxRoom> get spaces => rooms.values.where((r) => r.isSpace).toList();
 
   Future<dynamic> _req(String method, Uri uri,
       {Object? json, Map<String, String>? form, bool auth = true}) async {
+    if (_requestOverride != null) {
+      return _requestOverride(method, uri, json: json, form: form, auth: auth);
+    }
     final req = await _http.openUrl(method, uri);
     req.headers.set('accept', 'application/json');
     if (auth && session != null) {
@@ -174,7 +181,16 @@ class MatrixClient {
       return _req(method, uri, json: json, form: form, auth: auth);
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw Exception('HTTP ${res.statusCode}: $text');
+      String detail = text;
+      try {
+        final j = jsonDecode(text);
+        if (j is Map && j['error'] is String) {
+          detail = j['errcode'] == null
+              ? j['error'] as String
+              : '${j['errcode']}: ${j['error']}';
+        }
+      } catch (_) {}
+      throw Exception('HTTP ${res.statusCode}: $detail');
     }
     return text.isEmpty ? null : jsonDecode(text);
   }
@@ -195,16 +211,24 @@ class MatrixClient {
 
   Future<void> _refresh() async {
     final s = session!;
-    final j = await _req('POST', Uri.parse(s.tokenEndpoint), auth: false,
-        form: {
-          'grant_type': 'refresh_token',
-          'refresh_token': s.refreshToken!,
-          'client_id': s.clientId,
-        }) as Map<String, dynamic>;
+    final Map<String, dynamic> j;
+    if (s.tokenEndpoint.isNotEmpty) {
+      j = await _req('POST', Uri.parse(s.tokenEndpoint), auth: false, form: {
+        'grant_type': 'refresh_token',
+        'refresh_token': s.refreshToken!,
+        'client_id': s.clientId,
+      }) as Map<String, dynamic>;
+    } else {
+      j = await _req(
+          'POST', Uri.parse('${s.baseUrl}/_matrix/client/v3/refresh'),
+          auth: false,
+          json: {'refresh_token': s.refreshToken}) as Map<String, dynamic>;
+    }
     s.accessToken = j['access_token'] as String;
     if (j['refresh_token'] is String) s.refreshToken = j['refresh_token'];
-    s.expiresAt = DateTime.now().millisecondsSinceEpoch +
+    final expiresMs = (j['expires_in_ms'] as num?)?.toInt() ??
         ((j['expires_in'] as num?)?.toInt() ?? 300) * 1000;
+    s.expiresAt = DateTime.now().millisecondsSinceEpoch + expiresMs;
     await _save();
   }
 
@@ -215,18 +239,88 @@ class MatrixClient {
         .replaceAll('=', '');
   }
 
+  Future<String> discoverHomeserver(String server) async {
+    var base = server.trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) throw Exception('Enter a homeserver');
+    if (!base.startsWith('http://') && !base.startsWith('https://')) {
+      base = 'https://$base';
+    }
+    try {
+      final wk = await _req('GET', Uri.parse('$base/.well-known/matrix/client'),
+          auth: false) as Map<String, dynamic>;
+      final discovered = ((wk['m.homeserver'] as Map?)?['base_url'] as String?)
+          ?.replaceAll(RegExp(r'/+$'), '');
+      if (discovered != null && discovered.isNotEmpty) base = discovered;
+    } catch (_) {/* base may already be the client URL */}
+    return base;
+  }
+
+  /// Regular Matrix username/password login (m.login.password).
+  Future<void> loginPassword(
+      String server, String username, String password) async {
+    final user = username.trim();
+    if (user.isEmpty) throw Exception('Enter your username');
+    if (password.isEmpty) throw Exception('Enter your password');
+    var serverName = server.trim();
+    if (user.startsWith('@') && user.contains(':')) {
+      serverName = user.substring(user.indexOf(':') + 1);
+    }
+    final base = await discoverHomeserver(serverName);
+    try {
+      final flows = await _req(
+              'GET', Uri.parse('$base/_matrix/client/v3/login'), auth: false)
+          as Map<String, dynamic>;
+      final offered = ((flows['flows'] as List?) ?? [])
+          .whereType<Map>()
+          .map((f) => f['type'])
+          .toSet();
+      if (offered.isNotEmpty && !offered.contains('m.login.password')) {
+        throw Exception(
+            'This homeserver does not offer password sign-in. Use SSO.');
+      }
+      final j = await _req('POST', Uri.parse('$base/_matrix/client/v3/login'),
+          auth: false,
+          json: {
+            'type': 'm.login.password',
+            'identifier': {'type': 'm.id.user', 'user': user},
+            'password': password,
+            'initial_device_display_name': 'Eleflant',
+          }) as Map<String, dynamic>;
+      final token = j['access_token'] as String?;
+      if (token == null || token.isEmpty) {
+        throw Exception('Sign-in failed: homeserver returned no token');
+      }
+      final expiresMs = (j['expires_in_ms'] as num?)?.toInt();
+      session = Session(
+        baseUrl: base,
+        accessToken: token,
+        refreshToken: j['refresh_token'] as String?,
+        deviceId: j['device_id'] as String? ?? '',
+        userId: j['user_id'] as String? ?? '',
+        expiresAt: expiresMs == null
+            ? 0
+            : DateTime.now().millisecondsSinceEpoch + expiresMs,
+      );
+      await _save();
+    } catch (e) {
+      final msg = '$e';
+      if (msg.contains('M_FORBIDDEN') || msg.contains('HTTP 403')) {
+        throw Exception('Invalid username or password');
+      }
+      if (msg.contains('M_LIMIT_EXCEEDED') || msg.contains('HTTP 429')) {
+        throw Exception('Too many sign-in attempts. Try again later.');
+      }
+      if (msg.startsWith('Exception: ')) {
+        throw Exception(msg.substring('Exception: '.length));
+      }
+      rethrow;
+    }
+  }
+
   /// OIDC authorization-code + PKCE against MAS (matrix.org SSO).
   /// Windows/Linux: loopback redirect. Android: eleflant:// scheme.
   Future<void> login(String server) async {
-    var base = server.trim();
-    if (!base.startsWith('http')) base = 'https://$base';
-    // .well-known discovery
-    try {
-      final wk = await _req(
-          'GET', Uri.parse('$base/.well-known/matrix/client'),
-          auth: false) as Map<String, dynamic>;
-      base = (wk['m.homeserver'] as Map)['base_url'] as String;
-    } catch (_) {/* base may already be the client URL */}
+    final base = await discoverHomeserver(server);
     final meta = await _req(
         'GET', Uri.parse('$base/_matrix/client/v1/auth_metadata'),
         auth: false) as Map<String, dynamic>;
@@ -247,11 +341,14 @@ class MatrixClient {
           'response_types': ['code'],
         }) as Map<String, dynamic>;
     final clientId = reg['client_id'] as String;
-    final deviceId =
-        List.generate(10, (_) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[Random.secure().nextInt(36)]).join();
+    final deviceId = List.generate(
+        10,
+        (_) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'[
+            Random.secure().nextInt(36)]).join();
     final verifier = _rand(32);
-    final challenge =
-        base64Url.encode(sha256.convert(utf8.encode(verifier)).bytes).replaceAll('=', '');
+    final challenge = base64Url
+        .encode(sha256.convert(utf8.encode(verifier)).bytes)
+        .replaceAll('=', '');
     final state = _rand(16);
 
     HttpServer? server_;
@@ -297,8 +394,7 @@ class MatrixClient {
       throw Exception(
           'Sign-in failed: ${callback.queryParameters['error'] ?? 'no code'}');
     }
-    final tok = await _req(
-        'POST', Uri.parse(meta['token_endpoint'] as String),
+    final tok = await _req('POST', Uri.parse(meta['token_endpoint'] as String),
         auth: false,
         form: {
           'grant_type': 'authorization_code',
@@ -318,9 +414,9 @@ class MatrixClient {
       expiresAt: DateTime.now().millisecondsSinceEpoch +
           ((tok['expires_in'] as num?)?.toInt() ?? 300) * 1000,
     );
-    final who = await _req(
-        'GET', Uri.parse('$base/_matrix/client/v3/account/whoami'))
-        as Map<String, dynamic>;
+    final who =
+        await _req('GET', Uri.parse('$base/_matrix/client/v3/account/whoami'))
+            as Map<String, dynamic>;
     session!.userId = who['user_id'] as String? ?? '';
     await _save();
   }
@@ -330,11 +426,17 @@ class MatrixClient {
     final s = session;
     if (s?.revocationEndpoint != null) {
       try {
-        await _req('POST', Uri.parse(s!.revocationEndpoint!), auth: false,
+        await _req('POST', Uri.parse(s!.revocationEndpoint!),
+            auth: false,
             form: {
               'token': s.refreshToken ?? s.accessToken,
               'client_id': s.clientId,
             });
+      } catch (_) {}
+    } else if (s != null) {
+      try {
+        await _req('POST', Uri.parse('${s.baseUrl}/_matrix/client/v3/logout'),
+            json: const <String, dynamic>{});
       } catch (_) {}
     }
     session = null;
@@ -420,8 +522,8 @@ class MatrixClient {
       if (_pos != null) 'pos': _pos!,
       'timeout': '$timeoutMs',
     });
-    final j = await _req('POST', uri, json: syncRequest())
-        as Map<String, dynamic>;
+    final j =
+        await _req('POST', uri, json: syncRequest()) as Map<String, dynamic>;
     applySync(j);
   }
 

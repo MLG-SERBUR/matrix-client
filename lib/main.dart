@@ -49,21 +49,21 @@ class _TimelinePageState extends State<TimelinePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Timeline 10k'), actions: [
-          IconButton(
-            icon: const Icon(Icons.photo_library),
-            tooltip: 'Media soak (fixture beside exe)',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const SoakPage()),
-            ),
+        IconButton(
+          icon: const Icon(Icons.photo_library),
+          tooltip: 'Media soak (fixture beside exe)',
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const SoakPage()),
           ),
-          IconButton(
-            icon: const Icon(Icons.volume_up),
-            tooltip: 'Acoustic volume loopback',
-            onPressed: () => Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const LoopbackPage()),
-            ),
+        ),
+        IconButton(
+          icon: const Icon(Icons.volume_up),
+          tooltip: 'Acoustic volume loopback',
+          onPressed: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const LoopbackPage()),
           ),
-        ]),
+        ),
+      ]),
       body: Column(children: [
         Expanded(
           child: ListView.builder(
@@ -95,29 +95,28 @@ class _TimelinePageState extends State<TimelinePage> {
         CircleAvatar(radius: 16, child: Text('${i % 26}')),
         const SizedBox(width: 10),
         Expanded(
-          child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('user${i % 97}  12:${(i % 60).toString().padLeft(2, '0')}',
-                    style: const TextStyle(fontWeight: FontWeight.bold)),
-                if (kind == 3)
-                  Container(
-                    height: 120 + (i % 5) * 40,
-                    color: Colors.blueGrey.shade800,
-                    alignment: Alignment.center,
-                    child: Text('image placeholder $i'),
-                  )
-                else
-                  Text('Message $i ' * (1 + i % 9)),
-                if (kind == 5)
-                  const Wrap(spacing: 6, children: [
-                    Chip(label: Text('👍 3')),
-                    Chip(label: Text('❤️ 1')),
-                  ]),
-                if (kind == 6)
-                  const Text('↩ reply to earlier message',
-                      style: TextStyle(color: Colors.grey)),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('user${i % 97}  12:${(i % 60).toString().padLeft(2, '0')}',
+                style: const TextStyle(fontWeight: FontWeight.bold)),
+            if (kind == 3)
+              Container(
+                height: 120 + (i % 5) * 40,
+                color: Colors.blueGrey.shade800,
+                alignment: Alignment.center,
+                child: Text('image placeholder $i'),
+              )
+            else
+              Text('Message $i ' * (1 + i % 9)),
+            if (kind == 5)
+              const Wrap(spacing: 6, children: [
+                Chip(label: Text('👍 3')),
+                Chip(label: Text('❤️ 1')),
               ]),
+            if (kind == 6)
+              const Text('↩ reply to earlier message',
+                  style: TextStyle(color: Colors.grey)),
+          ]),
         ),
       ]),
     );
@@ -133,8 +132,12 @@ class LoginGate extends StatefulWidget {
 class _LoginGateState extends State<LoginGate> {
   final _client = MatrixClient();
   final _server = TextEditingController(text: 'matrix.org');
+  final _username = TextEditingController();
+  final _password = TextEditingController();
   bool _ready = false;
   bool _busy = false;
+  bool _showPassword = false;
+  String _busyLabel = 'Signing in…';
   String? _error;
 
   @override
@@ -143,20 +146,46 @@ class _LoginGateState extends State<LoginGate> {
     _client.restore().then((_) {
       if (mounted) setState(() => _ready = true);
     }).catchError((Object e) {
-      if (mounted) setState(() { _ready = true; _error = '$e'; });
+      if (mounted) {
+        setState(() {
+          _ready = true;
+          _error = '$e';
+        });
+      }
     });
   }
 
-  Future<void> _login() async {
-    setState(() { _busy = true; _error = null; });
+  Future<void> _runLogin(Future<void> Function() action, String label) async {
+    setState(() {
+      _busy = true;
+      _busyLabel = label;
+      _error = null;
+    });
     try {
-      await _client.login(_server.text);
+      await action();
       if (mounted) setState(() {});
     } catch (e) {
-      if (mounted) setState(() => _error = '$e');
+      if (mounted) {
+        setState(() => _error = '$e'.replaceFirst(RegExp(r'^Exception: '), ''));
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _loginSso() => _runLogin(
+      () => _client.login(_server.text), 'Waiting for browser sign-in…');
+
+  Future<void> _loginPassword() => _runLogin(
+      () => _client.loginPassword(_server.text, _username.text, _password.text),
+      'Signing in…');
+
+  @override
+  void dispose() {
+    _server.dispose();
+    _username.dispose();
+    _password.dispose();
+    super.dispose();
   }
 
   @override
@@ -165,8 +194,7 @@ class _LoginGateState extends State<LoginGate> {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
     if (_client.session != null) {
-      return ShellPage(
-          client: _client, onLogout: () => setState(() {}));
+      return ShellPage(client: _client, onLogout: () => setState(() {}));
     }
     return Scaffold(
       body: Center(
@@ -183,20 +211,60 @@ class _LoginGateState extends State<LoginGate> {
               const SizedBox(height: 24),
               TextField(
                 controller: _server,
+                enabled: !_busy,
+                autocorrect: false,
                 decoration: const InputDecoration(
                     labelText: 'Homeserver', border: OutlineInputBorder()),
               ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _username,
+                enabled: !_busy,
+                autocorrect: false,
+                autofillHints: const [AutofillHints.username],
+                decoration: const InputDecoration(
+                    labelText: 'Username',
+                    hintText: '@you:matrix.org',
+                    border: OutlineInputBorder()),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _password,
+                enabled: !_busy,
+                obscureText: !_showPassword,
+                autofillHints: const [AutofillHints.password],
+                onSubmitted: (_) {
+                  if (!_busy) _loginPassword();
+                },
+                decoration: InputDecoration(
+                    labelText: 'Password',
+                    border: const OutlineInputBorder(),
+                    suffixIcon: IconButton(
+                      tooltip:
+                          _showPassword ? 'Hide password' : 'Show password',
+                      icon: Icon(_showPassword
+                          ? Icons.visibility_off
+                          : Icons.visibility),
+                      onPressed: () =>
+                          setState(() => _showPassword = !_showPassword),
+                    )),
+              ),
               const SizedBox(height: 16),
               FilledButton.icon(
-                onPressed: _busy ? null : _login,
+                onPressed: _busy ? null : _loginPassword,
                 icon: _busy
                     ? const SizedBox(
-                        width: 18, height: 18,
+                        width: 18,
+                        height: 18,
                         child: CircularProgressIndicator(strokeWidth: 2))
                     : const Icon(Icons.login),
-                label: Text(_busy
-                    ? 'Waiting for browser sign-in…'
-                    : 'Sign in with SSO'),
+                label: Text(_busy ? _busyLabel : 'Sign in'),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _loginSso,
+                icon: const Icon(Icons.open_in_browser),
+                label: const Text('Sign in with SSO'),
               ),
               if (_error != null)
                 Padding(
