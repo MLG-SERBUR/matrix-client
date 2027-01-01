@@ -2,9 +2,9 @@ name: elephano
 on:
   workflow_dispatch:
   push:
-    paths:
-      - 'Elephano/**'
-      - '.github/workflows/elephano.yml'
+    branches: [uno]
+permissions:
+  contents: write
 jobs:
   elephano-windows:
     runs-on: windows-latest
@@ -46,3 +46,21 @@ jobs:
         with:
           name: elephano-android-arm32
           path: arm32-out/*.apk
+
+  release:
+    needs: [elephano-windows, elephano-android]
+    if: github.ref == 'refs/heads/uno'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: {name: elephano-windows, path: win}
+      - uses: actions/download-artifact@v4
+        with: {name: elephano-android, path: apk}
+      - name: Package + rolling release
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          find win -name '*.pdb' -delete
+          cd win && zip -qr ../elephano-windows.zip . && cd ..
+          cp $(ls apk/*.apk | head -1) elephano-android.apk
+          gh release delete elephano-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create elephano-latest elephano-windows.zip elephano-android.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Download Elephano" --notes "Rolling build from uno branch ($GITHUB_SHA). Windows: unzip, run Elephano.exe. Android: install elephano-android.apk (arm64 primary). Sending is disabled in current test builds."
