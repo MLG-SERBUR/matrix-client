@@ -57,6 +57,7 @@ void main() {
   passwordLoginTests();
   mediaTests();
   notificationsTests();
+  parityTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -504,5 +505,121 @@ void notificationsTests() {
     // Re-fetch dedupes.
     await c.fetchEventContext('!b:matrix.org', r'$target');
     expect(room.events.length, 3);
+  });
+}
+
+void parityTests() {
+  test('local merge: replies to me, @localpart, read receipt state', () {
+    final c =
+        MatrixClient(request: (m, u, {json, form, auth = true}) async => null);
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    Map<String, dynamic> ev(String id, String sender, int ts, String body,
+            {String? replyTo}) =>
+        {
+          'event_id': id,
+          'type': 'm.room.message',
+          'sender': sender,
+          'origin_server_ts': ts,
+          'content': {
+            'msgtype': 'm.text',
+            'body': body,
+            if (replyTo != null)
+              'm.relates_to': {
+                'm.in_reply_to': {'event_id': replyTo}
+              },
+          },
+        };
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'notification_count': 5,
+          'timeline': [
+            ev(r'$mine', '@me:matrix.org', 1000, 'my message'),
+            ev(r'$reply', '@mina:matrix.org', 2000, 'replying',
+                replyTo: r'$mine'),
+            ev(r'$local', '@jon:matrix.org', 3000, 'hey @me look'),
+            ev(r'$after', '@mina:matrix.org', 4000, 'hey @me again'),
+            ev(r'$noise', '@jon:matrix.org', 5000, 'nothing'),
+          ],
+        },
+      },
+      'extensions': {
+        'receipts': {
+          'rooms': {
+            '!a:matrix.org': {
+              '@me:matrix.org': {
+                'm.read': {'event_id': r'$local'}
+              }
+            }
+          }
+        }
+      },
+    });
+    expect(c.rooms['!a:matrix.org']!.readReceiptEventId, r'$local');
+    final merged = mergeNotifications([], c.roomList, '@me:matrix.org');
+    expect(merged.map((n) => n.event.id), [r'$after', r'$local', r'$reply']);
+    expect(merged.map((n) => n.read), [false, true, true]);
+  });
+
+  test('searchMessages posts /search and parses room hits', () async {
+    Uri? seenUri;
+    Object? seenBody;
+    final c =
+        MatrixClient(request: (method, uri, {json, form, auth = true}) async {
+      seenUri = uri;
+      seenBody = json;
+      return {
+        'search_categories': {
+          'room_events': {
+            'results': [
+              {
+                'result': {
+                  'event_id': r'$hit',
+                  'room_id': '!z:matrix.org',
+                  'type': 'm.room.message',
+                  'sender': '@mina:matrix.org',
+                  'origin_server_ts': 7000,
+                  'content': {'msgtype': 'm.text', 'body': 'needle here'},
+                }
+              }
+            ]
+          }
+        }
+      };
+    });
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    final hits = await c.searchMessages('needle');
+    expect(seenUri!.path, '/_matrix/client/v3/search');
+    expect(
+        (((seenBody as Map)['search_categories'] as Map)['room_events']
+            as Map)['search_term'],
+        'needle');
+    expect(hits.single.$1, '!z:matrix.org');
+    expect(hits.single.$2.body, 'needle here');
+    expect(c.rooms.containsKey('!z:matrix.org'), isTrue);
+  });
+
+  test('fetchNotifications repeating next_token ends pagination', () async {
+    final c = MatrixClient(
+        request: (m, u, {json, form, auth = true}) async => {
+              'notifications': [],
+              'next_token': 'same',
+            });
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    final page = await c.fetchNotifications(from: 'same');
+    expect(page.nextToken, isNull);
   });
 }

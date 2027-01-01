@@ -128,12 +128,24 @@ class MxEvent {
     return cleaned;
   }
 
+  /// Event id this message replies to (m.in_reply_to), if any.
+  String? get replyToId {
+    final rel = content['m.relates_to'];
+    if (rel is Map) {
+      final inReplyTo = rel['m.in_reply_to'];
+      if (inReplyTo is Map) return inReplyTo['event_id'] as String?;
+    }
+    return null;
+  }
+
   bool mentions(String userId) {
     final m = content['m.mentions'];
     if (m is Map && m['user_ids'] is List) {
-      return (m['user_ids'] as List).contains(userId);
+      if ((m['user_ids'] as List).contains(userId)) return true;
     }
-    return body.contains(userId);
+    // Plain-text fallbacks, as Elephano's local inbox scan does:
+    // full MXID or @localpart.
+    return body.contains(userId) || body.contains('@${_local(userId)}');
   }
 
   factory MxEvent.fromJson(Map<String, dynamic> j) => MxEvent(
@@ -159,6 +171,10 @@ class MxRoom {
   bool encrypted = false;
   int notificationCount = 0;
   int highlightCount = 0;
+
+  /// My m.read receipt event id from the sliding-sync receipts
+  /// extension; drives inbox read state and jump-to-unread.
+  String? readReceiptEventId;
   String? prevBatch;
   final events = <MxEvent>[];
   final _ids = <String>{};
@@ -252,15 +268,25 @@ List<MxNotification> mergeNotifications(
   }
   if (userId.isNotEmpty) {
     for (final r in rooms) {
-      // Same unread-tail approximation as the timeline divider.
+      final mine = {
+        for (final e in r.events)
+          if (e.sender == userId) e.id,
+      };
+      // Read state: my read receipt when known, else the same
+      // unread-tail approximation as the timeline divider.
+      final receiptAt = r.readReceiptEventId == null
+          ? -1
+          : r.events.indexWhere((e) => e.id == r.readReceiptEventId);
       final unreadStart = r.events.length - r.notificationCount;
       for (var i = 0; i < r.events.length; i++) {
         final e = r.events[i];
-        if (e.sender == userId || !e.mentions(userId)) continue;
+        if (e.sender == userId || e.type != 'm.room.message') continue;
+        final isReplyToMe = e.replyToId != null && mine.contains(e.replyToId);
+        if (!isReplyToMe && !e.mentions(userId)) continue;
         final n = MxNotification(
           roomId: r.id,
           event: e,
-          read: i < unreadStart,
+          read: receiptAt >= 0 ? i <= receiptAt : i < unreadStart,
           ts: e.ts,
           actions: const [
             'notify',
@@ -708,6 +734,18 @@ class MatrixClient {
       }
       r.addEvents((m['timeline'] as List?) ?? []);
     });
+    final receipts =
+        ((j['extensions'] as Map?)?['receipts'] as Map?)?['rooms'] as Map?;
+    receipts?.forEach((id, raw) {
+      final room = rooms[id];
+      if (room == null || raw is! Map) return;
+      final mine = raw[session?.userId];
+      if (mine is! Map) return;
+      for (final kind in ['m.read', 'm.read.private']) {
+        final eid = (mine[kind] as Map?)?['event_id'];
+        if (eid is String) room.readReceiptEventId = eid;
+      }
+    });
     changes.add(null);
   }
 
@@ -754,12 +792,15 @@ class MatrixClient {
       if (from != null) 'from': from,
     });
     final j = await _req('GET', uri) as Map<String, dynamic>;
+    var next = j['next_token'] as String?;
+    // A token repeating the one just used would page forever.
+    if (next == null || next.isEmpty || next == from) next = null;
     return MxNotificationsPage(
       [
         for (final n in (j['notifications'] as List?) ?? [])
           if (n is Map) MxNotification.fromJson(n.cast<String, dynamic>()),
       ],
-      j['next_token'] as String?,
+      next,
     );
   }
 
@@ -786,6 +827,39 @@ class MatrixClient {
     if (wasEmpty && j['start'] is String) room.prevBatch = j['start'];
     changes.add(null);
     return room;
+  }
+
+  /// Server-side message search (POST /search), as Elephano does;
+  /// loaded-timeline search alone misses everything unloaded.
+  /// Returns (roomId, event) hits, newest first. Rooms are created
+  /// as shells when sliding sync has not delivered them.
+  Future<List<(String, MxEvent)>> searchMessages(String term,
+      {int limit = 30}) async {
+    final s = session!;
+    final j = await _req(
+        'POST', Uri.parse('${s.baseUrl}/_matrix/client/v3/search'),
+        json: {
+          'search_categories': {
+            'room_events': {
+              'search_term': term,
+              'order_by': 'recent',
+              'filter': {'limit': limit},
+            },
+          },
+        }) as Map<String, dynamic>;
+    final results = (((j['search_categories'] as Map?)?['room_events']
+            as Map?)?['results'] as List?) ??
+        [];
+    final hits = <(String, MxEvent)>[];
+    for (final item in results) {
+      final raw = (item as Map?)?['result'];
+      if (raw is! Map) continue;
+      final roomId = raw['room_id'] as String?;
+      if (roomId == null) continue;
+      rooms.putIfAbsent(roomId, () => MxRoom(roomId));
+      hits.add((roomId, MxEvent.fromJson(raw.cast<String, dynamic>())));
+    }
+    return hits;
   }
 
   void startSync() {

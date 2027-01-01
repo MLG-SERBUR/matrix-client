@@ -13,6 +13,12 @@ import 'smooth_scroll.dart';
 
 // Element X-inspired shell over real sliding-sync data.
 // Sending disabled for now (composer inert).
+
+/// Inbox filter, Cinny-style: unified all notifications, highlights
+/// only (only=highlight server-side), or just the current room
+/// (filtered locally from the unified list).
+enum InboxFilter { all, highlights, room }
+
 class ShellPage extends StatefulWidget {
   const ShellPage({super.key, required this.client, required this.onLogout});
   final MatrixClient client;
@@ -31,15 +37,22 @@ class _ShellPageState extends State<ShellPage> {
   StreamSubscription<void>? _sub;
   bool _showBottomButton = false;
   bool _pinnedBottom = true;
-  // Inbox: server notifications (GET /notifications) merged with
-  // loaded mentions. Mentions-only (only=highlight) by default,
-  // like Cinny's inbox toggle.
+  // Inbox: unified server notifications (GET /notifications, no
+  // only= param for All) merged with loaded mentions/replies.
   List<MxNotification> _serverNotifs = [];
   String? _notifNextToken;
-  bool _onlyHighlight = true;
+  InboxFilter _inboxFilter = InboxFilter.all;
   bool _notifLoading = false;
   String? _notifError;
   DateTime? _notifFetchedAt;
+  Timer? _highlightTimer;
+  // Server search results for the room-list search box; null = use
+  // loaded-timeline fallback.
+  List<(String, MxEvent)>? _searchHits;
+  int _searchSeq = 0;
+  Timer? _searchDebounce;
+
+  bool get _onlyHighlight => _inboxFilter == InboxFilter.highlights;
 
   MatrixClient get c => widget.client;
   MxRoom? get _room => _roomId == null ? null : c.rooms[_roomId];
@@ -78,6 +91,8 @@ class _ShellPageState extends State<ShellPage> {
   @override
   void dispose() {
     _sub?.cancel();
+    _highlightTimer?.cancel();
+    _searchDebounce?.cancel();
     for (final t in _timelines.values) {
       t.dispose();
     }
@@ -92,6 +107,15 @@ class _ShellPageState extends State<ShellPage> {
       _highlightEventId = eventId;
     });
     c.selectedRoomId = roomId;
+    _highlightTimer?.cancel();
+    if (eventId != null) {
+      // Highlight is a landing marker, not a permanent tint.
+      _highlightTimer = Timer(const Duration(seconds: 4), () {
+        if (mounted && _highlightEventId == eventId) {
+          setState(() => _highlightEventId = null);
+        }
+      });
+    }
     if (c.autoSync) c.syncOnce().catchError((_) {});
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (eventId != null) {
@@ -167,8 +191,14 @@ class _ShellPageState extends State<ShellPage> {
         _notifError = null;
       });
     } catch (e) {
-      // Loaded mentions still show; surface the server failure inline.
-      if (mounted) setState(() => _notifError = '$e');
+      // Loaded mentions/replies still show under an error banner;
+      // the pagination token only advances on success, so Load
+      // more retries the same page.
+      if (mounted) {
+        setState(
+            () => _notifError = "Couldn't load notifications from server: $e "
+                '— showing mentions from loaded rooms.');
+      }
     } finally {
       _notifLoading = false;
       if (mounted) setState(() {});
@@ -193,36 +223,71 @@ class _ShellPageState extends State<ShellPage> {
         _notifError = null;
       });
     } catch (e) {
-      if (mounted) setState(() => _notifError = '$e');
+      if (mounted) {
+        setState(
+            () => _notifError = "Couldn't load notifications from server: $e "
+                '— showing mentions from loaded rooms.');
+      }
     } finally {
       _notifLoading = false;
       if (mounted) setState(() {});
     }
   }
 
-  Future<void> _openNotification(MxNotification n) async {
-    final loaded =
-        c.rooms[n.roomId]?.events.any((e) => e.id == n.event.id) ?? false;
+  void _setInboxFilter(InboxFilter f) {
+    if (f == _inboxFilter) return;
+    final wasHighlight = _onlyHighlight;
+    setState(() => _inboxFilter = f);
+    // All <-> This room share the unified fetch; only crossing the
+    // highlights boundary changes the server query.
+    if (_onlyHighlight != wasHighlight) {
+      _refreshNotifications(reset: true);
+    }
+  }
+
+  /// Jump to a notification/search hit: fetch context when the
+  /// event is not loaded; on failure stay put with a banner
+  /// instead of silently landing nowhere.
+  Future<void> _jumpTo(String roomId, String eventId) async {
+    final loaded = c.rooms[roomId]?.events.any((e) => e.id == eventId) ?? false;
     if (!loaded) {
       try {
-        await c.fetchEventContext(n.roomId, n.event.id);
+        await c.fetchEventContext(roomId, eventId);
       } catch (e) {
         if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Could not load that message: $e')));
-        if (!c.rooms.containsKey(n.roomId)) return;
+        setState(
+            () => _notifError = 'Jump failed: $e — pick another, or Refresh.');
+        return;
+      }
+      final nowLoaded =
+          c.rooms[roomId]?.events.any((e) => e.id == eventId) ?? false;
+      if (!nowLoaded) {
+        if (mounted) {
+          setState(() =>
+              _notifError = 'Jump failed: message not loadable from server '
+                  '— pick another, or Refresh.');
+        }
+        return;
       }
     }
-    if (mounted) _select(n.roomId, eventId: n.event.id);
+    if (mounted) _select(roomId, eventId: eventId);
   }
+
+  Future<void> _openNotification(MxNotification n) =>
+      _jumpTo(n.roomId, n.event.id);
 
   void _jumpUnread() {
     final room = _room;
     if (room == null || room.events.isEmpty) return;
+    final receiptAt = room.readReceiptEventId == null
+        ? -1
+        : room.events.indexWhere((e) => e.id == room.readReceiptEventId);
     final unread = room.notificationCount;
-    final i = unread > 0
-        ? (room.events.length - unread).clamp(0, room.events.length - 1)
-        : room.events.length - 1;
+    final i = receiptAt >= 0 && receiptAt + 1 < room.events.length
+        ? receiptAt + 1
+        : unread > 0
+            ? (room.events.length - unread).clamp(0, room.events.length - 1)
+            : room.events.length - 1;
     _highlightEventId = room.events[i].id;
     _jumpToEvent(room.events[i].id);
     setState(() {});
@@ -330,7 +395,7 @@ class _ShellPageState extends State<ShellPage> {
                     child: const Icon(Icons.cloud_off, color: Colors.orange)),
             ]),
             TextField(
-              onChanged: (v) => setState(() => _query = v),
+              onChanged: _onSearchChanged,
               decoration: const InputDecoration(
                 hintText: 'Search rooms and messages',
                 prefixIcon: Icon(Icons.search),
@@ -355,15 +420,34 @@ class _ShellPageState extends State<ShellPage> {
                         selected: r.id == _roomId,
                         leading: _avatar(r),
                         title: Text(r.displayName,
-                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontWeight: r.notificationCount > 0
+                                    ? FontWeight.w700
+                                    : FontWeight.normal)),
                         subtitle: Text(r.preview,
                             maxLines: 1, overflow: TextOverflow.ellipsis),
-                        trailing: r.notificationCount == 0
-                            ? null
-                            : Badge(
-                                backgroundColor:
-                                    r.highlightCount > 0 ? Colors.red : null,
-                                label: Text('${r.notificationCount}')),
+                        trailing: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              if (r.events.isNotEmpty)
+                                Text(_stamp(r.events.last.ts),
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        color: r.highlightCount > 0
+                                            ? Colors.red
+                                            : Colors.grey)),
+                              if (r.notificationCount > 0) ...[
+                                const SizedBox(height: 4),
+                                Badge(
+                                    backgroundColor: r.highlightCount > 0
+                                        ? Colors.red
+                                        : null,
+                                    label: Text('${r.notificationCount}')),
+                              ],
+                            ]),
                         onTap: () => _select(r.id, jumpBottom: true),
                       );
                     },
@@ -373,27 +457,53 @@ class _ShellPageState extends State<ShellPage> {
     );
   }
 
+  void _onSearchChanged(String v) {
+    setState(() {
+      _query = v;
+      _searchHits = null;
+    });
+    _searchDebounce?.cancel();
+    final term = v.trim();
+    if (term.isEmpty || c.session == null) return;
+    final seq = ++_searchSeq;
+    _searchDebounce = Timer(const Duration(milliseconds: 350), () async {
+      try {
+        final hits = await c.searchMessages(term);
+        // Empty server result (search disabled etc.) keeps the
+        // loaded-timeline fallback below.
+        if (mounted && seq == _searchSeq && hits.isNotEmpty) {
+          setState(() => _searchHits = hits);
+        }
+      } catch (_) {/* loaded fallback */}
+    });
+  }
+
   Widget _searchResults() {
-    final q = _query.toLowerCase();
-    final hits = <(MxRoom, MxEvent)>[];
-    for (final r in c.roomList) {
-      for (final e in r.events) {
-        if (e.body.toLowerCase().contains(q)) hits.add((r, e));
-        if (hits.length >= 100) break;
-      }
-    }
+    final server = _searchHits;
+    final hits = <(String, MxEvent)>[
+      if (server != null)
+        ...server
+      else
+        for (final r in c.roomList)
+          for (final e in r.events)
+            if (e.body.toLowerCase().contains(_query.toLowerCase())) (r.id, e),
+    ].take(100).toList();
     if (hits.isEmpty) {
-      return const Center(child: Text('No loaded messages match'));
+      return const Center(child: Text('No messages match'));
     }
     return ListView.builder(
       itemCount: hits.length,
       itemBuilder: (_, i) {
-        final (r, e) = hits[i];
+        final (roomId, e) = hits[i];
+        final room = c.rooms[roomId];
         return ListTile(
-          title:
-              Text(r.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
+          leading: room == null ? null : _avatar(room),
+          title: Text(room?.displayName ?? roomId,
+              maxLines: 1, overflow: TextOverflow.ellipsis),
           subtitle: Text(e.body, maxLines: 2, overflow: TextOverflow.ellipsis),
-          onTap: () => _select(r.id, eventId: e.id),
+          trailing: Text(_stamp(e.ts),
+              style: const TextStyle(color: Colors.grey, fontSize: 12)),
+          onTap: () => _jumpTo(roomId, e.id),
         );
       },
     );
@@ -457,9 +567,26 @@ class _ShellPageState extends State<ShellPage> {
                     );
                   }
                   final e = room.events[i - 1];
+                  final prev = i >= 2 ? room.events[i - 2] : null;
+                  final newDay = prev == null ||
+                      DateTime.fromMillisecondsSinceEpoch(prev.ts).day !=
+                          DateTime.fromMillisecondsSinceEpoch(e.ts).day ||
+                      DateTime.fromMillisecondsSinceEpoch(prev.ts).month !=
+                          DateTime.fromMillisecondsSinceEpoch(e.ts).month;
                   return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (newDay)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            child: Center(
+                              child: Chip(
+                                label: Text(_dateLabel(e.ts),
+                                    style: const TextStyle(fontSize: 12)),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                          ),
                         if (i - 1 == unreadStart)
                           const Padding(
                             padding: EdgeInsets.symmetric(vertical: 8),
@@ -601,9 +728,65 @@ class _ShellPageState extends State<ShellPage> {
         ]),
       );
 
+  static const _months = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
+
+  String _stamp(int ts) {
+    final t = DateTime.fromMillisecondsSinceEpoch(ts);
+    return '${_months[t.month - 1]} ${t.day} '
+        '${t.hour.toString().padLeft(2, '0')}:'
+        '${t.minute.toString().padLeft(2, '0')}';
+  }
+
+  String _dateLabel(int ts) {
+    final g = _dayGroup(ts);
+    if (g == 'Today' || g == 'Yesterday') return g;
+    final t = DateTime.fromMillisecondsSinceEpoch(ts);
+    return '${_months[t.month - 1]} ${t.day}, ${t.year}';
+  }
+
+  String _dayGroup(int ts) {
+    final t = DateTime.fromMillisecondsSinceEpoch(ts);
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(t.year, t.month, t.day);
+    final diff = today.difference(day).inDays;
+    if (diff <= 0) return 'Today';
+    if (diff == 1) return 'Yesterday';
+    if (diff < 7) return 'This week';
+    return 'Earlier';
+  }
+
   Widget _inbox() {
     final userId = c.session?.userId ?? '';
-    final hits = mergeNotifications(_serverNotifs, c.roomList, userId);
+    var hits = mergeNotifications(_serverNotifs, c.roomList, userId);
+    if (_inboxFilter == InboxFilter.room) {
+      hits = hits.where((n) => n.roomId == _roomId).toList();
+    }
+    final unread = hits.where((n) => !n.read).length;
+    // Flatten into group headers + entries for one ListView.
+    final rows = <Object>[];
+    String? group;
+    for (final n in hits) {
+      final g = _dayGroup(n.ts);
+      if (g != group) {
+        group = g;
+        rows.add(g);
+      }
+      rows.add(n);
+    }
     return Scaffold(
       appBar: AppBar(
         title: const Text('Inbox'),
@@ -619,33 +802,51 @@ class _ShellPageState extends State<ShellPage> {
       body: Column(children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-          child: Row(children: [
-            FilterChip(
-              label: const Text('Mentions only'),
-              selected: _onlyHighlight,
-              onSelected: (v) {
-                setState(() => _onlyHighlight = v);
-                _refreshNotifications(reset: true);
-              },
-            ),
-            if (_notifLoading && hits.isNotEmpty) ...[
-              const SizedBox(width: 12),
-              const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2)),
-            ],
-          ]),
+          child: Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                SegmentedButton<InboxFilter>(
+                  segments: [
+                    const ButtonSegment(
+                        value: InboxFilter.all, label: Text('All')),
+                    const ButtonSegment(
+                        value: InboxFilter.highlights,
+                        label: Text('Highlights')),
+                    ButtonSegment(
+                        value: InboxFilter.room,
+                        label: Text(_room == null
+                            ? 'This room'
+                            : 'This room: ${_room!.displayName}'),
+                        enabled: _roomId != null),
+                  ],
+                  selected: {_inboxFilter},
+                  onSelectionChanged: (sel) => _setInboxFilter(sel.single),
+                  showSelectedIcon: false,
+                ),
+                if (_notifLoading && hits.isNotEmpty)
+                  const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                else if (hits.isNotEmpty)
+                  Text('$unread unread · ${hits.length} shown',
+                      style: const TextStyle(color: Colors.grey)),
+              ]),
         ),
         if (_notifError != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+          Container(
+            margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: const Color(0xFF5C2E2E),
+              borderRadius: BorderRadius.circular(8),
+            ),
             child: Row(children: [
               const Icon(Icons.cloud_off, color: Colors.orange, size: 18),
               const SizedBox(width: 8),
-              Expanded(
-                  child: Text('Server notifications failed: $_notifError',
-                      style: const TextStyle(color: Colors.orange))),
+              Expanded(child: Text(_notifError!)),
             ]),
           ),
         Expanded(
@@ -653,64 +854,99 @@ class _ShellPageState extends State<ShellPage> {
               ? Center(
                   child: _notifLoading
                       ? const CircularProgressIndicator()
-                      : Text(
-                          _onlyHighlight ? 'No mentions' : 'No notifications'))
+                      : Column(mainAxisSize: MainAxisSize.min, children: [
+                          const Icon(Icons.inbox, size: 40, color: Colors.grey),
+                          const SizedBox(height: 10),
+                          Text(switch (_inboxFilter) {
+                            InboxFilter.all => 'No notifications',
+                            InboxFilter.highlights =>
+                              'No mentions or replies found.',
+                            InboxFilter.room => 'No notifications in this room',
+                          }),
+                        ]))
               : ListView.builder(
-                  itemCount: hits.length + (_notifNextToken != null ? 1 : 0),
+                  itemCount: rows.length + 1,
                   itemBuilder: (_, i) {
-                    if (i == hits.length) {
-                      return Center(
-                        child: TextButton(
-                          onPressed:
-                              _notifLoading ? null : _loadMoreNotifications,
-                          child: const Text('Load more'),
-                        ),
+                    if (i == rows.length) {
+                      if (_notifNextToken != null) {
+                        return Center(
+                          child: TextButton(
+                            onPressed:
+                                _notifLoading ? null : _loadMoreNotifications,
+                            child:
+                                Text(_notifLoading ? 'Loading…' : 'Load more'),
+                          ),
+                        );
+                      }
+                      return const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 14),
+                        child: Center(
+                            child: Text('End of notifications.',
+                                style: TextStyle(color: Colors.grey))),
                       );
                     }
-                    final n = hits[i];
+                    final row = rows[i];
+                    if (row is String) {
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                        child: Text(row,
+                            style: const TextStyle(
+                                fontWeight: FontWeight.w700,
+                                color: Colors.grey)),
+                      );
+                    }
+                    final n = row as MxNotification;
                     final room = c.rooms[n.roomId];
                     final roomName = room?.displayName ?? n.roomId;
                     final who = n.event.sender.startsWith('@')
                         ? n.event.sender.substring(1).split(':').first
                         : n.event.sender;
-                    final time = DateTime.fromMillisecondsSinceEpoch(n.ts);
-                    final stamp =
-                        '${time.month}/${time.day} ${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
                     final body = n.event.type == 'm.room.encrypted'
                         ? 'Encrypted message'
                         : (n.event.caption ?? n.event.body);
-                    return ListTile(
-                      leading: room != null
-                          ? _avatar(room)
-                          : CircleAvatar(
-                              child: Text(roomName.characters.first)),
-                      tileColor:
-                          n.read ? null : Colors.teal.withValues(alpha: .12),
-                      title: Text(
-                        n.highlight ? '$roomName — mentioned you' : roomName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight:
-                              n.read ? FontWeight.normal : FontWeight.w700,
-                          color: n.read ? Colors.grey : null,
-                        ),
-                      ),
-                      subtitle: Text('$who: $body',
-                          maxLines: 2,
+                    final replyToMine = n.event.replyToId != null &&
+                        (room?.events.any((e) =>
+                                e.id == n.event.replyToId &&
+                                e.sender == userId) ??
+                            false);
+                    final kind = replyToMine
+                        ? ' — replied to you'
+                        : n.highlight
+                            ? ' — mentioned you'
+                            : '';
+                    return Opacity(
+                      opacity: n.read ? 0.65 : 1.0,
+                      child: ListTile(
+                        leading: room != null
+                            ? _avatar(room)
+                            : CircleAvatar(
+                                child: Text(roomName.characters.first)),
+                        tileColor:
+                            n.read ? null : Colors.teal.withValues(alpha: .12),
+                        title: Text(
+                          '$roomName$kind',
+                          maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(color: n.read ? Colors.grey : null)),
-                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                        Text(stamp,
-                            style: const TextStyle(
-                                color: Colors.grey, fontSize: 12)),
-                        if (!n.read) ...[
-                          const SizedBox(width: 8),
-                          const CircleAvatar(
-                              radius: 5, backgroundColor: Colors.red),
-                        ],
-                      ]),
-                      onTap: () => _openNotification(n),
+                          style: TextStyle(
+                            fontWeight:
+                                n.read ? FontWeight.normal : FontWeight.w700,
+                          ),
+                        ),
+                        subtitle: Text('$who: $body',
+                            maxLines: 2, overflow: TextOverflow.ellipsis),
+                        trailing:
+                            Row(mainAxisSize: MainAxisSize.min, children: [
+                          Text(_stamp(n.ts),
+                              style: const TextStyle(
+                                  color: Colors.grey, fontSize: 12)),
+                          if (!n.read) ...[
+                            const SizedBox(width: 8),
+                            const CircleAvatar(
+                                radius: 5, backgroundColor: Colors.red),
+                          ],
+                        ]),
+                        onTap: () => _openNotification(n),
+                      ),
                     );
                   },
                 ),

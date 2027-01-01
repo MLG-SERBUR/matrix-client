@@ -283,7 +283,7 @@ void main() {
   });
 
   testWidgets(
-      'inbox server notifications: load more, toggle, tap jumps via context',
+      'inbox All/Highlights/room filters, load more, tap jumps via context',
       (t) async {
     t.view.physicalSize = const Size(1400, 900);
     t.view.devicePixelRatio = 1;
@@ -321,15 +321,16 @@ void main() {
         }
         if (q['only'] == 'highlight') {
           return {
-            'notifications': [notif(r'$srv', 9000, 'server ping')],
-            'next_token': 'n2',
+            'notifications': [notif(r'$hl', 9600, 'highlight ping')],
           };
         }
         return {
           'notifications': [
+            notif(r'$srv', 9000, 'server ping'),
             notif(r'$all', 9500, 'plain notification',
-                read: true, highlight: false)
+                read: true, highlight: false),
           ],
+          'next_token': 'n2',
         };
       }
       if (uri.path.contains('/context/')) {
@@ -376,28 +377,44 @@ void main() {
     await t.pump();
     await t.tap(find.byTooltip('Inbox'));
     await t.pumpAndSettle();
-    // Refresh on open: mentions-only first page, unread entry shown.
-    expect(seen.first, contains('/notifications?only=highlight&limit=24'));
+    // Default All: unified fetch with no only= param, grouping,
+    // unread/read counts.
+    expect(seen.first, contains('/notifications?limit=24'));
+    expect(seen.first, isNot(contains('only=')));
     expect(find.textContaining('mentioned you'), findsOneWidget);
     expect(find.textContaining('server ping'), findsOneWidget);
+    expect(find.textContaining('plain notification'), findsOneWidget);
+    expect(find.text('1 unread · 2 shown'), findsOneWidget);
+    expect(find.text('Earlier'), findsOneWidget);
     final unreadTile = t.widget<ListTile>(find.ancestor(
         of: find.textContaining('mentioned you'),
         matching: find.byType(ListTile)));
     expect(unreadTile.tileColor, isNotNull);
-    // Load more paginates with from=next_token.
+    // Load more paginates with from=next_token, then end marker.
     await t.tap(find.text('Load more'));
     await t.pumpAndSettle();
     expect(seen.last, contains('from=n2'));
     expect(find.textContaining('older server ping'), findsOneWidget);
     expect(find.text('Load more'), findsNothing);
-    // Toggle off: all notifications, no only=highlight.
-    await t.tap(find.text('Mentions only'));
+    expect(find.text('End of notifications.'), findsOneWidget);
+    // Highlights tab: only=highlight server query.
+    await t.tap(find.text('Highlights'));
     await t.pumpAndSettle();
-    expect(seen.last, contains('/notifications?limit=24'));
-    expect(find.textContaining('plain notification'), findsOneWidget);
-    await t.tap(find.text('Mentions only'));
+    expect(seen.last, contains('/notifications?only=highlight&limit=24'));
+    expect(find.textContaining('highlight ping'), findsOneWidget);
+    expect(find.textContaining('plain notification'), findsNothing);
+    // Back to All, then This room filters locally (no new fetch):
+    // server entries are in !b, current room is General (!a).
+    await t.tap(find.text('All'));
     await t.pumpAndSettle();
     expect(find.textContaining('server ping'), findsOneWidget);
+    final beforeRoomFilter = seen.length;
+    await t.tap(find.textContaining('This room'));
+    await t.pumpAndSettle();
+    expect(seen.length, beforeRoomFilter);
+    expect(find.text('No notifications in this room'), findsOneWidget);
+    await t.tap(find.text('All'));
+    await t.pumpAndSettle();
     // Tap unloaded event: fetch context, jump into its room highlighted.
     await t.tap(find.textContaining('mentioned you'));
     await t.pumpAndSettle();
