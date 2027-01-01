@@ -56,6 +56,7 @@ Map<String, dynamic> fakeSync() => {
 void main() {
   passwordLoginTests();
   mediaTests();
+  notificationsTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -340,5 +341,168 @@ void mediaTests() {
         }).posterDisplaySize,
         (320.0, 180.0));
     expect(v({}).posterDisplaySize, (420.0, 236.0));
+  });
+}
+
+void notificationsTests() {
+  MatrixClient client(MatrixRequest req) {
+    final c = MatrixClient(request: req);
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    return c;
+  }
+
+  Map<String, dynamic> notif(String room, String id, int ts,
+          {bool read = false, bool highlight = true, String body = 'ping'}) =>
+      {
+        'room_id': room,
+        'read': read,
+        'ts': ts,
+        'actions': [
+          'notify',
+          if (highlight) {'set_tweak': 'highlight', 'value': true},
+        ],
+        'event': {
+          'event_id': id,
+          'type': 'm.room.message',
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': ts,
+          'content': {'msgtype': 'm.text', 'body': body},
+        },
+      };
+
+  test('fetchNotifications endpoint, only=highlight, limit/from, parse',
+      () async {
+    final seen = <Uri>[];
+    final c = client((method, uri, {json, form, auth = true}) async {
+      expect(method, 'GET');
+      expect(auth, isTrue);
+      seen.add(uri);
+      if (uri.queryParameters['from'] == null) {
+        return {
+          'notifications': [
+            notif('!a:matrix.org', r'$n1', 3000),
+            notif('!b:matrix.org', r'$n2', 2000, read: true, highlight: false),
+          ],
+          'next_token': 'tok2',
+        };
+      }
+      return {
+        'notifications': [notif('!a:matrix.org', r'$n3', 1000, read: true)],
+      };
+    });
+
+    final page = await c.fetchNotifications(onlyHighlight: true, limit: 24);
+    expect(seen.single.path, '/_matrix/client/v3/notifications');
+    expect(seen.single.queryParameters, {'only': 'highlight', 'limit': '24'});
+    expect(page.nextToken, 'tok2');
+    expect(page.notifications.length, 2);
+    final first = page.notifications.first;
+    expect(first.roomId, '!a:matrix.org');
+    expect(first.event.id, r'$n1');
+    expect(first.event.body, 'ping');
+    expect(first.read, isFalse);
+    expect(first.ts, 3000);
+    expect(first.highlight, isTrue);
+    expect(page.notifications.last.read, isTrue);
+    expect(page.notifications.last.highlight, isFalse);
+
+    final page2 = await c.fetchNotifications(from: page.nextToken);
+    expect(seen.last.queryParameters, {'limit': '24', 'from': 'tok2'});
+    expect(page2.nextToken, isNull);
+    expect(page2.notifications.single.event.id, r'$n3');
+  });
+
+  test('merge server + loaded mentions dedupes room+event, sorts, read flags',
+      () {
+    final c = client((method, uri, {json, form, auth = true}) async => null);
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'notification_count': 1,
+          'timeline': [
+            {
+              'event_id': r'$old-mention',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 1000,
+              'content': {
+                'msgtype': 'm.text',
+                'body': 'old @me:matrix.org',
+                'm.mentions': {
+                  'user_ids': ['@me:matrix.org']
+                },
+              },
+            },
+            {
+              'event_id': r'$dup',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 4000,
+              'content': {
+                'msgtype': 'm.text',
+                'body': 'dup @me:matrix.org',
+                'm.mentions': {
+                  'user_ids': ['@me:matrix.org']
+                },
+              },
+            },
+            {
+              'event_id': r'$mine',
+              'type': 'm.room.message',
+              'sender': '@me:matrix.org',
+              'origin_server_ts': 5000,
+              'content': {'msgtype': 'm.text', 'body': '@me:matrix.org self'},
+            },
+          ],
+        },
+      },
+    });
+    final server = [
+      // Same room+event as a loaded mention: server copy (read) wins.
+      MxNotification.fromJson(
+          notif('!a:matrix.org', r'$dup', 4000, read: true)),
+      MxNotification.fromJson(notif('!z:matrix.org', r'$srv', 6000)),
+    ];
+    final merged = mergeNotifications(server, c.roomList, '@me:matrix.org');
+    expect(merged.map((n) => n.event.id), [r'$srv', r'$dup', r'$old-mention']);
+    expect(merged[1].read, isTrue); // server flag, not loaded unread tail
+    expect(merged[2].read, isTrue); // before unread tail
+    expect(merged[2].highlight, isTrue);
+    expect(merged.first.read, isFalse);
+  });
+
+  test('fetchEventContext loads unloaded event into new room shell', () async {
+    final seen = <Uri>[];
+    final c = client((method, uri, {json, form, auth = true}) async {
+      seen.add(uri);
+      Map<String, dynamic> ev(String id, int ts, String body) => {
+            'event_id': id,
+            'type': 'm.room.message',
+            'sender': '@mina:matrix.org',
+            'origin_server_ts': ts,
+            'content': {'msgtype': 'm.text', 'body': body},
+          };
+      return {
+        'start': 's1',
+        'end': 'e1',
+        'events_before': [ev(r'$before', 1000, 'before')],
+        'event': ev(r'$target', 2000, 'target ping'),
+        'events_after': [ev(r'$after', 3000, 'after')],
+      };
+    });
+    final room = await c.fetchEventContext('!b:matrix.org', r'$target');
+    expect(seen.single.path,
+        '/_matrix/client/v3/rooms/!b%3Amatrix.org/context/%24target');
+    expect(c.rooms['!b:matrix.org'], same(room));
+    expect(room.events.map((e) => e.id), [r'$before', r'$target', r'$after']);
+    expect(room.prevBatch, 's1');
+    // Re-fetch dedupes.
+    await c.fetchEventContext('!b:matrix.org', r'$target');
+    expect(room.events.length, 3);
   });
 }

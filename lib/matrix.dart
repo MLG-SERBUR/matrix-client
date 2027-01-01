@@ -193,6 +193,87 @@ class MxRoom {
   }
 }
 
+/// One entry from GET /_matrix/client/v3/notifications (the endpoint
+/// Cinny's inbox uses via matrix-js-sdk), or a locally loaded mention
+/// shaped the same way so the inbox can merge both sources.
+class MxNotification {
+  MxNotification({
+    required this.roomId,
+    required this.event,
+    required this.read,
+    required this.ts,
+    this.actions = const [],
+  });
+  final String roomId;
+  final MxEvent event;
+  final bool read;
+
+  /// Notification timestamp (ms); falls back to the event's own ts.
+  final int ts;
+
+  /// Raw push actions: strings ('notify', 'dont_notify') and tweak
+  /// maps ({'set_tweak': 'highlight', 'value': true}, sound, ...).
+  final List<dynamic> actions;
+
+  String get key => '$roomId\u0000${event.id}';
+
+  bool get highlight => actions.any(
+      (a) => a is Map && a['set_tweak'] == 'highlight' && a['value'] != false);
+
+  factory MxNotification.fromJson(Map<String, dynamic> j) {
+    final event =
+        MxEvent.fromJson((j['event'] as Map?)?.cast<String, dynamic>() ?? {});
+    return MxNotification(
+      roomId: j['room_id'] as String? ?? '',
+      event: event,
+      read: j['read'] as bool? ?? false,
+      ts: (j['ts'] as num?)?.toInt() ?? event.ts,
+      actions: (j['actions'] as List?) ?? const [],
+    );
+  }
+}
+
+class MxNotificationsPage {
+  MxNotificationsPage(this.notifications, this.nextToken);
+  final List<MxNotification> notifications;
+  final String? nextToken;
+}
+
+/// Inbox list: server notifications merged with mentions already in
+/// loaded timelines (which can be newer than the last server page),
+/// deduped by room+event — the server entry wins, it carries the
+/// real read flag — newest first.
+List<MxNotification> mergeNotifications(
+    List<MxNotification> server, Iterable<MxRoom> rooms, String userId) {
+  final byKey = <String, MxNotification>{};
+  for (final n in server) {
+    if (n.roomId.isEmpty || n.event.id.isEmpty) continue;
+    byKey.putIfAbsent(n.key, () => n);
+  }
+  if (userId.isNotEmpty) {
+    for (final r in rooms) {
+      // Same unread-tail approximation as the timeline divider.
+      final unreadStart = r.events.length - r.notificationCount;
+      for (var i = 0; i < r.events.length; i++) {
+        final e = r.events[i];
+        if (e.sender == userId || !e.mentions(userId)) continue;
+        final n = MxNotification(
+          roomId: r.id,
+          event: e,
+          read: i < unreadStart,
+          ts: e.ts,
+          actions: const [
+            'notify',
+            {'set_tweak': 'highlight', 'value': true},
+          ],
+        );
+        byKey.putIfAbsent(n.key, () => n);
+      }
+    }
+  }
+  return byKey.values.toList()..sort((a, b) => b.ts.compareTo(a.ts));
+}
+
 class Session {
   Session({
     required this.baseUrl,
@@ -658,6 +739,53 @@ class MatrixClient {
     room.addEvents(chunk, prepend: true);
     room.prevBatch = j['end'] as String?;
     changes.add(null);
+  }
+
+  /// GET /_matrix/client/v3/notifications, as Cinny's inbox does:
+  /// limit 24 per page, only=highlight for mentions-only, paginate
+  /// with the previous page's next_token passed back as `from`.
+  Future<MxNotificationsPage> fetchNotifications(
+      {bool onlyHighlight = false, int limit = 24, String? from}) async {
+    final s = session!;
+    final uri = Uri.parse('${s.baseUrl}/_matrix/client/v3/notifications')
+        .replace(queryParameters: {
+      if (onlyHighlight) 'only': 'highlight',
+      'limit': '$limit',
+      if (from != null) 'from': from,
+    });
+    final j = await _req('GET', uri) as Map<String, dynamic>;
+    return MxNotificationsPage(
+      [
+        for (final n in (j['notifications'] as List?) ?? [])
+          if (n is Map) MxNotification.fromJson(n.cast<String, dynamic>()),
+      ],
+      j['next_token'] as String?,
+    );
+  }
+
+  /// Fetch an event plus surrounding context into its room, for
+  /// jumping to a notification whose event is not loaded yet.
+  /// Creates the room shell if sliding sync has not delivered it.
+  Future<MxRoom> fetchEventContext(String roomId, String eventId,
+      {int limit = 20}) async {
+    final s = session!;
+    final uri = Uri.parse(
+            '${s.baseUrl}/_matrix/client/v3/rooms/${Uri.encodeComponent(roomId)}'
+            '/context/${Uri.encodeComponent(eventId)}')
+        .replace(queryParameters: {'limit': '$limit'});
+    final j = await _req('GET', uri) as Map<String, dynamic>;
+    final room = rooms.putIfAbsent(roomId, () => MxRoom(roomId));
+    final wasEmpty = room.events.isEmpty;
+    room.addEvents([
+      ...((j['events_before'] as List?) ?? []),
+      if (j['event'] is Map) j['event'],
+      ...((j['events_after'] as List?) ?? []),
+    ]);
+    // Paging older from a jumped-to event starts at the context's
+    // start token; don't clobber a live timeline's prev_batch.
+    if (wasEmpty && j['start'] is String) room.prevBatch = j['start'];
+    changes.add(null);
+    return room;
   }
 
   void startSync() {

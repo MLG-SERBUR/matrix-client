@@ -31,6 +31,15 @@ class _ShellPageState extends State<ShellPage> {
   StreamSubscription<void>? _sub;
   bool _showBottomButton = false;
   bool _pinnedBottom = true;
+  // Inbox: server notifications (GET /notifications) merged with
+  // loaded mentions. Mentions-only (only=highlight) by default,
+  // like Cinny's inbox toggle.
+  List<MxNotification> _serverNotifs = [];
+  String? _notifNextToken;
+  bool _onlyHighlight = true;
+  bool _notifLoading = false;
+  String? _notifError;
+  DateTime? _notifFetchedAt;
 
   MatrixClient get c => widget.client;
   MxRoom? get _room => _roomId == null ? null : c.rooms[_roomId];
@@ -44,6 +53,14 @@ class _ShellPageState extends State<ShellPage> {
       if (!mounted) return;
       if (_roomId == null && c.roomList.isNotEmpty) {
         _select(c.roomList.first.id, jumpBottom: true);
+      }
+      // Inbox open: silently refresh server notifications on sync,
+      // at most every 7s (Cinny's inbox refresh cadence).
+      if (_tab == 1 &&
+          (_notifFetchedAt == null ||
+              DateTime.now().difference(_notifFetchedAt!) >=
+                  const Duration(seconds: 7))) {
+        _refreshNotifications();
       }
       setState(() {});
       if (_pinnedBottom) {
@@ -119,6 +136,86 @@ class _ShellPageState extends State<ShellPage> {
     }
   }
 
+  void _openInbox() {
+    setState(() => _tab = 1);
+    _refreshNotifications();
+  }
+
+  /// First page (limit 24), replacing what we have. Silent when the
+  /// inbox already shows entries: no spinner over existing data.
+  Future<void> _refreshNotifications({bool reset = false}) async {
+    if (_notifLoading || c.session == null) return;
+    _notifLoading = true;
+    _notifFetchedAt = DateTime.now();
+    try {
+      final page =
+          await c.fetchNotifications(onlyHighlight: _onlyHighlight, limit: 24);
+      if (!mounted) return;
+      setState(() {
+        if (reset || _serverNotifs.length <= page.notifications.length) {
+          _serverNotifs = page.notifications;
+          _notifNextToken = page.nextToken;
+        } else {
+          // Silent refresh after Load more: fold the fresh first page
+          // into what is shown, keep older pages and their token.
+          final fresh = page.notifications.map((n) => n.key).toSet();
+          _serverNotifs = [
+            ...page.notifications,
+            ..._serverNotifs.where((n) => !fresh.contains(n.key)),
+          ];
+        }
+        _notifError = null;
+      });
+    } catch (e) {
+      // Loaded mentions still show; surface the server failure inline.
+      if (mounted) setState(() => _notifError = '$e');
+    } finally {
+      _notifLoading = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _loadMoreNotifications() async {
+    final from = _notifNextToken;
+    if (_notifLoading || from == null) return;
+    _notifLoading = true;
+    try {
+      final page = await c.fetchNotifications(
+          onlyHighlight: _onlyHighlight, limit: 24, from: from);
+      if (!mounted) return;
+      final seen = _serverNotifs.map((n) => n.key).toSet();
+      setState(() {
+        _serverNotifs = [
+          ..._serverNotifs,
+          ...page.notifications.where((n) => seen.add(n.key)),
+        ];
+        _notifNextToken = page.nextToken;
+        _notifError = null;
+      });
+    } catch (e) {
+      if (mounted) setState(() => _notifError = '$e');
+    } finally {
+      _notifLoading = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _openNotification(MxNotification n) async {
+    final loaded =
+        c.rooms[n.roomId]?.events.any((e) => e.id == n.event.id) ?? false;
+    if (!loaded) {
+      try {
+        await c.fetchEventContext(n.roomId, n.event.id);
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Could not load that message: $e')));
+        if (!c.rooms.containsKey(n.roomId)) return;
+      }
+    }
+    if (mounted) _select(n.roomId, eventId: n.event.id);
+  }
+
   void _jumpUnread() {
     final room = _room;
     if (room == null || room.events.isEmpty) return;
@@ -150,7 +247,8 @@ class _ShellPageState extends State<ShellPage> {
           ? null
           : NavigationBar(
               selectedIndex: _tab,
-              onDestinationSelected: (i) => setState(() => _tab = i),
+              onDestinationSelected: (i) =>
+                  i == 1 ? _openInbox() : setState(() => _tab = i),
               destinations: const [
                 NavigationDestination(icon: Icon(Icons.chat), label: 'Chats'),
                 NavigationDestination(icon: Icon(Icons.inbox), label: 'Inbox'),
@@ -189,7 +287,7 @@ class _ShellPageState extends State<ShellPage> {
           IconButton(
               icon: const Icon(Icons.inbox),
               tooltip: 'Inbox',
-              onPressed: () => setState(() => _tab = 1)),
+              onPressed: _openInbox),
           IconButton(
               icon: const Icon(Icons.call),
               tooltip: 'Call',
@@ -505,30 +603,119 @@ class _ShellPageState extends State<ShellPage> {
 
   Widget _inbox() {
     final userId = c.session?.userId ?? '';
-    final hits = <(MxRoom, MxEvent)>[];
-    for (final r in c.roomList) {
-      for (final e in r.events) {
-        if (e.sender != userId && e.mentions(userId)) hits.add((r, e));
-      }
-    }
-    hits.sort((a, b) => b.$2.ts.compareTo(a.$2.ts));
+    final hits = mergeNotifications(_serverNotifs, c.roomList, userId);
     return Scaffold(
-      appBar: AppBar(title: const Text('Inbox')),
-      body: hits.isEmpty
-          ? const Center(child: Text('No mentions in loaded messages'))
-          : ListView.builder(
-              itemCount: hits.length,
-              itemBuilder: (_, i) {
-                final (r, e) = hits[i];
-                return ListTile(
-                  leading: _avatar(r),
-                  title: Text('${r.displayName} — mentioned you'),
-                  subtitle: Text(e.body,
-                      maxLines: 2, overflow: TextOverflow.ellipsis),
-                  onTap: () => _select(r.id, eventId: e.id),
-                );
+      appBar: AppBar(
+        title: const Text('Inbox'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: 'Refresh notifications',
+            onPressed:
+                _notifLoading ? null : () => _refreshNotifications(reset: true),
+          ),
+        ],
+      ),
+      body: Column(children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+          child: Row(children: [
+            FilterChip(
+              label: const Text('Mentions only'),
+              selected: _onlyHighlight,
+              onSelected: (v) {
+                setState(() => _onlyHighlight = v);
+                _refreshNotifications(reset: true);
               },
             ),
+            if (_notifLoading && hits.isNotEmpty) ...[
+              const SizedBox(width: 12),
+              const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2)),
+            ],
+          ]),
+        ),
+        if (_notifError != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+            child: Row(children: [
+              const Icon(Icons.cloud_off, color: Colors.orange, size: 18),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: Text('Server notifications failed: $_notifError',
+                      style: const TextStyle(color: Colors.orange))),
+            ]),
+          ),
+        Expanded(
+          child: hits.isEmpty
+              ? Center(
+                  child: _notifLoading
+                      ? const CircularProgressIndicator()
+                      : Text(
+                          _onlyHighlight ? 'No mentions' : 'No notifications'))
+              : ListView.builder(
+                  itemCount: hits.length + (_notifNextToken != null ? 1 : 0),
+                  itemBuilder: (_, i) {
+                    if (i == hits.length) {
+                      return Center(
+                        child: TextButton(
+                          onPressed:
+                              _notifLoading ? null : _loadMoreNotifications,
+                          child: const Text('Load more'),
+                        ),
+                      );
+                    }
+                    final n = hits[i];
+                    final room = c.rooms[n.roomId];
+                    final roomName = room?.displayName ?? n.roomId;
+                    final who = n.event.sender.startsWith('@')
+                        ? n.event.sender.substring(1).split(':').first
+                        : n.event.sender;
+                    final time = DateTime.fromMillisecondsSinceEpoch(n.ts);
+                    final stamp =
+                        '${time.month}/${time.day} ${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+                    final body = n.event.type == 'm.room.encrypted'
+                        ? 'Encrypted message'
+                        : (n.event.caption ?? n.event.body);
+                    return ListTile(
+                      leading: room != null
+                          ? _avatar(room)
+                          : CircleAvatar(
+                              child: Text(roomName.characters.first)),
+                      tileColor:
+                          n.read ? null : Colors.teal.withValues(alpha: .12),
+                      title: Text(
+                        n.highlight ? '$roomName — mentioned you' : roomName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontWeight:
+                              n.read ? FontWeight.normal : FontWeight.w700,
+                          color: n.read ? Colors.grey : null,
+                        ),
+                      ),
+                      subtitle: Text('$who: $body',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: n.read ? Colors.grey : null)),
+                      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                        Text(stamp,
+                            style: const TextStyle(
+                                color: Colors.grey, fontSize: 12)),
+                        if (!n.read) ...[
+                          const SizedBox(width: 8),
+                          const CircleAvatar(
+                              radius: 5, backgroundColor: Colors.red),
+                        ],
+                      ]),
+                      onTap: () => _openNotification(n),
+                    );
+                  },
+                ),
+        ),
+      ]),
     );
   }
 

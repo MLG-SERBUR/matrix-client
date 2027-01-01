@@ -281,4 +281,130 @@ void main() {
     // poster keeps intrinsic 376x78 box, not a cropped 420 banner
     expect(t.getSize(find.byType(Image)), const Size(376, 78));
   });
+
+  testWidgets(
+      'inbox server notifications: load more, toggle, tap jumps via context',
+      (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final seen = <String>[];
+    Map<String, dynamic> notif(String id, int ts, String body,
+            {bool read = false, bool highlight = true}) =>
+        {
+          'room_id': '!b:matrix.org',
+          'read': read,
+          'ts': ts,
+          'actions': [
+            'notify',
+            if (highlight) {'set_tweak': 'highlight', 'value': true},
+          ],
+          'event': {
+            'event_id': id,
+            'type': 'm.room.message',
+            'sender': '@mina:matrix.org',
+            'origin_server_ts': ts,
+            'content': {'msgtype': 'm.text', 'body': body},
+          },
+        };
+    final c =
+        MatrixClient(request: (method, uri, {json, form, auth = true}) async {
+      seen.add('$method $uri');
+      if (uri.path.endsWith('/notifications')) {
+        final q = uri.queryParameters;
+        if (q['from'] == 'n2') {
+          return {
+            'notifications': [
+              notif(r'$old', 8000, 'older server ping', read: true)
+            ],
+          };
+        }
+        if (q['only'] == 'highlight') {
+          return {
+            'notifications': [notif(r'$srv', 9000, 'server ping')],
+            'next_token': 'n2',
+          };
+        }
+        return {
+          'notifications': [
+            notif(r'$all', 9500, 'plain notification',
+                read: true, highlight: false)
+          ],
+        };
+      }
+      if (uri.path.contains('/context/')) {
+        Map<String, dynamic> ev(String id, int ts, String body) => {
+              'event_id': id,
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': {'msgtype': 'm.text', 'body': body},
+            };
+        return {
+          'start': 's1',
+          'events_before': [ev(r'$before', 8500, 'context before')],
+          'event': ev(r'$srv', 9000, 'server ping'),
+          'events_after': [ev(r'$after', 9100, 'context after')],
+        };
+      }
+      throw Exception('unexpected $method $uri');
+    })
+          ..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            {
+              'event_id': r'$a1',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 1000,
+              'content': {'msgtype': 'm.text', 'body': 'hello room'},
+            },
+          ],
+        },
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.tap(find.byTooltip('Inbox'));
+    await t.pumpAndSettle();
+    // Refresh on open: mentions-only first page, unread entry shown.
+    expect(seen.first, contains('/notifications?only=highlight&limit=24'));
+    expect(find.textContaining('mentioned you'), findsOneWidget);
+    expect(find.textContaining('server ping'), findsOneWidget);
+    final unreadTile = t.widget<ListTile>(find.ancestor(
+        of: find.textContaining('mentioned you'),
+        matching: find.byType(ListTile)));
+    expect(unreadTile.tileColor, isNotNull);
+    // Load more paginates with from=next_token.
+    await t.tap(find.text('Load more'));
+    await t.pumpAndSettle();
+    expect(seen.last, contains('from=n2'));
+    expect(find.textContaining('older server ping'), findsOneWidget);
+    expect(find.text('Load more'), findsNothing);
+    // Toggle off: all notifications, no only=highlight.
+    await t.tap(find.text('Mentions only'));
+    await t.pumpAndSettle();
+    expect(seen.last, contains('/notifications?limit=24'));
+    expect(find.textContaining('plain notification'), findsOneWidget);
+    await t.tap(find.text('Mentions only'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('server ping'), findsOneWidget);
+    // Tap unloaded event: fetch context, jump into its room highlighted.
+    await t.tap(find.textContaining('mentioned you'));
+    await t.pumpAndSettle();
+    expect(seen.last, contains('/context/'));
+    expect(find.text('context before'), findsOneWidget);
+    expect(find.text('server ping'), findsOneWidget);
+    expect(find.text('context after'), findsOneWidget);
+    expect(c.rooms['!b:matrix.org']!.events.length, 3);
+  });
 }
