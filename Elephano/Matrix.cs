@@ -1,0 +1,412 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace Elephano;
+
+// Real Matrix core, C# HTTP: MAS OIDC (MSC2965) + simplified sliding
+// sync (MSC4186, unstable endpoint deployed form). Read-only by
+// design for now: no send endpoints are called anywhere.
+public sealed class MatrixSession
+{
+    public string Homeserver = "https://matrix-client.matrix.org";
+    public string Issuer = "", ClientId = "", AccessToken = "", RefreshToken = "";
+    public string UserId = "", DeviceId = "";
+    public string ToJson() => JsonSerializer.Serialize(this);
+    public static MatrixSession? FromJson(string s) =>
+        JsonSerializer.Deserialize<MatrixSession>(s);
+}
+
+// Token storage: Windows Credential Locker; elsewhere app-private file
+// (Android sandbox / desktop user profile, chmod 600 where supported).
+public static class TokenStore
+{
+    private static string FilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Elephano", "session.json");
+    public static void Save(MatrixSession s)
+    {
+#if WINDOWS
+        var vault = new Windows.Security.Credentials.PasswordVault();
+        try { vault.Remove(vault.Retrieve("Elephano", "session")); } catch { }
+        vault.Add(new Windows.Security.Credentials.PasswordCredential(
+            "Elephano", "session", s.ToJson()));
+#else
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        File.WriteAllText(FilePath, s.ToJson());
+        try { File.SetUnixFileMode(FilePath, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+#endif
+    }
+    public static MatrixSession? Load()
+    {
+        try
+        {
+#if WINDOWS
+            var vault = new Windows.Security.Credentials.PasswordVault();
+            var c = vault.Retrieve("Elephano", "session"); c.RetrievePassword();
+            return MatrixSession.FromJson(c.Password);
+#else
+            return File.Exists(FilePath) ? MatrixSession.FromJson(File.ReadAllText(FilePath)) : null;
+#endif
+        }
+        catch { return null; }
+    }
+    public static void Clear()
+    {
+#if WINDOWS
+        try { var v = new Windows.Security.Credentials.PasswordVault();
+              v.Remove(v.Retrieve("Elephano", "session")); } catch { }
+#else
+        try { File.Delete(FilePath); } catch { }
+#endif
+    }
+}
+
+public sealed record MatrixEvent(string Id, string Sender, string Type, string Body,
+    string? Mxc, long Ts, string? ReplyTo, string? RelatesTo, string? ReactionKey);
+public sealed class MatrixRoom
+{
+    public string Id = "", Name = "", Topic = "", AvatarMxc = "";
+    public int NotificationCount, HighlightCount;
+    public bool Encrypted;
+    public List<MatrixEvent> Timeline = new();
+    public string? ReadReceiptEventId;
+    public long LastTs;
+}
+
+public sealed class MatrixClient
+{
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(40) };
+    public MatrixSession Session { get; private set; } = new();
+    public Dictionary<string, MatrixRoom> Rooms { get; } = new();
+    private string? _pos;
+    private string? _subscribed;
+
+    private static string B64Url(byte[] b) =>
+        Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    // ---- OIDC login (authorization code + PKCE, dynamic registration) ----
+    public async Task LoginSsoAsync(string serverName, Action<string> status,
+        CancellationToken ct)
+    {
+        var hs = serverName.Trim().TrimEnd('/');
+        if (!hs.StartsWith("http")) hs = "https://" + hs;
+        // Well-known discovery for bare server names.
+        try
+        {
+            var wk = JsonDocument.Parse(await _http.GetStringAsync(
+                hs + "/.well-known/matrix/client", ct)).RootElement;
+            hs = wk.GetProperty("m.homeserver").GetProperty("base_url").GetString()!.TrimEnd('/');
+        }
+        catch { /* hs may already be base url */ }
+        Session.Homeserver = hs;
+        var meta = JsonDocument.Parse(await _http.GetStringAsync(
+            hs + "/_matrix/client/v1/auth_metadata", ct)).RootElement;
+        Session.Issuer = meta.GetProperty("issuer").GetString()!;
+        var authEp = meta.GetProperty("authorization_endpoint").GetString()!;
+        var tokenEp = meta.GetProperty("token_endpoint").GetString()!;
+        var regEp = meta.GetProperty("registration_endpoint").GetString()!;
+
+        Session.DeviceId = "ELEPHANO" + B64Url(RandomNumberGenerator.GetBytes(6)).ToUpperInvariant()[..8];
+
+        // Loopback redirect on desktop/windows; custom scheme on Android.
+        string redirect; HttpListener? listener = null;
+#if __ANDROID__
+        redirect = "elephano://callback";
+#else
+        var port = 0;
+        using (var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0))
+        { probe.Start(); port = ((IPEndPoint)probe.LocalEndpoint).Port; }
+        redirect = $"http://127.0.0.1:{port}/callback";
+        listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+#endif
+        status("Registering client…");
+        var regBody = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["client_name"] = "Elephano",
+            ["client_uri"] = "https://github.com/MLG-SERBUR/matrix-client",
+            ["redirect_uris"] = new[] { redirect },
+            ["grant_types"] = new[] { "authorization_code", "refresh_token" },
+            ["response_types"] = new[] { "code" },
+            ["token_endpoint_auth_method"] = "none",
+            ["application_type"] = "native",
+        });
+        var regResp = await _http.PostAsync(regEp,
+            new StringContent(regBody, Encoding.UTF8, "application/json"), ct);
+        regResp.EnsureSuccessStatusCode();
+        Session.ClientId = JsonDocument.Parse(await regResp.Content.ReadAsStringAsync(ct))
+            .RootElement.GetProperty("client_id").GetString()!;
+
+        var verifier = B64Url(RandomNumberGenerator.GetBytes(48));
+        var challenge = B64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+        var state = B64Url(RandomNumberGenerator.GetBytes(16));
+        var scope = $"openid urn:matrix:client:api:* urn:matrix:client:device:{Session.DeviceId}";
+        var url = authEp + "?response_type=code"
+            + "&client_id=" + Uri.EscapeDataString(Session.ClientId)
+            + "&redirect_uri=" + Uri.EscapeDataString(redirect)
+            + "&scope=" + Uri.EscapeDataString(scope)
+            + "&state=" + state
+            + "&code_challenge=" + challenge + "&code_challenge_method=S256";
+        status("Opening browser for SSO…");
+#if __ANDROID__
+        await Windows.System.Launcher.LaunchUriAsync(new Uri(url));
+        var callback = await AndroidCallback.WaitAsync(ct);
+        var query = System.Web.HttpUtility.ParseQueryString(new Uri(callback).Query);
+#else
+        try { System.Diagnostics.Process.Start(
+            new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch { await Windows.System.Launcher.LaunchUriAsync(new Uri(url)); }
+        var ctx = await listener!.GetContextAsync().WaitAsync(ct);
+        var query = ctx.Request.QueryString;
+        var html = Encoding.UTF8.GetBytes(
+            "<html><body><h2>Elephano signed in. You can close this tab.</h2></body></html>");
+        ctx.Response.ContentType = "text/html";
+        await ctx.Response.OutputStream.WriteAsync(html, ct);
+        ctx.Response.Close(); listener.Stop();
+#endif
+        if (query["state"] != state) throw new InvalidOperationException("state mismatch");
+        var code = query["code"] ?? throw new InvalidOperationException(
+            "no code: " + (query["error"] ?? "unknown"));
+        status("Exchanging code…");
+        await TokenRequestAsync(tokenEp, new Dictionary<string, string>
+        {
+            ["grant_type"] = "authorization_code", ["code"] = code,
+            ["redirect_uri"] = redirect, ["client_id"] = Session.ClientId,
+            ["code_verifier"] = verifier,
+        }, ct);
+        await WhoAmIAsync(ct);
+        TokenStore.Save(Session);
+    }
+
+    private async Task TokenRequestAsync(string tokenEp,
+        Dictionary<string, string> form, CancellationToken ct)
+    {
+        var resp = await _http.PostAsync(tokenEp, new FormUrlEncodedContent(form), ct);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"token {resp.StatusCode}: {text}");
+        var j = JsonDocument.Parse(text).RootElement;
+        Session.AccessToken = j.GetProperty("access_token").GetString()!;
+        if (j.TryGetProperty("refresh_token", out var r)) Session.RefreshToken = r.GetString() ?? "";
+    }
+
+    public bool Restore()
+    {
+        var s = TokenStore.Load();
+        if (s == null || string.IsNullOrEmpty(s.AccessToken)) return false;
+        Session = s; return true;
+    }
+
+    public async Task LogoutAsync()
+    {
+        try { await SendAsync(HttpMethod.Post, "/_matrix/client/v3/logout", null, default); }
+        catch { }
+        TokenStore.Clear();
+        Session = new(); Rooms.Clear(); _pos = null;
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path,
+        string? json, CancellationToken ct, bool retry = true)
+    {
+        using var req = new HttpRequestMessage(method, Session.Homeserver + path);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Session.AccessToken);
+        if (json != null) req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+        var resp = await _http.SendAsync(req, ct);
+        if (resp.StatusCode == HttpStatusCode.Unauthorized && retry
+            && !string.IsNullOrEmpty(Session.RefreshToken))
+        {
+            var meta = JsonDocument.Parse(await _http.GetStringAsync(
+                Session.Homeserver + "/_matrix/client/v1/auth_metadata", ct)).RootElement;
+            await TokenRequestAsync(meta.GetProperty("token_endpoint").GetString()!,
+                new() { ["grant_type"] = "refresh_token",
+                        ["refresh_token"] = Session.RefreshToken,
+                        ["client_id"] = Session.ClientId }, ct);
+            TokenStore.Save(Session);
+            return await SendAsync(method, path, json, ct, retry: false);
+        }
+        return resp;
+    }
+
+    public async Task WhoAmIAsync(CancellationToken ct)
+    {
+        var resp = await SendAsync(HttpMethod.Get, "/_matrix/client/v3/account/whoami", null, ct);
+        resp.EnsureSuccessStatusCode();
+        Session.UserId = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct))
+            .RootElement.GetProperty("user_id").GetString()!;
+    }
+
+    public void Subscribe(string? roomId) => _subscribed = roomId;
+
+    // One sliding-sync round. Returns room ids that changed.
+    public async Task<List<string>> SyncOnceAsync(CancellationToken ct)
+    {
+        var body = new Dictionary<string, object?>
+        {
+            ["conn_id"] = "elephano",
+            ["lists"] = new Dictionary<string, object>
+            {
+                ["all_rooms"] = new Dictionary<string, object>
+                {
+                    ["ranges"] = new[] { new[] { 0, 199 } },
+                    ["sort"] = new[] { "by_recency", "by_name" },
+                    ["room_details"] = new Dictionary<string, object>
+                    {
+                        ["timeline_limit"] = 30,
+                        ["required_state"] = new[]
+                        {
+                            new[] { "m.room.name", "" }, new[] { "m.room.avatar", "" },
+                            new[] { "m.room.topic", "" }, new[] { "m.room.encryption", "" },
+                            new[] { "m.room.canonical_alias", "" },
+                        },
+                    },
+                },
+            },
+            ["extensions"] = new Dictionary<string, object>
+            {
+                ["receipts"] = new Dictionary<string, object>
+                    { ["enabled"] = true, ["lists"] = new[] { "all_rooms" } },
+                ["typing"] = new Dictionary<string, object>
+                    { ["enabled"] = true, ["lists"] = new[] { "all_rooms" } },
+            },
+        };
+        if (_subscribed != null)
+            body["room_subscriptions"] = new Dictionary<string, object>
+            {
+                [_subscribed] = new Dictionary<string, object>
+                {
+                    ["timeline_limit"] = 100,
+                    ["required_state"] = new[]
+                    {
+                        new[] { "m.room.name", "" }, new[] { "m.room.avatar", "" },
+                        new[] { "m.room.topic", "" }, new[] { "m.room.encryption", "" },
+                    },
+                },
+            };
+        var path = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
+            + (_pos == null ? "?timeout=0" : $"?pos={Uri.EscapeDataString(_pos)}&timeout=25000");
+        var resp = await SendAsync(HttpMethod.Post, path, JsonSerializer.Serialize(body), ct);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"sync {resp.StatusCode}: {text[..Math.Min(300, text.Length)]}");
+        var root = JsonDocument.Parse(text).RootElement;
+        _pos = root.GetProperty("pos").GetString();
+        var changed = new List<string>();
+        if (root.TryGetProperty("rooms", out var rooms))
+            foreach (var rp in rooms.EnumerateObject())
+            {
+                ApplyRoom(rp.Name, rp.Value);
+                changed.Add(rp.Name);
+            }
+        if (root.TryGetProperty("extensions", out var ext)
+            && ext.TryGetProperty("receipts", out var rec)
+            && rec.TryGetProperty("rooms", out var recRooms))
+            foreach (var rp in recRooms.EnumerateObject())
+                if (Rooms.TryGetValue(rp.Name, out var room)
+                    && rp.Value.TryGetProperty(Session.UserId, out var mine)
+                    && mine.TryGetProperty("m.read", out var read)
+                    && read.TryGetProperty("event_id", out var eid))
+                    room.ReadReceiptEventId = eid.GetString();
+        return changed;
+    }
+
+    private void ApplyRoom(string id, JsonElement r)
+    {
+        if (!Rooms.TryGetValue(id, out var room)) Rooms[id] = room = new MatrixRoom { Id = id };
+        if (r.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
+            room.Name = n.GetString()!;
+        if (r.TryGetProperty("notification_count", out var nc)) room.NotificationCount = nc.GetInt32();
+        if (r.TryGetProperty("highlight_count", out var hc)) room.HighlightCount = hc.GetInt32();
+        if (r.TryGetProperty("required_state", out var state))
+            foreach (var ev in state.EnumerateArray())
+            {
+                var type = ev.GetProperty("type").GetString();
+                var content = ev.GetProperty("content");
+                if (type == "m.room.encryption") room.Encrypted = true;
+                if (type == "m.room.avatar" && content.TryGetProperty("url", out var u))
+                    room.AvatarMxc = u.GetString() ?? "";
+                if (type == "m.room.topic" && content.TryGetProperty("topic", out var t))
+                    room.Topic = t.GetString() ?? "";
+                if (type == "m.room.canonical_alias"
+                    && content.TryGetProperty("alias", out var a)
+                    && string.IsNullOrEmpty(room.Name)) room.Name = a.GetString() ?? "";
+            }
+        if (string.IsNullOrEmpty(room.Name)) room.Name = id;
+        if (r.TryGetProperty("timeline", out var timeline))
+        {
+            var initial = r.TryGetProperty("initial", out var ini) && ini.GetBoolean();
+            var events = timeline.EnumerateArray().Select(ParseEvent)
+                .Where(e => e != null).Cast<MatrixEvent>().ToList();
+            if (initial) room.Timeline = events;
+            else foreach (var e in events)
+                if (room.Timeline.All(x => x.Id != e.Id)) room.Timeline.Add(e);
+            room.Timeline = room.Timeline.OrderBy(e => e.Ts).ToList();
+            if (room.Timeline.Count > 0) room.LastTs = room.Timeline[^1].Ts;
+        }
+    }
+
+    private static MatrixEvent? ParseEvent(JsonElement ev)
+    {
+        var type = ev.GetProperty("type").GetString()!;
+        var content = ev.TryGetProperty("content", out var c) ? c : default;
+        string body = "", mxc = null!;
+        string? replyTo = null, relatesTo = null, reactionKey = null;
+        if (type == "m.room.message")
+        {
+            body = content.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
+            if (content.TryGetProperty("url", out var u)) mxc = u.GetString()!;
+            if (content.TryGetProperty("m.relates_to", out var rel)
+                && rel.TryGetProperty("m.in_reply_to", out var irt))
+                replyTo = irt.GetProperty("event_id").GetString();
+        }
+        else if (type == "m.reaction")
+        {
+            if (content.TryGetProperty("m.relates_to", out var rel))
+            {
+                relatesTo = rel.TryGetProperty("event_id", out var e) ? e.GetString() : null;
+                reactionKey = rel.TryGetProperty("key", out var k) ? k.GetString() : null;
+            }
+        }
+        else if (type == "m.room.encrypted") body = "[encrypted message]";
+        else return null;
+        return new MatrixEvent(ev.GetProperty("event_id").GetString()!,
+            ev.GetProperty("sender").GetString()!, type, body, mxc,
+            ev.TryGetProperty("origin_server_ts", out var ts) ? ts.GetInt64() : 0,
+            replyTo, relatesTo, reactionKey);
+    }
+
+    // Authenticated media thumbnail -> local cache file path.
+    public async Task<string?> ThumbnailAsync(string mxc, int width = 440)
+    {
+        if (!mxc.StartsWith("mxc://")) return null;
+        var parts = mxc[6..].Split('/', 2);
+        if (parts.Length != 2) return null;
+        var dir = Path.Combine(Path.GetTempPath(), "elephano-media");
+        Directory.CreateDirectory(dir);
+        var file = Path.Combine(dir, parts[1] + "-" + width);
+        if (File.Exists(file) && new FileInfo(file).Length > 0) return file;
+        var path = $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
+            + $"?width={width}&height={width}&method=scale";
+        var resp = await SendAsync(HttpMethod.Get, path, null, default);
+        if (!resp.IsSuccessStatusCode) return null;
+        await File.WriteAllBytesAsync(file, await resp.Content.ReadAsByteArrayAsync());
+        return file;
+    }
+}
+
+#if __ANDROID__
+public static class AndroidCallback
+{
+    private static TaskCompletionSource<string>? _tcs;
+    public static Task<string> WaitAsync(CancellationToken ct)
+    {
+        _tcs = new TaskCompletionSource<string>();
+        ct.Register(() => _tcs.TrySetCanceled());
+        return _tcs.Task;
+    }
+    public static void Deliver(string uri) => _tcs?.TrySetResult(uri);
+}
+#endif

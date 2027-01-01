@@ -2,7 +2,7 @@
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       Background="#0B141A">
-  <Grid ColumnDefinitions="64,300,*,Auto">
+  <Grid><Grid ColumnDefinitions="64,300,*,Auto">
     <!-- Spaces rail -->
     <StackPanel Grid.Column="0" Background="#111B21" Padding="8" Spacing="10">
       <TextBlock Text="E" FontSize="24" FontWeight="Bold" Foreground="#00A884" HorizontalAlignment="Center"/>
@@ -64,14 +64,18 @@
           </StackPanel>
         </DataTemplate></ListView.ItemTemplate>
       </ListView>
+      <StackPanel Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,18,18" Spacing="8">
+        <Button x:Name="JumpUnread" Content="↑ Unread" Click="JumpUnread_Click" Visibility="Collapsed"/>
+        <Button x:Name="JumpBottom" Content="↓ Bottom" Click="JumpBottom_Click"/>
+      </StackPanel>
       <Border x:Name="ReplyBanner" Grid.Row="2" Background="#202C33" Padding="12,6" Visibility="Collapsed">
         <Grid ColumnDefinitions="*,Auto"><TextBlock x:Name="ReplyText" Foreground="#8696A0" TextTrimming="CharacterEllipsis"/>
         <Button Grid.Column="1" Content="×" Click="CancelReply_Click"/></Grid>
       </Border>
       <Grid Grid.Row="3" ColumnDefinitions="Auto,*,Auto" Padding="12" Background="#202C33">
         <Button Content="＋" Click="Attach_Click"/>
-        <TextBox x:Name="Composer" Grid.Column="1" PlaceholderText="Message" Margin="8,0" KeyDown="Composer_KeyDown"/>
-        <Button Grid.Column="2" Content="Send" Click="Send_Click"/>
+        <TextBox x:Name="Composer" Grid.Column="1" PlaceholderText="Sending disabled (read-only test)" IsEnabled="False" Margin="8,0" KeyDown="Composer_KeyDown"/>
+        <Button Grid.Column="2" Content="Send" Click="Send_Click" IsEnabled="False"/>
       </Grid>
     </Grid>
 
@@ -84,4 +88,14 @@
       </StackPanel></ScrollViewer>
     </Grid>
   </Grid>
+  <Grid x:Name="LoginOverlay" Background="#0B141A">
+    <StackPanel MaxWidth="420" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="14" Padding="24">
+      <TextBlock Text="Elephano" FontSize="34" FontWeight="Bold" Foreground="#00A884"/>
+      <TextBlock Text="Sign in with SSO. Read-only test build: sending is disabled." Foreground="#8696A0" TextWrapping="Wrap"/>
+      <TextBox x:Name="HomeserverBox" Text="matrix.org" Header="Homeserver"/>
+      <Button x:Name="LoginButton" Content="Sign in with SSO" Click="Login_Click" HorizontalAlignment="Stretch"/>
+      <TextBlock x:Name="LoginStatus" Foreground="#E9EDEF" TextWrapping="Wrap"/>
+    </StackPanel>
+  </Grid>
+</Grid>
 </Page>
