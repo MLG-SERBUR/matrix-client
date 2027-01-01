@@ -6,6 +6,9 @@ on:
     branches: [flutter]
 permissions:
   contents: write
+concurrency:
+  group: eleflant-release
+  cancel-in-progress: false
 
 jobs:
   test:
