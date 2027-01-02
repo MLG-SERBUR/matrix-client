@@ -63,10 +63,10 @@ it counts as done under the rule above (TESTS.md rows 135–143).
 | E2EE: encrypted send + encrypted media | no | no | Blocked on sending lift + decrypt; no keys/plaintext to server scanners (108) |
 | E2EE: encrypted search + inbox local evaluation | no | no | Server cannot evaluate encrypted mentions; local decrypted evaluation owed (79, 83, 95, 108) |
 | E2EE: device/session list, session integrity | no | no | Accurate list; local data loss never silently logs out (107) |
-| Calls: MatrixRTC/Element Call interop + media keys | no | no | No MatrixRTC binding either stack; signalling/membership/media keys build-or-bridge (50) |
-| Calls: multiview grid, pin/focus/pop-out, dock/mini-player | no | no | All cameras/shares at once, stable layout, never modal, chat usable (76, 109) |
-| Calls: per-track volume/mute + meters | mock volume only | placeholder | True zero, boost with defined clamp, persisted per user, acoustic proof owed — mock gain is not done (47) |
-| Calls: stereo screenshare audio | no | no | Stereo/full-range, no voice processing by default, toggles, no echo/duplicates, system audio stops on stop-share; native capture both platforms (49, 109) |
+| Calls: MatrixRTC/Element Call interop + media keys | listen-only implemented, live join unproven | listen-only implemented, live join + PC install unproven | Both: rtc/transports+well-known discovery, legacy/sticky membership read, explicit Join-listen membership + delayed leave, LiveKit subscribe-only multi-SFU. Eleflant `54b6680` PC screenshot real roster/transport; Elephano `e497224` WebView livekit-client. Media E2EE keys not implemented either — encrypted calls may be silent/black (50) |
+| Calls: multiview grid, pin/focus/pop-out, dock/mini-player | tiles implemented | tiles implemented | Camera+screen tiles both; pin/focus/pop-out/dock still owed; all cameras/shares at once, stable layout, never modal, chat usable (76, 109) |
+| Calls: per-track volume/mute + meters | 0–200% implemented | 0–100% implemented, no boost | Separate voice/screenshare sliders both, persisted; acoustic proof owed, meters owed (47) |
+| Calls: stereo screenshare audio | receive-as-published | receive-as-published | No downmix either; subscriber SDP stereo not exposed (Eleflant), capture/publish still owed (49, 109) |
 | Calls: presence/invites/reconnect/controls | no | no | No ghosts, hang-up always works, no whole-room ping, selective invite + join link, audio-only, join muted/camera-off, push-to-talk, reconnect/self-heal (76, 109) |
 | Android arm64 live verification | build only | build only | APKs ship; no live device pass yet — sign-in both methods, session restore, full feature parity, touch/keyboard forms (46, 65, 112) |
 | Android armeabi (ARM32) | secondary | secondary | Secondary target only; not a substitute for arm64 pass (46, 112) |
