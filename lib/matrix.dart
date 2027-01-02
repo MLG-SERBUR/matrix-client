@@ -18,12 +18,19 @@ import 'package:url_launcher/url_launcher.dart';
 
 class MxEvent {
   MxEvent(this.id, this.type, this.sender, this.ts, this.content,
-      {this.stateKey, this.prevContent = const {}, this.redacted = false});
+      {this.stateKey,
+      this.prevContent = const {},
+      this.redacted = false,
+      this.unsigned = const {}});
   final String id, type, sender;
   final int ts;
   final Map<String, dynamic> content;
   final String? stateKey;
   final Map<String, dynamic> prevContent;
+
+  /// Raw `unsigned`: bundled aggregations (m.relations thread
+  /// summary), prev_content, redacted_because.
+  final Map<String, dynamic> unsigned;
 
   /// unsigned.redacted_because present: content is stripped.
   final bool redacted;
@@ -48,6 +55,14 @@ class MxEvent {
     final w = posterWidth, h = posterHeight;
     if (w == null || h == null || w <= 0 || h <= 0) return (420, 236);
     final scale = [420 / w, 320 / h, 1.0].reduce((a, b) => a < b ? a : b);
+    return (w * scale, h * scale);
+  }
+
+  /// Sticker box: fit within 256x256, never upscale.
+  (double, double) get stickerDisplaySize {
+    final w = mediaWidth, h = mediaHeight;
+    if (w == null || h == null || w <= 0 || h <= 0) return (192, 192);
+    final scale = [256 / w, 256 / h, 1.0].reduce((a, b) => a < b ? a : b);
     return (w * scale, h * scale);
   }
 
@@ -124,14 +139,110 @@ class MxEvent {
     return null;
   }
 
-  bool get isSystemEvent =>
-      type != 'm.room.message' && type != 'm.room.encrypted';
+  bool get isSticker => type == 'm.sticker' || msgtype == 'm.sticker';
+  bool get isPollStart =>
+      type == 'm.poll.start' || type == 'org.matrix.msc3381.poll.start';
+  bool get isPollResponse =>
+      type == 'm.poll.response' || type == 'org.matrix.msc3381.poll.response';
+  bool get isPollEnd =>
+      type == 'm.poll.end' || type == 'org.matrix.msc3381.poll.end';
+
+  /// Renders as a timeline message (not a system line, not hidden
+  /// aggregation fodder like reactions / poll votes / edits).
+  bool get isMessageLike =>
+      type == 'm.room.message' ||
+      type == 'm.room.encrypted' ||
+      isSticker ||
+      isPollStart;
+  bool get isSystemEvent => !isMessageLike;
   bool get isMedia =>
       msgtype == 'm.image' ||
       msgtype == 'm.video' ||
       msgtype == 'm.file' ||
       msgtype == 'm.audio' ||
-      msgtype == 'm.sticker';
+      isSticker;
+
+  /// MSC4193 spoiler media: stable `m.spoiler` (+ `m.spoiler.reason`)
+  /// or the deployed unstable `page.codeberg.everypizza.msc4193.*`
+  /// keys (Cinny/Sable/mautrix-discord). Discord-bridge
+  /// `SPOILER_` filename prefix counts too. Value is `true` or a
+  /// map carrying `reason`.
+  bool get isSpoiler {
+    for (final key in [
+      'm.spoiler',
+      'page.codeberg.everypizza.msc4193.spoiler',
+    ]) {
+      final v = content[key] ?? _newContent?[key];
+      if (v == true || v is Map) return true;
+    }
+    return (filename ?? body).startsWith('SPOILER_');
+  }
+
+  String? get spoilerReason {
+    for (final key in [
+      'm.spoiler.reason',
+      'page.codeberg.everypizza.msc4193.spoiler.reason',
+    ]) {
+      final v = content[key] ?? _newContent?[key];
+      if (v is String && v.trim().isNotEmpty) return v.trim();
+    }
+    for (final key in [
+      'm.spoiler',
+      'page.codeberg.everypizza.msc4193.spoiler',
+    ]) {
+      final v = content[key] ?? _newContent?[key];
+      if (v is Map && v['reason'] is String) {
+        final r = (v['reason'] as String).trim();
+        if (r.isNotEmpty) return r;
+      }
+    }
+    return null;
+  }
+
+  /// Custom emoticons in this message (MSC2545): shortcode without
+  /// colons -> mxc, from `<img data-mx-emoticon src="mxc://..."
+  /// alt=":code:">` in formatted_body (edit replacement wins).
+  Map<String, String> get emoticons {
+    final html = (_newContent?['formatted_body'] as String?) ??
+        (content['formatted_body'] as String?);
+    if (html == null || !html.contains('data-mx-emoticon')) return const {};
+    final out = <String, String>{};
+    for (final tag
+        in RegExp(r'<img\b[^>]*>', caseSensitive: false).allMatches(html)) {
+      final t = tag.group(0)!;
+      if (!t.contains('data-mx-emoticon')) continue;
+      String? attr(String name) =>
+          RegExp('$name\\s*=\\s*"([^"]*)"', caseSensitive: false)
+              .firstMatch(t)
+              ?.group(1) ??
+          RegExp("$name\\s*=\\s*'([^']*)'", caseSensitive: false)
+              .firstMatch(t)
+              ?.group(1);
+      final src = attr('src');
+      final alt = attr('alt') ?? attr('title') ?? '';
+      final code = alt.replaceAll(':', '').trim();
+      if (src != null && src.startsWith('mxc://') && code.isNotEmpty) {
+        out[code] = src;
+      }
+    }
+    return out;
+  }
+
+  /// http(s) URLs in the shown body, deduped, trailing sentence
+  /// punctuation stripped — link-preview candidates.
+  List<String> get urls => urlsIn(displayBody);
+
+  static List<String> urlsIn(String text) {
+    final out = <String>[];
+    for (final m in RegExp(r'https?://[^\s<>"]+').allMatches(text)) {
+      var url = m.group(0)!;
+      while (url.isNotEmpty && '.,;:!?)'.contains(url[url.length - 1])) {
+        url = url.substring(0, url.length - 1);
+      }
+      if (url.isNotEmpty && !out.contains(url)) out.add(url);
+    }
+    return out;
+  }
 
   /// m.relates_to target + key, for m.reaction aggregation.
   String? get relatesToId {
@@ -146,6 +257,111 @@ class MxEvent {
 
   bool get isReaction =>
       type == 'm.reaction' && relatesToId != null && reactionKey != null;
+
+  String? get relType {
+    final rel = content['m.relates_to'];
+    return rel is Map ? rel['rel_type'] as String? : null;
+  }
+
+  /// Thread root this event replies in (rel_type m.thread), if any.
+  /// Thread replies render in the thread view, not the main
+  /// timeline — including is_falling_back ones, which only exist
+  /// so non-thread clients still show something.
+  String? get threadRootId => relType == 'm.thread' ? relatesToId : null;
+  bool get isThreadReply => threadRootId != null;
+
+  Map<String, dynamic> get _bundledThread {
+    final rel = (unsigned['m.relations'] as Map?)?['m.thread'];
+    return rel is Map ? rel.cast<String, dynamic>() : const {};
+  }
+
+  /// Server-bundled thread summary on a root event: reply count,
+  /// latest reply, whether I participated. Zero/null when the
+  /// server sent no bundle (loaded replies still count locally).
+  int get bundledThreadCount => (_bundledThread['count'] as num?)?.toInt() ?? 0;
+  bool get threadParticipated =>
+      _bundledThread['current_user_participated'] == true;
+  MxEvent? get bundledThreadLatest {
+    final latest = _bundledThread['latest_event'];
+    return latest is Map
+        ? MxEvent.fromJson(latest.cast<String, dynamic>())
+        : null;
+  }
+
+  /// Parsed poll (MSC3381, stable `m.poll` + unstable
+  /// `org.matrix.msc3381.poll.start` wire forms), null if this is
+  /// not a well-formed poll start. An edit's m.new_content wins.
+  MxPoll? get poll {
+    if (!isPollStart && _newContent == null) return null;
+    for (final c in [_newContent, content]) {
+      if (c == null) continue;
+      final block =
+          (c['m.poll'] as Map?) ?? (c['org.matrix.msc3381.poll.start'] as Map?);
+      if (block == null) continue;
+      final question = _pollText(block['question']);
+      final answers = <(String, String)>[];
+      for (final a in (block['answers'] as List?) ?? []) {
+        if (a is! Map) continue;
+        final id = (a['m.id'] ?? a['id']) as String?;
+        final text = _pollText(a);
+        if (id != null && id.isNotEmpty && text.isNotEmpty) {
+          answers.add((id, text));
+        }
+        if (answers.length >= 20) break;
+      }
+      if (question.isEmpty || answers.isEmpty) continue;
+      final kind = block['kind'] as String? ?? '';
+      return MxPoll(
+        question: question,
+        answers: answers,
+        // Unknown/missing kind = undisclosed (MSC3381); note
+        // 'undisclosed' contains 'disclosed', check it first.
+        disclosed: !kind.endsWith('undisclosed') && kind.contains('disclosed'),
+        maxSelections:
+            ((block['max_selections'] as num?)?.toInt() ?? 1).clamp(1, 20),
+      );
+    }
+    return null;
+  }
+
+  /// Answer ids chosen by a poll response (stable `m.selections`,
+  /// unstable `org.matrix.msc3381.poll.response.answers`).
+  List<String> get pollSelections {
+    final raw = content['m.selections'] ??
+        (content['org.matrix.msc3381.poll.response'] as Map?)?['answers'] ??
+        content['answers'];
+    return [
+      for (final s in (raw as List?) ?? [])
+        if (s is String) s
+    ];
+  }
+
+  /// Extensible-event text: plain string, `org.matrix.msc1767.text`
+  /// string, or `m.text` list of {body, mimetype} (text/plain wins).
+  static String _pollText(Object? v) {
+    if (v is String) return v.trim();
+    if (v is Map) {
+      final unstable = v['org.matrix.msc1767.text'];
+      if (unstable is String && unstable.trim().isNotEmpty) {
+        return unstable.trim();
+      }
+      final mText = v['m.text'];
+      if (mText is String) return mText.trim();
+      if (mText is List) {
+        String? first;
+        for (final item in mText) {
+          if (item is! Map || item['body'] is! String) continue;
+          first ??= (item['body'] as String).trim();
+          if (item['mimetype'] == 'text/plain' || item['mimetype'] == null) {
+            return (item['body'] as String).trim();
+          }
+        }
+        if (first != null) return first;
+      }
+      if (v['body'] is String) return (v['body'] as String).trim();
+    }
+    return '';
+  }
 
   /// Edited replacement content (m.new_content), if this is an edit.
   Map<String, dynamic>? get _newContent {
@@ -183,13 +399,18 @@ class MxEvent {
   String get previewText {
     if (type == 'm.room.encrypted') return '🔒 Encrypted message';
     if (redacted) return 'Message deleted';
+    if (isPollStart) return '📊 ${poll?.question ?? 'Poll'}';
+    if (isSticker) return body.isEmpty ? 'Sticker' : 'Sticker: $body';
+    // Spoiler previews never leak the caption/filename.
+    if (isSpoiler) {
+      return msgtype == 'm.video' ? 'Spoiler video' : 'Spoiler photo';
+    }
     final cap = caption;
     if (cap != null) return cap;
     return switch (msgtype) {
       'm.image' => '📷 Photo',
       'm.video' => '🎥 Video',
       'm.audio' => '🎵 Audio',
-      'm.sticker' => 'Sticker',
       'm.file' => '📎 ${filename ?? body}',
       _ => displayBody,
     };
@@ -197,6 +418,8 @@ class MxEvent {
 
   /// Caption text only: filename-as-body is not a caption.
   String? get caption {
+    // Sticker body is its alt-text description, not a caption.
+    if (isSticker) return null;
     if (!isMedia) return displayBody.isEmpty ? null : displayBody;
     // Strip bridge/bot metadata lines, e.g.
     // "* Direct URL: https://.../clip.mp4 (0:44, 2.504 MiB, 376x78)".
@@ -246,7 +469,105 @@ class MxEvent {
                 ?.cast<String, dynamic>() ??
             const {},
         redacted: (j['unsigned'] as Map?)?['redacted_because'] != null,
+        unsigned: (j['unsigned'] as Map?)?.cast<String, dynamic>() ?? const {},
       );
+}
+
+/// Parsed poll start (MSC3381): question, [(answerId, text)],
+/// disclosed = live results, undisclosed = hidden until ended.
+class MxPoll {
+  const MxPoll({
+    required this.question,
+    required this.answers,
+    required this.disclosed,
+    required this.maxSelections,
+  });
+  final String question;
+  final List<(String, String)> answers;
+  final bool disclosed;
+  final int maxSelections;
+}
+
+/// Tallied poll: votes per answer id, voter count, my selections,
+/// ended flag. Results are visible when disclosed or ended.
+class MxPollResult {
+  const MxPollResult({
+    required this.poll,
+    required this.votes,
+    required this.voters,
+    required this.mySelections,
+    required this.ended,
+  });
+  final MxPoll poll;
+  final Map<String, int> votes;
+  final int voters;
+  final List<String> mySelections;
+  final bool ended;
+  bool get resultsVisible => poll.disclosed || ended;
+  int get totalVotes => votes.values.fold(0, (a, b) => a + b);
+}
+
+/// One thread: root (null until loaded/fetched), loaded replies
+/// oldest first, total reply count (server bundle wins when it
+/// knows more than we have loaded), latest reply for previews.
+class MxThread {
+  const MxThread({
+    required this.rootId,
+    required this.root,
+    required this.replies,
+    required this.count,
+    required this.latest,
+    required this.participated,
+  });
+  final String rootId;
+  final MxEvent? root;
+  final List<MxEvent> replies;
+  final int count;
+  final MxEvent? latest;
+  final bool participated;
+}
+
+/// One user's public read receipt in a room (m.read). Private
+/// receipts of other users never reach us; mine stays separate
+/// (MxRoom.readReceiptEventId).
+class MxReceipt {
+  const MxReceipt(this.eventId, this.ts, {this.threadId});
+  final String eventId;
+  final int ts;
+  final String? threadId;
+}
+
+/// m.presence for one user: online / unavailable / offline.
+class MxPresence {
+  const MxPresence(this.status,
+      {this.statusMsg, this.lastActiveAgo, this.currentlyActive = false});
+  final String status;
+  final String? statusMsg;
+  final int? lastActiveAgo;
+  final bool currentlyActive;
+  bool get online => status == 'online' || currentlyActive;
+  String get label => switch (status) {
+        'online' => statusMsg?.isNotEmpty == true ? statusMsg! : 'Online',
+        'unavailable' => statusMsg?.isNotEmpty == true ? statusMsg! : 'Away',
+        _ => 'Offline',
+      };
+}
+
+/// OpenGraph link preview from the homeserver preview_url API.
+class MxLinkPreview {
+  const MxLinkPreview({
+    required this.url,
+    this.title,
+    this.description,
+    this.siteName,
+    this.imageMxc,
+  });
+  final String url;
+  final String? title, description, siteName, imageMxc;
+  bool get isEmpty =>
+      (title == null || title!.isEmpty) &&
+      (description == null || description!.isEmpty) &&
+      imageMxc == null;
 }
 
 /// One `m.space.child` state event: state_key is the child room id,
@@ -309,12 +630,38 @@ class MxRoom {
   /// [events] so a preview fetch does not splice an old event into
   /// the timeline without its context. Jumping loads context.
   final pinnedCache = <String, MxEvent>{};
+
+  /// Thread roots fetched from /threads, kept out of [events]
+  /// like [pinnedCache] so listing threads does not splice old
+  /// roots into the timeline. Opening a thread loads context.
+  final threadCache = <String, MxEvent>{};
   MxEvent? eventById(String id) {
     for (final e in events) {
       if (e.id == id) return e;
     }
-    return pinnedCache[id];
+    return pinnedCache[id] ?? threadCache[id];
   }
+
+  /// Other users' public read receipts by user id (receipts
+  /// extension), for the avatar stack under messages.
+  final readReceipts = <String, MxReceipt>{};
+
+  /// Room image packs (MSC2545 im.ponies.room_emotes /
+  /// m.room.image_pack state): shortcode (no colons) -> mxc,
+  /// split by usage. A pack/image with no usage counts as both.
+  final emoticons = <String, String>{};
+  final stickerPack = <String, String>{};
+
+  /// org.matrix.room.preview_urls state with disable: true.
+  bool previewUrlsDisabled = false;
+
+  /// Power levels needed to validate a poll end by a moderator:
+  /// redact level, per-user levels, default user level.
+  int redactPowerLevel = 50;
+  int usersDefaultPowerLevel = 0;
+  final userPowerLevels = <String, int>{};
+  int powerLevelOf(String userId) =>
+      userPowerLevels[userId] ?? usersDefaultPowerLevel;
 
   final events = <MxEvent>[];
   final _ids = <String>{};
@@ -322,13 +669,165 @@ class MxRoom {
   int get lastTs => events.isEmpty ? 0 : events.last.ts;
   String get preview {
     for (final e in events.reversed) {
-      if (e.type == 'm.room.message' || e.type == 'm.room.encrypted') {
+      if (e.isMessageLike && !e.isThreadReply) {
         final who = memberNames[e.sender] ?? _local(e.sender);
         return '$who: ${e.previewText}';
       }
     }
     return topic ?? '';
   }
+
+  /// Threads known locally: loaded m.thread replies grouped by
+  /// root, plus roots carrying a bundled thread summary, plus
+  /// /threads-fetched roots. Newest activity first.
+  List<MxThread> get threads {
+    final repliesByRoot = <String, List<MxEvent>>{};
+    for (final e in events) {
+      final rootId = e.threadRootId;
+      if (rootId != null && e.isMessageLike) {
+        repliesByRoot.putIfAbsent(rootId, () => []).add(e);
+      }
+    }
+    final rootIds = <String>{
+      ...repliesByRoot.keys,
+      for (final e in [...events, ...threadCache.values])
+        if (e.bundledThreadCount > 0) e.id,
+    };
+    final out = <MxThread>[];
+    for (final rootId in rootIds) {
+      final root = eventById(rootId);
+      final replies = repliesByRoot[rootId] ?? const <MxEvent>[];
+      final bundledLatest = root?.bundledThreadLatest;
+      final latest = replies.isNotEmpty &&
+              (bundledLatest == null || replies.last.ts >= bundledLatest.ts)
+          ? replies.last
+          : bundledLatest;
+      out.add(MxThread(
+        rootId: rootId,
+        root: root,
+        replies: replies,
+        count: [
+          replies.length,
+          root?.bundledThreadCount ?? 0,
+        ].reduce((a, b) => a > b ? a : b),
+        latest: latest,
+        participated: root?.threadParticipated ?? false,
+      ));
+    }
+    out.sort((a, b) => (b.latest?.ts ?? b.root?.ts ?? 0)
+        .compareTo(a.latest?.ts ?? a.root?.ts ?? 0));
+    return out;
+  }
+
+  MxThread? threadFor(String rootId) {
+    for (final t in threads) {
+      if (t.rootId == rootId) return t;
+    }
+    return null;
+  }
+
+  /// Tally a poll from loaded responses/ends/edits (MSC3381):
+  /// latest response per voter wins, selections past
+  /// max_selections and unknown ids are cut, an empty/invalid
+  /// response spoils (removes) that voter's earlier choice,
+  /// responses after a valid end are ignored. A valid end comes
+  /// from the poll sender or a user with redact power. The
+  /// question/answers come from the sender's latest valid edit.
+  MxPollResult? tallyPoll(MxEvent start, String myUserId) {
+    var poll = start.poll;
+    if (poll == null) return null;
+    MxEvent? end;
+    final responses = <MxEvent>[];
+    for (final e in events) {
+      if (e.relatesToId != start.id || e.redacted) continue;
+      if (e.isPollResponse) {
+        responses.add(e);
+      } else if (e.isPollEnd &&
+          (e.sender == start.sender ||
+              powerLevelOf(e.sender) >= redactPowerLevel)) {
+        if (end == null || e.ts < end.ts) end = e;
+      } else if (e.relType == 'm.replace' && e.sender == start.sender) {
+        final edited = e.poll;
+        if (edited != null) {
+          // Once undisclosed, always undisclosed: an edit must
+          // not reveal results voters cast expecting secrecy.
+          poll = MxPoll(
+            question: edited.question,
+            answers: edited.answers,
+            disclosed: poll!.disclosed && edited.disclosed,
+            maxSelections: edited.maxSelections,
+          );
+        }
+      }
+    }
+    final validIds = {for (final a in poll!.answers) a.$1};
+    final latestByVoter = <String, MxEvent>{};
+    for (final r in responses) {
+      if (end != null && r.ts > end.ts) continue;
+      final prev = latestByVoter[r.sender];
+      if (prev == null || r.ts >= prev.ts) latestByVoter[r.sender] = r;
+    }
+    final votes = {for (final a in poll.answers) a.$1: 0};
+    var voters = 0;
+    var mySelections = const <String>[];
+    for (final entry in latestByVoter.entries) {
+      final selections = entry.value.pollSelections
+          .where(validIds.contains)
+          .take(poll.maxSelections)
+          .toList();
+      if (entry.key == myUserId) mySelections = selections;
+      if (selections.isEmpty) continue; // spoiled / cleared vote
+      voters++;
+      for (final id in selections) {
+        votes[id] = votes[id]! + 1;
+      }
+    }
+    return MxPollResult(
+      poll: poll,
+      votes: votes,
+      voters: voters,
+      mySelections: mySelections,
+      ended: end != null,
+    );
+  }
+
+  /// Read-receipt avatar stack targets: visible main-timeline
+  /// message id -> user ids whose latest public receipt lands
+  /// there. A receipt pointing at a hidden event (reaction,
+  /// thread reply, system) attaches to the last visible message
+  /// at or before it; a receipt for an unloaded event is skipped
+  /// rather than guessed. Thread receipts stay in their thread.
+  Map<String, List<String>> receiptsByEvent(String myUserId) {
+    final indexById = {for (var i = 0; i < events.length; i++) events[i].id: i};
+    final out = <String, List<String>>{};
+    for (final entry in readReceipts.entries) {
+      if (entry.key == myUserId) continue;
+      final receipt = entry.value;
+      if (receipt.threadId != null && receipt.threadId != 'main') continue;
+      final at = indexById[receipt.eventId];
+      if (at == null) continue;
+      for (var i = at; i >= 0; i--) {
+        final e = events[i];
+        if (e.isMessageLike && !e.isThreadReply) {
+          out.putIfAbsent(e.id, () => []).add(entry.key);
+          break;
+        }
+      }
+    }
+    for (final users in out.values) {
+      users.sort();
+    }
+    return out;
+  }
+
+  /// Gallery items: loaded images/videos/stickers, newest first.
+  List<MxEvent> get mediaItems => [
+        for (final e in events.reversed)
+          if (!e.redacted &&
+              e.mxc != null &&
+              (e.msgtype == 'm.image' || e.msgtype == 'm.video' || e.isSticker))
+            e,
+      ];
 
   /// Reactions aggregated by target event id: [(key, count)] in
   /// first-seen order (Elephano parity).
@@ -448,7 +947,7 @@ List<MxNotification> mergeNotifications(
       final unreadStart = r.events.length - r.notificationCount;
       for (var i = 0; i < r.events.length; i++) {
         final e = r.events[i];
-        if (e.sender == userId || e.type != 'm.room.message') continue;
+        if (e.sender == userId || !e.isMessageLike) continue;
         final isReplyToMe = e.replyToId != null && mine.contains(e.replyToId);
         if (!isReplyToMe && !e.mentions(userId)) continue;
         final n = MxNotification(
@@ -550,6 +1049,31 @@ class MatrixClient {
 
   final changes = StreamController<void>.broadcast();
   String? lastError;
+
+  /// m.presence by user id, from sync payloads when present and
+  /// GET /presence/{userId}/status otherwise (sliding sync has
+  /// no presence extension). Fetched values are TTL-cached.
+  final presence = <String, MxPresence>{};
+  final _presenceFetchedAt = <String, DateTime>{};
+  final _presenceInFlight = <String, Future<void>>{};
+
+  /// Direct-message rooms from m.direct account data:
+  /// room id -> the other user's id.
+  final directRooms = <String, String>{};
+  String? directPeer(String roomId) => directRooms[roomId];
+
+  /// My own image pack (im.ponies.user_emotes account data):
+  /// shortcode (no colons) -> mxc, split by usage.
+  final userEmoticons = <String, String>{};
+  final userStickers = <String, String>{};
+
+  /// Link previews by URL, cached for the session (the server
+  /// caches too; ts pins the preview to the message's time).
+  final _linkPreviews = <String, Future<MxLinkPreview?>>{};
+
+  /// Poll/thread relation fetches already attempted, so a poll
+  /// card rebuild does not refetch its votes every frame.
+  final _relationsFetched = <String>{};
 
   /// Last successful sliding sync, for the status line
   /// (syncing… -> synced HH:mm, Elephano parity).
@@ -968,6 +1492,13 @@ class MatrixClient {
     }
     session = null;
     _mediaCache.clear();
+    _linkPreviews.clear();
+    _relationsFetched.clear();
+    presence.clear();
+    _presenceFetchedAt.clear();
+    directRooms.clear();
+    userEmoticons.clear();
+    userStickers.clear();
     _childProbes.clear();
     rooms.clear();
     selectedRoomId = null;
@@ -987,6 +1518,11 @@ class MatrixClient {
     ['m.room.encryption', ''],
     ['m.room.canonical_alias', ''],
     ['m.room.pinned_events', ''],
+    ['m.room.power_levels', ''],
+    ['org.matrix.room.preview_urls', ''],
+    // MSC2545 image packs, one per state key.
+    ['im.ponies.room_emotes', '*'],
+    ['m.room.image_pack', '*'],
     ['m.room.member', r'$LAZY'],
     // Every space child, so the hierarchy can filter the room list.
     // '*' = all state keys (each child room id is a state key).
@@ -1024,6 +1560,8 @@ class MatrixClient {
       if (subscriptions.isNotEmpty) 'room_subscriptions': subscriptions,
       'extensions': {
         'receipts': {'enabled': true},
+        // m.direct (DM peers for presence) + my image pack.
+        'account_data': {'enabled': true},
       },
     };
   }
@@ -1045,6 +1583,16 @@ class MatrixClient {
         for (final ch in r.spaceChildren.values) '${ch.id}:${ch.order}',
         for (final m in r.memberAvatars.entries) '${m.key}=${m.value}',
         for (final m in r.memberNames.entries) '${m.key}=${m.value}',
+        r.previewUrlsDisabled,
+        for (final m in r.readReceipts.entries) '${m.key}@${m.value.eventId}',
+        for (final m in r.emoticons.entries) ':${m.key}:=${m.value}',
+      ].join('|');
+
+  String get _clientSignature => [
+        for (final p in presence.entries)
+          '${p.key}=${p.value.status}/${p.value.statusMsg}',
+        for (final d in directRooms.entries) '${d.key}=${d.value}',
+        for (final m in userEmoticons.entries) ':${m.key}:=${m.value}',
       ].join('|');
 
   void applySync(Map<String, dynamic> j) {
@@ -1054,6 +1602,7 @@ class MatrixClient {
     final before = {
       for (final entry in rooms.entries) entry.key: _roomSignature(entry.value),
     };
+    final clientBefore = _clientSignature;
     final rawRooms = (j['rooms'] as Map?) ?? {};
     rawRooms.forEach((id, raw) {
       if (raw is! Map) return;
@@ -1088,19 +1637,70 @@ class MatrixClient {
       }
       r.addEvents(timeline);
     });
-    final receipts =
-        ((j['extensions'] as Map?)?['receipts'] as Map?)?['rooms'] as Map?;
+    final extensions = (j['extensions'] as Map?) ?? {};
+    final receipts = (extensions['receipts'] as Map?)?['rooms'] as Map?;
     receipts?.forEach((id, raw) {
       final room = rooms[id];
       if (room == null || raw is! Map) return;
-      final mine = raw[session?.userId];
-      if (mine is! Map) return;
-      for (final kind in ['m.read', 'm.read.private']) {
-        final eid = (mine[kind] as Map?)?['event_id'];
-        if (eid is String) room.readReceiptEventId = eid;
-      }
+      raw.forEach((userId, kinds) {
+        if (kinds is! Map) return;
+        // Public receipt for the avatar stack; only my private
+        // receipt is ever visible to me, and it only moves my
+        // own read marker.
+        final pub = kinds['m.read'] as Map?;
+        final eid = pub?['event_id'];
+        if (eid is String && userId is String) {
+          final data = (pub?['data'] as Map?) ?? {};
+          room.readReceipts[userId] = MxReceipt(
+            eid,
+            (data['ts'] as num?)?.toInt() ?? 0,
+            threadId: data['thread_id'] as String?,
+          );
+        }
+        if (userId == session?.userId) {
+          for (final kind in ['m.read', 'm.read.private']) {
+            final mine = (kinds[kind] as Map?)?['event_id'];
+            if (mine is String) room.readReceiptEventId = mine;
+          }
+        }
+      });
     });
+    // Account data extension (MSC4548): global entries replace
+    // by type. m.direct names DM peers; im.ponies.user_emotes /
+    // m.image_pack is my own emoticon/sticker pack.
+    final accountData = extensions['account_data'] as Map?;
+    for (final entry in (accountData?['global'] as List?) ?? []) {
+      if (entry is! Map) continue;
+      final content = (entry['content'] as Map?)?.cast<String, dynamic>() ?? {};
+      switch (entry['type']) {
+        case 'm.direct':
+          directRooms.clear();
+          content.forEach((userId, roomIds) {
+            for (final roomId in (roomIds as List?) ?? []) {
+              if (roomId is String) directRooms[roomId] = userId;
+            }
+          });
+        case 'im.ponies.user_emotes' || 'm.image_pack':
+          userEmoticons.clear();
+          userStickers.clear();
+          _parseImagePack(content, userEmoticons, userStickers);
+      }
+    }
+    // Presence, when a server sends it (classic /sync shape or a
+    // sliding-sync extension): m.presence events with the user
+    // in content.user_id. Otherwise fetchPresence fills this in.
+    final presenceEvents =
+        ((extensions['presence'] as Map?)?['events'] as List?) ??
+            ((j['presence'] as Map?)?['events'] as List?) ??
+            const [];
+    for (final raw in presenceEvents) {
+      if (raw is! Map) continue;
+      final content = (raw['content'] as Map?)?.cast<String, dynamic>() ?? {};
+      final userId = content['user_id'] as String? ?? raw['sender'] as String?;
+      if (userId != null) _applyPresence(userId, content);
+    }
     final changed = rooms.length != before.length ||
+        clientBefore != _clientSignature ||
         rooms.entries.any((e) => before[e.key] != _roomSignature(e.value));
     if (changed) changes.add(null);
   }
@@ -1132,6 +1732,24 @@ class MatrixClient {
           for (final id in (c['pinned'] as List?) ?? [])
             if (id is String && id.isNotEmpty && seen.add(id)) id,
         ];
+      case 'org.matrix.room.preview_urls':
+        r.previewUrlsDisabled = c['disable'] == true;
+      case 'm.room.power_levels':
+        r.redactPowerLevel = (c['redact'] as num?)?.toInt() ?? 50;
+        r.usersDefaultPowerLevel = (c['users_default'] as num?)?.toInt() ?? 0;
+        r.userPowerLevels
+          ..clear()
+          ..addEntries([
+            for (final u in ((c['users'] as Map?) ?? {}).entries)
+              if (u.value is num)
+                MapEntry(u.key as String, (u.value as num).toInt()),
+          ]);
+      case 'im.ponies.room_emotes' || 'm.room.image_pack':
+        // Latest pack state for a state key wins; packs merge
+        // into the room maps (a removed image in one pack does
+        // not evict another pack's same shortcode — acceptable
+        // for read-only rendering, newest state overwrites).
+        _parseImagePack(c, r.emoticons, r.stickerPack);
       case 'm.room.member':
         final userId = s['state_key'] as String?;
         if (userId == null || userId.isEmpty) return;
@@ -1173,6 +1791,84 @@ class MatrixClient {
           );
         }
     }
+  }
+
+  /// MSC2545 image pack content -> emoticon/sticker maps.
+  /// Per-image `usage` overrides the pack's; absent/empty usage
+  /// means both. Shortcodes are stored without colons.
+  static void _parseImagePack(Map<String, dynamic> content,
+      Map<String, String> emoticons, Map<String, String> stickers) {
+    final packUsage = ((content['pack'] as Map?)?['usage'] as List?)
+        ?.whereType<String>()
+        .toList();
+    final images = (content['images'] as Map?) ?? {};
+    images.forEach((code, raw) {
+      if (raw is! Map) return;
+      final url = raw['url'] as String?;
+      if (url == null || !url.startsWith('mxc://')) return;
+      final usage = (raw['usage'] as List?)?.whereType<String>().toList();
+      final effective = (usage == null || usage.isEmpty) ? packUsage : usage;
+      final name = (code as String).replaceAll(':', '');
+      if (name.isEmpty) return;
+      if (effective == null ||
+          effective.isEmpty ||
+          effective.contains('emoticon')) {
+        emoticons[name] = url;
+      }
+      if (effective == null ||
+          effective.isEmpty ||
+          effective.contains('sticker')) {
+        stickers[name] = url;
+      }
+    });
+  }
+
+  void _applyPresence(String userId, Map<String, dynamic> content) {
+    presence[userId] = MxPresence(
+      content['presence'] as String? ?? 'offline',
+      statusMsg: content['status_msg'] as String?,
+      lastActiveAgo: (content['last_active_ago'] as num?)?.toInt(),
+      currentlyActive: content['currently_active'] == true,
+    );
+    _presenceFetchedAt[userId] = DateTime.now();
+  }
+
+  /// Presence for [userIds] via GET /presence/{id}/status —
+  /// sliding sync carries no presence. TTL-cached (60s) and
+  /// deduped in flight so sync rebuilds cannot hammer it; a
+  /// failure leaves the last known value (or unknown).
+  Future<void> fetchPresence(Iterable<String> userIds) async {
+    if (session == null) return;
+    final now = DateTime.now();
+    final wanted = userIds
+        .where((id) =>
+            id.isNotEmpty &&
+            (_presenceFetchedAt[id] == null ||
+                now.difference(_presenceFetchedAt[id]!) >
+                    const Duration(seconds: 60)))
+        .toSet()
+        .take(50);
+    await Future.wait([
+      for (final userId in wanted)
+        _presenceInFlight.putIfAbsent(userId, () async {
+          try {
+            final s = session!;
+            final j = await _req(
+                    'GET',
+                    Uri.parse(
+                        '${s.baseUrl}/_matrix/client/v3/presence/${Uri.encodeComponent(userId)}/status'))
+                as Map<String, dynamic>;
+            final before = presence[userId]?.label;
+            _applyPresence(userId, j);
+            if (presence[userId]?.label != before) changes.add(null);
+          } catch (_) {
+            // Unknown stays unknown; retry after the TTL.
+            _presenceFetchedAt[userId] = DateTime.now();
+          } finally {
+            _presenceInFlight.remove(userId);
+          }
+        }),
+    ]);
   }
 
   /// Space children via /hierarchy (Elephano parity): sliding sync
@@ -1437,6 +2133,139 @@ class MatrixClient {
       }
     }
     return out;
+  }
+
+  /// Thread roots for a room from GET /rooms/{id}/threads
+  /// (include=all), merged with locally known threads. Roots
+  /// land in [MxRoom.threadCache], not the timeline. Throws on
+  /// failure so the panel can show loaded threads + the error.
+  Future<List<MxThread>> fetchThreads(MxRoom room, {int limit = 50}) async {
+    final s = session!;
+    final uri = Uri.parse(
+            '${s.baseUrl}/_matrix/client/v1/rooms/${Uri.encodeComponent(room.id)}/threads')
+        .replace(queryParameters: {'include': 'all', 'limit': '$limit'});
+    final j = await _req('GET', uri) as Map<String, dynamic>;
+    for (final raw in (j['chunk'] as List?) ?? []) {
+      if (raw is! Map) continue;
+      final e = MxEvent.fromJson(raw.cast<String, dynamic>());
+      if (e.id.isNotEmpty && !room.events.any((known) => known.id == e.id)) {
+        room.threadCache[e.id] = e;
+      }
+    }
+    changes.add(null);
+    return room.threads;
+  }
+
+  /// Relations of one event (GET /rooms/{id}/relations/{eventId}
+  /// /{relType}), paged newest-first, merged into the room.
+  /// Returns how many were newly added. With [recurse], nested
+  /// relations (reactions/edits on thread replies) come along;
+  /// servers without recurse get one plain retry.
+  Future<int> fetchRelations(MxRoom room, String eventId, String relType,
+      {bool recurse = false, int pages = 5}) async {
+    final s = session!;
+    var added = 0;
+    String? from;
+    for (var page = 0; page < pages; page++) {
+      final uri = Uri.parse(
+              '${s.baseUrl}/_matrix/client/v1/rooms/${Uri.encodeComponent(room.id)}'
+              '/relations/${Uri.encodeComponent(eventId)}/${Uri.encodeComponent(relType)}')
+          .replace(queryParameters: {
+        'dir': 'b',
+        'limit': '100',
+        if (recurse) 'recurse': 'true',
+        if (from != null) 'from': from,
+      });
+      Map<String, dynamic> j;
+      try {
+        j = await _req('GET', uri) as Map<String, dynamic>;
+      } catch (_) {
+        if (!recurse) rethrow;
+        recurse = false;
+        page--;
+        continue;
+      }
+      final before = room.events.length;
+      room.addEvents((j['chunk'] as List?) ?? []);
+      added += room.events.length - before;
+      from = j['next_batch'] as String?;
+      if (from == null || from.isEmpty) break;
+    }
+    if (added > 0) changes.add(null);
+    return added;
+  }
+
+  /// Open a thread: root context when the root is not loaded,
+  /// then every m.thread reply via /relations. Returns the
+  /// merged thread (root + replies oldest first).
+  Future<MxThread> fetchThread(MxRoom room, String rootId) async {
+    if (!room.events.any((e) => e.id == rootId)) {
+      await fetchEventContext(room.id, rootId);
+    }
+    await fetchRelations(room, rootId, 'm.thread', recurse: true);
+    return room.threadFor(rootId) ??
+        MxThread(
+          rootId: rootId,
+          root: room.eventById(rootId),
+          replies: const [],
+          count: 0,
+          latest: null,
+          participated: false,
+        );
+  }
+
+  /// Poll votes/ends for a poll start, once per poll per
+  /// session: m.reference relations merged into the room, where
+  /// [MxRoom.tallyPoll] picks them up. Failure is silent — the
+  /// tally from loaded events still renders.
+  Future<void> fetchPollRelations(MxRoom room, String pollId) async {
+    if (!_relationsFetched.add('poll:$pollId')) return;
+    try {
+      await fetchRelations(room, pollId, 'm.reference');
+    } catch (_) {/* loaded tally still shows */}
+  }
+
+  /// Link preview via the homeserver: authenticated
+  /// /_matrix/client/v1/media/preview_url first, legacy
+  /// /_matrix/media/v3/preview_url as fallback. Cached per URL;
+  /// empty/failed previews come back null (no card). [ts] is the
+  /// message time so previews stay stable.
+  Future<MxLinkPreview?> fetchLinkPreview(String url, {int? ts}) {
+    return _linkPreviews.putIfAbsent(url, () async {
+      final s = session;
+      if (s == null) return null;
+      for (final base in [
+        '${s.baseUrl}/_matrix/client/v1/media/preview_url',
+        '${s.baseUrl}/_matrix/media/v3/preview_url',
+      ]) {
+        try {
+          final uri = Uri.parse(base).replace(queryParameters: {
+            'url': url,
+            if (ts != null && ts > 0) 'ts': '$ts',
+          });
+          final j = await _req('GET', uri) as Map<String, dynamic>;
+          String? field(String key) {
+            final v = j[key];
+            return v is String && v.trim().isNotEmpty ? v.trim() : null;
+          }
+
+          final image = field('og:image');
+          final preview = MxLinkPreview(
+            url: url,
+            title: field('og:title'),
+            description: field('og:description'),
+            siteName: field('og:site_name'),
+            imageMxc:
+                image != null && image.startsWith('mxc://') ? image : null,
+          );
+          if (!preview.isEmpty) return preview;
+          return null; // server answered: no preview for this URL
+        } catch (_) {
+          continue; // try the legacy endpoint
+        }
+      }
+      return null;
+    });
   }
 
   /// Server-side message search (POST /search), as Elephano does;

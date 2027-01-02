@@ -62,6 +62,7 @@ void main() {
   hierarchyTests();
   polishTests();
   pinsTests();
+  batchTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -1546,18 +1547,19 @@ void pinsTests() {
     List<String> ids, {
     List<String>? prev,
     String sender = '@mod:matrix.org',
-  }) => {
-    'event_id': r'$pins',
-    'type': 'm.room.pinned_events',
-    'state_key': '',
-    'sender': sender,
-    'origin_server_ts': 5000,
-    'content': {'pinned': ids},
-    if (prev != null)
-      'unsigned': {
-        'prev_content': {'pinned': prev},
-      },
-  };
+  }) =>
+      {
+        'event_id': r'$pins',
+        'type': 'm.room.pinned_events',
+        'state_key': '',
+        'sender': sender,
+        'origin_server_ts': 5000,
+        'content': {'pinned': ids},
+        if (prev != null)
+          'unsigned': {
+            'prev_content': {'pinned': prev},
+          },
+      };
 
   test('pinned_events required_state, parse/dedupe/replace/clear, labels', () {
     final c = MatrixClient();
@@ -1613,7 +1615,8 @@ void pinsTests() {
     );
   });
 
-  test('fetchPinnedEvents: loaded free, unloaded fetched+cached, '
+  test(
+      'fetchPinnedEvents: loaded free, unloaded fetched+cached, '
       'failure is a null slot, order kept', () async {
     final seen = <String>[];
     final c = MatrixClient(
@@ -1667,5 +1670,553 @@ void pinsTests() {
     await c.fetchPinnedEvents(room);
     expect(seen.length, 3);
     expect(seen.last, contains(r'/event/%24gone'));
+  });
+}
+
+/// Threads, polls, custom emoji/stickers, read receipts,
+/// presence, media gallery data, spoiler media, link previews.
+/// All read-only: no test (or code path) sends an event.
+void batchTests() {
+  MatrixClient clientWith(
+      Future<dynamic> Function(String, Uri,
+              {Object? json, Map<String, String>? form, bool auth})?
+          handler) {
+    final c = MatrixClient(request: handler)..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    return c;
+  }
+
+  Map<String, dynamic> ev(
+          String id, String sender, int ts, Map<String, dynamic> content,
+          {String type = 'm.room.message', Map<String, dynamic>? unsigned}) =>
+      {
+        'event_id': id,
+        'type': type,
+        'sender': sender,
+        'origin_server_ts': ts,
+        'content': content,
+        if (unsigned != null) 'unsigned': unsigned,
+      };
+
+  test(
+      'threads: loaded grouping, bundled summary, /threads + '
+      '/relations fetch with root context', () async {
+    final seen = <String>[];
+    final c = clientWith((method, uri, {json, form, auth = true}) async {
+      seen.add(uri.toString());
+      if (uri.path.endsWith('/threads')) {
+        return {
+          'chunk': [
+            ev(r'$root2', '@jon:matrix.org', 500, {
+              'msgtype': 'm.text',
+              'body': 'old root'
+            }, unsigned: {
+              'm.relations': {
+                'm.thread': {
+                  'count': 3,
+                  'current_user_participated': true,
+                  'latest_event': ev(r'$t9', '@mina:matrix.org', 900,
+                      {'msgtype': 'm.text', 'body': 'latest reply'}),
+                }
+              }
+            }),
+          ]
+        };
+      }
+      if (uri.path.contains('/context/')) {
+        return {
+          'event': ev(r'$root2', '@jon:matrix.org', 500,
+              {'msgtype': 'm.text', 'body': 'old root'}),
+          'events_before': [],
+          'events_after': [],
+          'start': 's1',
+        };
+      }
+      if (uri.path.contains('/relations/')) {
+        return {
+          'chunk': [
+            ev(r'$t9', '@mina:matrix.org', 900, {
+              'msgtype': 'm.text',
+              'body': 'latest reply',
+              'm.relates_to': {
+                'rel_type': 'm.thread',
+                'event_id': r'$root2',
+                'is_falling_back': true,
+                'm.in_reply_to': {'event_id': r'$root2'},
+              },
+            }),
+            ev(r'$t8', '@me:matrix.org', 800, {
+              'msgtype': 'm.text',
+              'body': 'my reply',
+              'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root2'},
+            }),
+          ]
+        };
+      }
+      throw Exception('unexpected $uri');
+    });
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            ev(r'$root', '@mina:matrix.org', 1000,
+                {'msgtype': 'm.text', 'body': 'root message'}),
+            ev(r'$r1', '@jon:matrix.org', 2000, {
+              'msgtype': 'm.text',
+              'body': 'thread reply',
+              'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root'},
+            }),
+          ],
+        },
+      },
+    });
+    final room = c.rooms['!a:matrix.org']!;
+    expect(room.threads.single.count, 1);
+    expect(room.threads.single.latest!.body, 'thread reply');
+    // Room preview skips thread replies.
+    expect(room.preview, contains('root message'));
+
+    final threads = await c.fetchThreads(room);
+    expect(seen.single, contains('/v1/rooms/!a%3Amatrix.org/threads'));
+    expect(seen.single, contains('include=all'));
+    expect(threads.length, 2);
+    final fetched = threads.firstWhere((t) => t.rootId == r'$root2');
+    expect(fetched.count, 3); // bundle knows more than loaded
+    expect(fetched.participated, isTrue);
+    expect(fetched.latest!.body, 'latest reply');
+    // Listing threads does not splice the old root in.
+    expect(room.events.map((e) => e.id), isNot(contains(r'$root2')));
+
+    final thread = await c.fetchThread(room, r'$root2');
+    expect(seen[1], contains('/context/%24root2'));
+    expect(seen[2], contains('/relations/%24root2/m.thread'));
+    expect(seen[2], contains('recurse=true'));
+    expect(thread.root!.body, 'old root');
+    expect(thread.replies.map((e) => e.body),
+        ['my reply', 'latest reply']); // oldest first
+  });
+
+  test(
+      'polls: stable+unstable parse, tally rules, undisclosed, '
+      'valid end, spoiled vote', () {
+    final c = clientWith(null);
+    Map<String, dynamic> pollStart(String id, int ts,
+            {bool stable = true, String kind = 'm.disclosed'}) =>
+        ev(
+            id,
+            '@mina:matrix.org',
+            ts,
+            stable
+                ? {
+                    'm.poll': {
+                      'question': {
+                        'm.text': [
+                          {'body': 'Best pet?', 'mimetype': 'text/plain'}
+                        ]
+                      },
+                      'kind': kind,
+                      'max_selections': 1,
+                      'answers': [
+                        {
+                          'm.id': 'cats',
+                          'm.text': [
+                            {'body': 'Cats'}
+                          ]
+                        },
+                        {
+                          'm.id': 'dogs',
+                          'm.text': [
+                            {'body': 'Dogs'}
+                          ]
+                        },
+                      ],
+                    },
+                    'm.text': [
+                      {'body': 'Best pet?'}
+                    ],
+                  }
+                : {
+                    'org.matrix.msc3381.poll.start': {
+                      'question': {'org.matrix.msc1767.text': 'Best pet?'},
+                      'kind': 'org.matrix.msc3381.poll.$kind',
+                      'max_selections': 1,
+                      'answers': [
+                        {'id': 'cats', 'org.matrix.msc1767.text': 'Cats'},
+                        {'id': 'dogs', 'org.matrix.msc1767.text': 'Dogs'},
+                      ],
+                    },
+                  },
+            type: stable ? 'm.poll.start' : 'org.matrix.msc3381.poll.start');
+    Map<String, dynamic> vote(String id, String sender, int ts,
+            List<String> answers, String pollId, {bool stable = true}) =>
+        ev(
+            id,
+            sender,
+            ts,
+            stable
+                ? {
+                    'm.selections': answers,
+                    'm.relates_to': {
+                      'rel_type': 'm.reference',
+                      'event_id': pollId
+                    },
+                  }
+                : {
+                    'org.matrix.msc3381.poll.response': {'answers': answers},
+                    'm.relates_to': {
+                      'rel_type': 'm.reference',
+                      'event_id': pollId
+                    },
+                  },
+            type: stable
+                ? 'm.poll.response'
+                : 'org.matrix.msc3381.poll.response');
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            pollStart(r'$poll', 1000),
+            vote(r'$v1', '@jon:matrix.org', 2000, ['cats', 'dogs'], r'$poll'),
+            // Latest per voter wins; unknown id cut.
+            vote(r'$v2', '@jon:matrix.org', 3000, ['dogs', 'fish'], r'$poll'),
+            vote(r'$v3', '@me:matrix.org', 4000, ['cats'], r'$poll'),
+            // Spoiled/cleared vote removes the voter.
+            vote(r'$v4', '@amy:matrix.org', 4000, ['cats'], r'$poll'),
+            vote(r'$v5', '@amy:matrix.org', 5000, [], r'$poll'),
+            // End by a random user is invalid; creator end counts,
+            // and votes after it are ignored.
+            ev(
+                r'$end0',
+                '@jon:matrix.org',
+                6000,
+                {
+                  'm.relates_to': {
+                    'rel_type': 'm.reference',
+                    'event_id': r'$poll'
+                  }
+                },
+                type: 'm.poll.end'),
+            ev(
+                r'$end',
+                '@mina:matrix.org',
+                7000,
+                {
+                  'm.relates_to': {
+                    'rel_type': 'm.reference',
+                    'event_id': r'$poll'
+                  }
+                },
+                type: 'm.poll.end'),
+            vote(r'$v6', '@jon:matrix.org', 8000, ['cats'], r'$poll'),
+            // Undisclosed unstable poll: results hidden while open.
+            pollStart(r'$poll2', 9000, stable: false, kind: 'undisclosed'),
+            vote(r'$v7', '@jon:matrix.org', 9500, ['cats'], r'$poll2',
+                stable: false),
+          ],
+        },
+      },
+    });
+    final room = c.rooms['!a:matrix.org']!;
+    final start = room.eventById(r'$poll')!;
+    expect(start.isMessageLike, isTrue);
+    expect(start.previewText, '📊 Best pet?');
+    final result = room.tallyPoll(start, '@me:matrix.org')!;
+    expect(result.poll.question, 'Best pet?');
+    expect(result.poll.answers, [('cats', 'Cats'), ('dogs', 'Dogs')]);
+    expect(result.votes, {'cats': 1, 'dogs': 1});
+    expect(result.voters, 2);
+    expect(result.mySelections, ['cats']);
+    expect(result.ended, isTrue);
+    expect(result.resultsVisible, isTrue);
+
+    final hidden =
+        room.tallyPoll(room.eventById(r'$poll2')!, '@me:matrix.org')!;
+    expect(hidden.poll.disclosed, isFalse);
+    expect(hidden.resultsVisible, isFalse);
+    expect(hidden.votes, {'cats': 1, 'dogs': 0});
+  });
+
+  test(
+      'custom emoji/stickers: formatted_body, room+user packs, '
+      'm.sticker event, gallery items', () {
+    final c = clientWith(null);
+    c.applySync({
+      'extensions': {
+        'account_data': {
+          'global': [
+            {
+              'type': 'm.direct',
+              'content': {
+                '@mina:matrix.org': ['!a:matrix.org']
+              },
+            },
+            {
+              'type': 'im.ponies.user_emotes',
+              'content': {
+                'images': {
+                  'wave': {'url': 'mxc://matrix.org/wave'}
+                },
+              },
+            },
+          ],
+        },
+      },
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'required_state': [
+            {
+              'type': 'im.ponies.room_emotes',
+              'state_key': 'pack1',
+              'sender': '@mina:matrix.org',
+              'content': {
+                'pack': {
+                  'display_name': 'Room pack',
+                  'usage': ['emoticon', 'sticker'],
+                },
+                'images': {
+                  'cat': {'url': 'mxc://matrix.org/cat'},
+                  'bigcat': {
+                    'url': 'mxc://matrix.org/bigcat',
+                    'usage': ['sticker'],
+                  },
+                },
+              },
+            },
+          ],
+          'timeline': [
+            ev(r'$m', '@mina:matrix.org', 1000, {
+              'msgtype': 'm.text',
+              'body': 'hi :cat: :wave:',
+              'format': 'org.matrix.custom.html',
+              'formatted_body':
+                  'hi <img data-mx-emoticon src="mxc://matrix.org/cat" '
+                      'alt=":cat:" title=":cat:" height="32"> :wave:',
+            }),
+            ev(
+                r'$st',
+                '@jon:matrix.org',
+                2000,
+                {
+                  'body': 'a big cat',
+                  'url': 'mxc://matrix.org/bigcat',
+                  'info': {'w': 512, 'h': 256},
+                },
+                type: 'm.sticker'),
+            ev(r'$img', '@jon:matrix.org', 3000, {
+              'msgtype': 'm.image',
+              'body': 'shot.png',
+              'url': 'mxc://matrix.org/shot',
+              'info': {'w': 800, 'h': 600},
+            }),
+          ],
+        },
+      },
+    });
+    final room = c.rooms['!a:matrix.org']!;
+    expect(c.directPeer('!a:matrix.org'), '@mina:matrix.org');
+    expect(c.userEmoticons, {'wave': 'mxc://matrix.org/wave'});
+    expect(room.emoticons, {'cat': 'mxc://matrix.org/cat'});
+    expect(room.stickerPack,
+        {'cat': 'mxc://matrix.org/cat', 'bigcat': 'mxc://matrix.org/bigcat'});
+    final msg = room.eventById(r'$m')!;
+    expect(msg.emoticons, {'cat': 'mxc://matrix.org/cat'});
+    final sticker = room.eventById(r'$st')!;
+    expect(sticker.isSticker, isTrue);
+    expect(sticker.isMessageLike, isTrue);
+    expect(sticker.previewText, 'Sticker: a big cat');
+    expect(sticker.caption, isNull);
+    expect(sticker.stickerDisplaySize, (256.0, 128.0));
+    // Gallery: newest first, sticker included.
+    expect(room.mediaItems.map((e) => e.id), [r'$img', r'$st']);
+    // Sync asks for packs + account data.
+    final req = c.syncRequest();
+    expect((req['extensions'] as Map).containsKey('account_data'), isTrue);
+    final listState =
+        (((req['lists'] as Map)['all'] as Map)['required_state'] as List);
+    expect(listState, contains(equals(['im.ponies.room_emotes', '*'])));
+  });
+
+  test(
+      'read receipts: all users parsed, stack targets, thread '
+      'receipts excluded, mine still drives read marker', () {
+    final c = clientWith(null);
+    c.applySync({
+      'extensions': {
+        'receipts': {
+          'rooms': {
+            '!a:matrix.org': {
+              '@me:matrix.org': {
+                'm.read': {'event_id': r'$m1'}
+              },
+              '@mina:matrix.org': {
+                'm.read': {
+                  'event_id': r'$react',
+                  'data': {'ts': 5000}
+                }
+              },
+              '@jon:matrix.org': {
+                'm.read': {
+                  'event_id': r'$m2',
+                  'data': {'ts': 6000, 'thread_id': 'main'}
+                }
+              },
+              '@amy:matrix.org': {
+                'm.read': {
+                  'event_id': r'$m2',
+                  'data': {'ts': 6000, 'thread_id': r'$root'}
+                }
+              },
+              '@ghost:matrix.org': {
+                'm.read': {'event_id': r'$unloaded'}
+              },
+            },
+          },
+        },
+      },
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            ev(r'$m1', '@mina:matrix.org', 1000,
+                {'msgtype': 'm.text', 'body': 'one'}),
+            ev(
+                r'$react',
+                '@jon:matrix.org',
+                2000,
+                {
+                  'm.relates_to': {
+                    'rel_type': 'm.annotation',
+                    'event_id': r'$m1',
+                    'key': '👍',
+                  },
+                },
+                type: 'm.reaction'),
+            ev(r'$m2', '@mina:matrix.org', 3000,
+                {'msgtype': 'm.text', 'body': 'two'}),
+          ],
+        },
+      },
+    });
+    final room = c.rooms['!a:matrix.org']!;
+    expect(room.readReceiptEventId, r'$m1');
+    expect(room.readReceipts.length, 5);
+    // Mina's receipt on the reaction attaches to $m1; Jon's main
+    // receipt stacks on $m2; Amy's thread receipt and the
+    // unloaded one are skipped; mine never stacks.
+    expect(room.receiptsByEvent('@me:matrix.org'), {
+      r'$m1': ['@mina:matrix.org'],
+      r'$m2': ['@jon:matrix.org'],
+    });
+  });
+
+  test('presence: sync payload parse + /presence fetch with TTL', () async {
+    var fetches = 0;
+    final c = clientWith((method, uri, {json, form, auth = true}) async {
+      fetches++;
+      expect(
+          uri.path, '/_matrix/client/v3/presence/%40jon%3Amatrix.org/status');
+      return {
+        'presence': 'unavailable',
+        'status_msg': 'brb',
+        'last_active_ago': 60000,
+        'currently_active': false,
+      };
+    });
+    c.applySync({
+      'presence': {
+        'events': [
+          {
+            'type': 'm.presence',
+            'sender': '@mina:matrix.org',
+            'content': {'user_id': '@mina:matrix.org', 'presence': 'online'},
+          },
+        ],
+      },
+      'rooms': {},
+    });
+    expect(c.presence['@mina:matrix.org']!.online, isTrue);
+    expect(c.presence['@mina:matrix.org']!.label, 'Online');
+    await c.fetchPresence(['@jon:matrix.org']);
+    expect(c.presence['@jon:matrix.org']!.label, 'brb');
+    await c.fetchPresence(['@jon:matrix.org']); // TTL: no refetch
+    expect(fetches, 1);
+  });
+
+  test(
+      'spoiler media: stable + unstable keys, reason, preview '
+      'does not leak', () {
+    final stable = MxEvent.fromJson(ev(r'$s1', '@mina:matrix.org', 1000, {
+      'msgtype': 'm.image',
+      'body': 'ending.png',
+      'filename': 'ending.png',
+      'url': 'mxc://matrix.org/x',
+      'm.spoiler': true,
+      'm.spoiler.reason': 'finale',
+    }));
+    expect(stable.isSpoiler, isTrue);
+    expect(stable.spoilerReason, 'finale');
+    expect(stable.previewText, 'Spoiler photo');
+    final unstable = MxEvent.fromJson(ev(r'$s2', '@mina:matrix.org', 1000, {
+      'msgtype': 'm.video',
+      'body': 'clip.mp4',
+      'url': 'mxc://matrix.org/y',
+      'page.codeberg.everypizza.msc4193.spoiler': true,
+      'page.codeberg.everypizza.msc4193.spoiler.reason': 'jump scare',
+    }));
+    expect(unstable.isSpoiler, isTrue);
+    expect(unstable.spoilerReason, 'jump scare');
+    expect(unstable.previewText, 'Spoiler video');
+    final plain = MxEvent.fromJson(ev(r'$s3', '@mina:matrix.org', 1000, {
+      'msgtype': 'm.image',
+      'body': 'cat.png',
+      'url': 'mxc://matrix.org/z',
+    }));
+    expect(plain.isSpoiler, isFalse);
+  });
+
+  test(
+      'link previews: authenticated preview_url, legacy '
+      'fallback, cache, empty = no card, url extraction', () async {
+    final seen = <String>[];
+    final c = clientWith((method, uri, {json, form, auth = true}) async {
+      seen.add(uri.toString());
+      if (uri.path.contains('/client/v1/media/preview_url')) {
+        throw Exception('HTTP 404: unknown');
+      }
+      return {
+        'og:title': 'Example Title',
+        'og:description': 'An example page',
+        'og:site_name': 'Example',
+        'og:image': 'mxc://matrix.org/og',
+        'og:image:width': 1200,
+      };
+    });
+    final p = await c.fetchLinkPreview('https://example.com/a?b=1', ts: 1234);
+    expect(seen.length, 2);
+    expect(seen.first, contains('/_matrix/client/v1/media/preview_url'));
+    expect(seen.last, contains('/_matrix/media/v3/preview_url'));
+    expect(seen.last, contains('ts=1234'));
+    expect(p!.title, 'Example Title');
+    expect(p.imageMxc, 'mxc://matrix.org/og');
+    await c.fetchLinkPreview('https://example.com/a?b=1', ts: 1234);
+    expect(seen.length, 2); // cached
+
+    final empty = clientWith(
+        (method, uri, {json, form, auth = true}) async => <String, dynamic>{});
+    expect(await empty.fetchLinkPreview('https://example.com/'), isNull);
+
+    final msg = MxEvent.fromJson(ev(r'$u', '@mina:matrix.org', 1000, {
+      'msgtype': 'm.text',
+      'body': 'see https://example.com/a, and (https://example.com/b). '
+          'again https://example.com/a',
+    }));
+    expect(msg.urls, ['https://example.com/a', 'https://example.com/b']);
   });
 }

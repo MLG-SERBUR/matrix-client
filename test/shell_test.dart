@@ -1105,19 +1105,20 @@ void main() {
     expect(find.textContaining('Login failed: Enter your username'),
         findsOneWidget);
   });
-  testWidgets('pins panel: preview, context jump+highlight, back-nav, '
+  testWidgets(
+      'pins panel: preview, context jump+highlight, back-nav, '
       'empty state, sending disabled', (t) async {
     t.view.physicalSize = const Size(1400, 900);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.reset);
     final seen = <String>[];
     Map<String, dynamic> ev(String id, int ts, String body) => {
-      'event_id': id,
-      'type': 'm.room.message',
-      'sender': '@mina:matrix.org',
-      'origin_server_ts': ts,
-      'content': {'msgtype': 'm.text', 'body': body},
-    };
+          'event_id': id,
+          'type': 'm.room.message',
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': ts,
+          'content': {'msgtype': 'm.text', 'body': body},
+        };
     final c = MatrixClient(
       request: (method, uri, {json, form, auth = true}) async {
         seen.add('$method $uri');
@@ -1235,4 +1236,359 @@ void main() {
     expect(find.text('No pinned messages in this room'), findsNothing);
   });
 
+  testWidgets(
+      'threads list/open, poll card, sticker+emoji, receipts, '
+      'presence, spoiler, link preview', (t) async {
+    t.view.physicalSize = const Size(1400, 1700);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=');
+    final seen = <String>[];
+    final c = MatrixClient(
+      mediaRequest: (uri, {required auth}) async => png,
+      request: (method, uri, {json, form, auth = true}) async {
+        seen.add(uri.toString());
+        if (uri.path.endsWith('/threads')) {
+          return {'chunk': <dynamic>[]};
+        }
+        if (uri.path.contains('/relations/')) {
+          return {
+            'chunk': [
+              {
+                'event_id': r'$tr2',
+                'type': 'm.room.message',
+                'sender': '@jon:matrix.org',
+                'origin_server_ts': 2500,
+                'content': {
+                  'msgtype': 'm.text',
+                  'body': 'fetched thread reply',
+                  'm.relates_to': {
+                    'rel_type': 'm.thread',
+                    'event_id': r'$root'
+                  },
+                },
+              },
+            ]
+          };
+        }
+        if (uri.path.contains('preview_url')) {
+          return {
+            'og:title': 'Example Title',
+            'og:description': 'An example page',
+            'og:site_name': 'Example',
+            'og:image': 'mxc://matrix.org/og',
+          };
+        }
+        throw Exception('unexpected $uri');
+      },
+    )..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    Map<String, dynamic> ev(
+            String id, String sender, int ts, Map<String, dynamic> content,
+            {String type = 'm.room.message'}) =>
+        {
+          'event_id': id,
+          'type': type,
+          'sender': sender,
+          'origin_server_ts': ts,
+          'content': content,
+        };
+    c.applySync({
+      'presence': {
+        'events': [
+          {
+            'type': 'm.presence',
+            'sender': '@mina:matrix.org',
+            'content': {'user_id': '@mina:matrix.org', 'presence': 'online'},
+          },
+        ],
+      },
+      'extensions': {
+        'receipts': {
+          'rooms': {
+            '!a:matrix.org': {
+              '@jon:matrix.org': {
+                'm.read': {'event_id': r'$root'}
+              },
+            },
+          },
+        },
+      },
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'required_state': [
+            {
+              'type': 'im.ponies.room_emotes',
+              'state_key': 'pack1',
+              'sender': '@mina:matrix.org',
+              'content': {
+                'images': {
+                  'cat': {'url': 'mxc://matrix.org/cat'}
+                },
+              },
+            },
+            {
+              'type': 'm.room.member',
+              'state_key': '@mina:matrix.org',
+              'sender': '@mina:matrix.org',
+              'content': {'membership': 'join', 'displayname': 'Mina'},
+            },
+            {
+              'type': 'm.room.member',
+              'state_key': '@jon:matrix.org',
+              'sender': '@jon:matrix.org',
+              'content': {'membership': 'join', 'displayname': 'Jon'},
+            },
+          ],
+          'timeline': [
+            ev(r'$root', '@mina:matrix.org', 1000,
+                {'msgtype': 'm.text', 'body': 'thread root here'}),
+            ev(r'$tr1', '@jon:matrix.org', 2000, {
+              'msgtype': 'm.text',
+              'body': 'loaded thread reply',
+              'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root'},
+            }),
+            ev(
+                r'$poll',
+                '@mina:matrix.org',
+                3000,
+                {
+                  'm.poll': {
+                    'question': {
+                      'm.text': [
+                        {'body': 'Best pet?'}
+                      ]
+                    },
+                    'kind': 'm.disclosed',
+                    'answers': [
+                      {
+                        'm.id': 'cats',
+                        'm.text': [
+                          {'body': 'Cats'}
+                        ]
+                      },
+                      {
+                        'm.id': 'dogs',
+                        'm.text': [
+                          {'body': 'Dogs'}
+                        ]
+                      },
+                    ],
+                  },
+                },
+                type: 'm.poll.start'),
+            ev(
+                r'$vote',
+                '@jon:matrix.org',
+                3500,
+                {
+                  'm.selections': ['cats'],
+                  'm.relates_to': {
+                    'rel_type': 'm.reference',
+                    'event_id': r'$poll'
+                  },
+                },
+                type: 'm.poll.response'),
+            ev(r'$emoji', '@mina:matrix.org', 4000, {
+              'msgtype': 'm.text',
+              'body': 'hi :cat:',
+              'format': 'org.matrix.custom.html',
+              'formatted_body':
+                  'hi <img data-mx-emoticon src="mxc://matrix.org/cat" '
+                      'alt=":cat:" title=":cat:" height="32">',
+            }),
+            ev(
+                r'$react',
+                '@jon:matrix.org',
+                4500,
+                {
+                  'm.relates_to': {
+                    'rel_type': 'm.annotation',
+                    'event_id': r'$emoji',
+                    'key': 'mxc://matrix.org/cat',
+                  },
+                },
+                type: 'm.reaction'),
+            ev(
+                r'$sticker',
+                '@jon:matrix.org',
+                5000,
+                {
+                  'body': 'a big cat',
+                  'url': 'mxc://matrix.org/bigcat',
+                  'info': {'w': 256, 'h': 256},
+                },
+                type: 'm.sticker'),
+            ev(r'$spoiler', '@mina:matrix.org', 6000, {
+              'msgtype': 'm.image',
+              'body': 'ending.png',
+              'filename': 'ending.png',
+              'url': 'mxc://matrix.org/ending',
+              'info': {'w': 800, 'h': 600},
+              'm.spoiler': true,
+              'm.spoiler.reason': 'finale',
+            }),
+            ev(r'$link', '@jon:matrix.org', 7000, {
+              'msgtype': 'm.text',
+              'body': 'read https://example.com/a please',
+            }),
+          ],
+        },
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 100));
+
+    // Thread reply hidden from main timeline; chip on the root.
+    expect(find.text('thread root here'), findsOneWidget);
+    expect(find.text('loaded thread reply'), findsNothing);
+    expect(find.byKey(const ValueKey(r'thread-chip-$root')), findsOneWidget);
+    expect(find.textContaining('1 reply'), findsOneWidget);
+    // Read receipt stack on the root (Jon), presence dot (Mina).
+    expect(find.byTooltip('Read by Jon'), findsOneWidget);
+    expect(find.byKey(const ValueKey('presence-online')), findsWidgets);
+    // Poll renders results read-only; vote event is not a row.
+    expect(find.text('Best pet?'), findsOneWidget);
+    expect(find.text('Cats'), findsOneWidget);
+    expect(find.textContaining('1 · 100%'), findsOneWidget);
+    expect(find.text('Voting disabled — sending is off'), findsOneWidget);
+    // Custom emoji inline + mxc reaction + sticker image.
+    expect(find.byTooltip(':cat:'), findsWidgets);
+    expect(find.byTooltip('Custom emoji reaction'), findsOneWidget);
+    // Spoiler covered, reason shown, filename/caption hidden.
+    expect(find.text('Spoiler — tap to reveal'), findsOneWidget);
+    expect(find.text('finale'), findsOneWidget);
+    expect(find.text('ending.png'), findsNothing);
+    // Link preview card from preview_url.
+    expect(find.text('Example Title'), findsOneWidget);
+    expect(find.text('An example page'), findsOneWidget);
+    expect(seen.any((u) => u.contains('/client/v1/media/preview_url')), isTrue);
+
+    // Reveal spoiler, then hide it again.
+    await t
+        .ensureVisible(find.byKey(const ValueKey(r'spoiler-reveal-$spoiler')));
+    await t.tap(find.byKey(const ValueKey(r'spoiler-reveal-$spoiler')));
+    await t.pump();
+    expect(
+        find.byKey(const ValueKey(r'spoiler-hide-$spoiler')), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey(r'spoiler-hide-$spoiler')));
+    await t.pump();
+    expect(find.text('Spoiler — tap to reveal'), findsOneWidget);
+
+    // Threads panel: list, open thread, fetched reply merges.
+    await t.tap(find.byKey(const ValueKey('threads-button')));
+    await t.pumpAndSettle();
+    expect(find.text('Threads — General'), findsOneWidget);
+    expect(find.textContaining('Mina: thread root here'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey(r'thread-$root')));
+    await t.pumpAndSettle();
+    expect(find.text('loaded thread reply'), findsOneWidget);
+    expect(find.text('fetched thread reply'), findsOneWidget);
+    expect(seen.any((u) => u.contains('/relations/')), isTrue);
+    // Thread composer disabled too.
+    final composer = t.widget<TextField>(find.byType(TextField).last);
+    expect(composer.enabled, isFalse);
+    await t.tap(find.byTooltip('Close threads'));
+    await t.pumpAndSettle();
+  });
+
+  testWidgets('media gallery grid, spoiler cell, tap jumps to message',
+      (t) async {
+    t.view.physicalSize = const Size(1400, 1000);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=');
+    final c = MatrixClient(mediaRequest: (uri, {required auth}) async => png)
+      ..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    Map<String, dynamic> ev(String id, int ts, Map<String, dynamic> content,
+            {String type = 'm.room.message'}) =>
+        {
+          'event_id': id,
+          'type': type,
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': ts,
+          'content': content,
+        };
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            ev(r'$img', 1000, {
+              'msgtype': 'm.image',
+              'body': 'first photo',
+              'filename': 'a.png',
+              'url': 'mxc://matrix.org/a',
+              'info': {'w': 800, 'h': 600},
+            }),
+            ev(r'$vid', 2000, {
+              'msgtype': 'm.video',
+              'body': 'clip.mp4',
+              'url': 'mxc://matrix.org/v',
+              'info': {
+                'w': 640,
+                'h': 360,
+                'duration': 9000,
+                'thumbnail_url': 'mxc://matrix.org/poster',
+              },
+            }),
+            ev(r'$sp', 3000, {
+              'msgtype': 'm.image',
+              'body': 'secret.png',
+              'filename': 'secret.png',
+              'url': 'mxc://matrix.org/secret',
+              'info': {'w': 800, 'h': 600},
+              'm.spoiler': true,
+            }),
+            ev(
+                r'$st',
+                4000,
+                {
+                  'body': 'cat sticker',
+                  'url': 'mxc://matrix.org/st',
+                  'info': {'w': 256, 'h': 256},
+                },
+                type: 'm.sticker'),
+          ],
+        },
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('gallery-button')));
+    await t.pumpAndSettle();
+    expect(find.text('Media — General'), findsOneWidget);
+    expect(find.byKey(const ValueKey(r'gallery-$img')), findsOneWidget);
+    expect(find.byKey(const ValueKey(r'gallery-$vid')), findsOneWidget);
+    expect(find.byKey(const ValueKey(r'gallery-$st')), findsOneWidget);
+    expect(find.text('Sticker'), findsOneWidget);
+    // Spoiler cell covered; first tap reveals, second jumps.
+    expect(find.text('Spoiler'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey(r'gallery-$sp')));
+    await t.pump();
+    expect(find.text('Spoiler'), findsNothing);
+    expect(find.text('Media — General'), findsOneWidget);
+    // Jump to the photo: gallery closes, back chip offered.
+    await t.tap(find.byKey(const ValueKey(r'gallery-$img')));
+    await t.pumpAndSettle();
+    expect(find.text('Media — General'), findsNothing);
+    expect(find.text('first photo'), findsOneWidget);
+    expect(find.byKey(const ValueKey('pins-back')), findsOneWidget);
+  });
 }

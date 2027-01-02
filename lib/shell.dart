@@ -90,6 +90,9 @@ class _ShellPageState extends State<ShellPage> {
   List<(String, MxEvent)>? _searchHits;
   int _searchSeq = 0;
   Timer? _searchDebounce;
+  // Spoiler media revealed this session, by event id. Covered
+  // spoilers are not downloaded at all until revealed.
+  final _revealedSpoilers = <String>{};
 
   bool get _onlyHighlight => _inboxFilter == InboxFilter.highlights;
 
@@ -126,6 +129,7 @@ class _ShellPageState extends State<ShellPage> {
         _status = null;
       }
       setState(() {});
+      _refreshPresence();
       if (_pinnedBottom) {
         WidgetsBinding.instance
             .addPostFrameCallback((_) => _jumpBottom(animate: false));
@@ -161,6 +165,7 @@ class _ShellPageState extends State<ShellPage> {
       _highlightEventId = eventId;
     });
     c.selectedRoomId = roomId;
+    _refreshPresence();
     _highlightTimer?.cancel();
     if (eventId != null) {
       // Highlight is a landing marker, not a permanent tint.
@@ -412,6 +417,19 @@ class _ShellPageState extends State<ShellPage> {
       }
     }
     if (!mounted) return false;
+    final target = c.rooms[roomId]?.eventById(eventId);
+    if (target != null && target.isThreadReply) {
+      _select(roomId, eventId: target.threadRootId);
+      setState(() => _status =
+          'jumped to thread in ${c.rooms[roomId]?.displayName ?? roomId}');
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final room = c.rooms[roomId];
+        if (mounted && room != null) {
+          _openThreads(room, rootId: target.threadRootId);
+        }
+      });
+      return true;
+    }
     _select(roomId, eventId: eventId);
     setState(() => _status =
         'jumped to message in ${c.rooms[roomId]?.displayName ?? roomId}');
@@ -460,10 +478,85 @@ class _ShellPageState extends State<ShellPage> {
         _jumpBottom(animate: false);
       } else if (_timeline.hasClients) {
         _pinnedBottom = false;
-        _timeline.jumpTo(
-            back.offset.clamp(0, _timeline.position.maxScrollExtent));
+        _timeline
+            .jumpTo(back.offset.clamp(0, _timeline.position.maxScrollExtent));
       }
     });
+  }
+
+  /// Presence dots: senders in the open room + DM peers in the
+  /// room list. Client TTL-cache keeps this from hammering the
+  /// presence endpoint on every sync.
+  void _refreshPresence() {
+    if (!c.autoSync || c.session == null) return;
+    final room = _room;
+    c.fetchPresence([
+      if (room != null)
+        for (final e in room.events.reversed.take(80)) e.sender,
+      for (final r in _visibleRooms)
+        if (c.directPeer(r.id) != null) c.directPeer(r.id)!,
+      if (c.session!.userId.isNotEmpty) c.session!.userId,
+    ]);
+  }
+
+  /// Threads panel (read-only): thread list for the open room,
+  /// tap opens the thread timeline (root context + m.thread
+  /// relations). No reply composer — sending stays disabled.
+  void _openThreads(MxRoom room, {String? rootId}) {
+    final offset = _timeline.hasClients ? _timeline.position.pixels : 0.0;
+    final wasBottom = _pinnedBottom;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => FractionallySizedBox(
+        heightFactor: 0.85,
+        child: _ThreadsPanel(
+          client: c,
+          room: room,
+          stamp: _stamp,
+          initialRootId: rootId,
+          eventBuilder: (e) => _event(room, e,
+              inThread: true,
+              reactions: room.reactions[e.id] ?? const [],
+              replyTarget:
+                  e.replyToId == null ? null : room.eventById(e.replyToId!)),
+          onJump: (eventId) async {
+            Navigator.of(sheetContext).pop();
+            if (await _jumpTo(room.id, eventId) && mounted) {
+              setState(() => _pinReturn =
+                  (roomId: room.id, offset: offset, wasBottom: wasBottom));
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  /// Media gallery for the open room: grid of loaded
+  /// images/videos/stickers, tap jumps to the message.
+  void _openGallery(MxRoom room) {
+    final offset = _timeline.hasClients ? _timeline.position.pixels : 0.0;
+    final wasBottom = _pinnedBottom;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => FractionallySizedBox(
+        heightFactor: 0.85,
+        child: _GalleryPanel(
+          client: c,
+          room: room,
+          onJump: (eventId) async {
+            Navigator.of(sheetContext).pop();
+            if (await _jumpTo(room.id, eventId) && mounted) {
+              setState(() => _pinReturn =
+                  (roomId: room.id, offset: offset, wasBottom: wasBottom));
+            }
+          },
+        ),
+      ),
+    );
   }
 
   Future<void> _openNotification(MxNotification n) =>
@@ -476,7 +569,7 @@ class _ShellPageState extends State<ShellPage> {
     // and system events don't count.
     final messages = [
       for (final e in room.events)
-        if (e.type == 'm.room.message' || e.type == 'm.room.encrypted') e,
+        if (e.isMessageLike && !e.isThreadReply) e,
     ];
     if (messages.isEmpty) {
       setState(() => _status = 'unread marker not in loaded timeline');
@@ -680,7 +773,13 @@ class _ShellPageState extends State<ShellPage> {
       );
 
   Widget _avatar(MxRoom r, {double radius = 22}) => _MxAvatar(
-      client: c, name: r.displayName, mxc: r.avatarMxc, radius: radius);
+      client: c,
+      name: r.displayName,
+      mxc: r.avatarMxc,
+      radius: radius,
+      // DM rooms carry the peer's presence dot.
+      presence:
+          c.directPeer(r.id) == null ? null : c.presence[c.directPeer(r.id)]);
 
   Widget _roomList() {
     final space = _space;
@@ -909,8 +1008,9 @@ class _ShellPageState extends State<ShellPage> {
       else
         for (final r in _visibleRooms)
           for (final e in r.events)
-            if (e.type == 'm.room.message' &&
-                e.displayBody.toLowerCase().contains(q))
+            if (e.isMessageLike &&
+                (e.displayBody.toLowerCase().contains(q) ||
+                    e.previewText.toLowerCase().contains(q)))
               (r.id, e),
     ].take(100).toList();
     if (roomHits.isEmpty && hits.isEmpty) {
@@ -963,11 +1063,25 @@ class _ShellPageState extends State<ShellPage> {
             style: const TextStyle(color: Colors.grey)),
       ));
     }
-    // Unread divider target: first unread message (reactions and
-    // system events don't count), via read receipt when known.
+    // Unread divider target: first unread message (reactions,
+    // system events and thread replies don't count), via read
+    // receipt when known.
     final messages = [
       for (final e in room.events)
-        if (e.type == 'm.room.message' || e.type == 'm.room.encrypted') e,
+        if (e.isMessageLike && !e.isThreadReply) e,
+    ];
+    // Main timeline rows: thread replies live in the thread
+    // view, poll votes/ends aggregate into the poll card,
+    // reactions aggregate under their target, hidden system
+    // events get no row (and no stray date divider).
+    final visible = [
+      for (final e in room.events)
+        if (!e.isReaction &&
+            !e.isPollResponse &&
+            !e.isPollEnd &&
+            !e.isThreadReply &&
+            (e.isMessageLike || e.systemLabel != null))
+          e,
     ];
     String? unreadId;
     if (room.notificationCount > 0 && messages.isNotEmpty) {
@@ -982,12 +1096,14 @@ class _ShellPageState extends State<ShellPage> {
     }
     final reactions = room.reactions;
     final byId = {for (final e in room.events) e.id: e};
+    final threadsByRoot = {for (final t in room.threads) t.rootId: t};
+    final receipts = room.receiptsByEvent(c.session?.userId ?? '');
     // Group consecutive messages from the same sender within
     // 5 minutes (no reply, same day): header/avatar once.
     final grouped = <String, bool>{};
     MxEvent? prevMessage;
-    for (final e in room.events) {
-      if (e.type != 'm.room.message' && e.type != 'm.room.encrypted') {
+    for (final e in visible) {
+      if (!e.isMessageLike) {
         prevMessage = null;
         continue;
       }
@@ -1001,11 +1117,15 @@ class _ShellPageState extends State<ShellPage> {
       prevMessage = e;
     }
     final narrow = MediaQuery.sizeOf(context).width <= 760;
+    final dmPeer = c.directPeer(room.id);
+    final dmPresence = dmPeer == null ? null : c.presence[dmPeer];
     final subtitle = room.encrypted
         ? '🔒 Encrypted'
-        : ((room.topic?.isNotEmpty ?? false)
-            ? room.topic!
-            : (room.alias ?? ''));
+        : dmPresence != null
+            ? dmPresence.label
+            : ((room.topic?.isNotEmpty ?? false)
+                ? room.topic!
+                : (room.alias ?? ''));
     return Column(children: [
       AppBar(
         toolbarHeight: 64,
@@ -1033,6 +1153,18 @@ class _ShellPageState extends State<ShellPage> {
           ),
         ]),
         actions: [
+          IconButton(
+            key: const ValueKey('threads-button'),
+            icon: const Icon(Icons.forum_outlined),
+            tooltip: 'Threads',
+            onPressed: () => _openThreads(room),
+          ),
+          IconButton(
+            key: const ValueKey('gallery-button'),
+            icon: const Icon(Icons.photo_library_outlined),
+            tooltip: 'Media gallery',
+            onPressed: () => _openGallery(room),
+          ),
           IconButton(
             key: const ValueKey('pins-button'),
             icon: room.pinnedEventIds.isEmpty
@@ -1097,7 +1229,7 @@ class _ShellPageState extends State<ShellPage> {
                 controller: _timeline,
                 key: ValueKey('timeline-${room.id}'),
                 padding: const EdgeInsets.all(16),
-                itemCount: room.events.length + 1,
+                itemCount: visible.length + 1,
                 itemBuilder: (_, i) {
                   if (i == 0) {
                     if (room.events.isEmpty) {
@@ -1133,8 +1265,8 @@ class _ShellPageState extends State<ShellPage> {
                       ),
                     );
                   }
-                  final e = room.events[i - 1];
-                  final prev = i >= 2 ? room.events[i - 2] : null;
+                  final e = visible[i - 1];
+                  final prev = i >= 2 ? visible[i - 2] : null;
                   final newDay =
                       prev == null || _dateLabel(prev.ts) != _dateLabel(e.ts);
                   return Column(
@@ -1174,6 +1306,8 @@ class _ShellPageState extends State<ShellPage> {
                           child: _event(room, e,
                               grouped: grouped[e.id] ?? false,
                               reactions: reactions[e.id] ?? const [],
+                              thread: threadsByRoot[e.id],
+                              receiptUsers: receipts[e.id] ?? const [],
                               replyTarget: e.replyToId == null
                                   ? null
                                   : byId[e.replyToId]),
@@ -1240,9 +1374,15 @@ class _ShellPageState extends State<ShellPage> {
   Widget _event(MxRoom room, MxEvent e,
       {bool grouped = false,
       List<(String, int)> reactions = const [],
-      MxEvent? replyTarget}) {
-    // Reactions aggregate under their target, never as own rows.
-    if (e.isReaction) return const SizedBox.shrink();
+      MxEvent? replyTarget,
+      MxThread? thread,
+      List<String> receiptUsers = const [],
+      bool inThread = false}) {
+    // Reactions / poll votes aggregate under their target,
+    // never as own rows.
+    if (e.isReaction || e.isPollResponse || e.isPollEnd) {
+      return const SizedBox.shrink();
+    }
     if (e.isSystemEvent) {
       final label = e.systemLabel;
       if (label == null) return const SizedBox.shrink();
@@ -1274,6 +1414,30 @@ class _ShellPageState extends State<ShellPage> {
             : e.msgtype == 'm.emote'
                 ? '* $displayName ${e.displayBody}'
                 : e.displayBody;
+    // Custom emoticons: my pack, then room packs, then the
+    // message's own formatted_body img tags win.
+    final emoticons = {...c.userEmoticons, ...room.emoticons, ...e.emoticons};
+    final spoilerCovered = e.isSpoiler && !_revealedSpoilers.contains(e.id);
+    // Link previews: text/caption URLs only, never in encrypted
+    // rooms (the homeserver would see the URL) or where the room
+    // disabled them (org.matrix.room.preview_urls).
+    final previewUrls = (!e.redacted &&
+            !room.encrypted &&
+            !room.previewUrlsDisabled &&
+            !e.isPollStart &&
+            !e.isSticker)
+        ? MxEvent.urlsIn(e.isMedia ? (caption ?? '') : body).take(2).toList()
+        : const <String>[];
+    Widget media(Widget child) => e.isSpoiler
+        ? _SpoilerMedia(
+            key: ValueKey('spoiler-${e.id}'),
+            event: e,
+            revealed: !spoilerCovered,
+            onReveal: () => setState(() => _revealedSpoilers.add(e.id)),
+            onHide: () => setState(() => _revealedSpoilers.remove(e.id)),
+            child: child,
+          )
+        : child;
     return Padding(
       padding: EdgeInsets.symmetric(vertical: grouped ? 1 : 7),
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -1284,7 +1448,8 @@ class _ShellPageState extends State<ShellPage> {
               client: c,
               name: displayName,
               mxc: room.memberAvatars[e.sender],
-              radius: 18),
+              radius: 18,
+              presence: c.presence[e.sender]),
         const SizedBox(width: 10),
         Expanded(
           child:
@@ -1292,32 +1457,49 @@ class _ShellPageState extends State<ShellPage> {
             if (!grouped)
               Text('$displayName  $hhmm',
                   style: const TextStyle(fontWeight: FontWeight.w700)),
-            if (e.replyToId != null) _replyQuote(room, e, replyTarget),
+            if (e.replyToId != null && !inThread)
+              _replyQuote(room, e, replyTarget),
+            if (!e.redacted && e.isPollStart)
+              _PollCard(client: c, room: room, event: e),
             if (!e.redacted &&
-                (e.msgtype == 'm.image' || e.msgtype == 'm.sticker') &&
+                (e.msgtype == 'm.image' || e.isSticker) &&
                 e.mxc != null)
-              _MxImage(client: c, mxc: e.mxc!, event: e),
+              media(_MxImage(
+                  client: c,
+                  mxc: e.mxc!,
+                  event: e,
+                  // Stickers render at sticker size, transparent,
+                  // body is the alt text.
+                  displaySize: e.isSticker ? e.stickerDisplaySize : null,
+                  semanticsLabel: e.isSticker ? e.body : null)),
             if (!e.redacted && e.msgtype == 'm.video' && e.mxc != null)
-              _MxVideo(client: c, event: e),
+              media(_MxVideo(client: c, event: e)),
             if (!e.redacted && e.msgtype == 'm.file')
-              _fileTile(Icons.attach_file, e),
+              media(_fileTile(Icons.attach_file, e)),
             if (!e.redacted && e.msgtype == 'm.audio')
               _fileTile(Icons.audiotrack, e),
             if (!e.redacted &&
                 e.isMedia &&
-                e.msgtype != 'm.sticker' &&
-                caption != null)
+                !e.isSticker &&
+                caption != null &&
+                !spoilerCovered)
               Padding(
                   padding: const EdgeInsets.only(top: 4),
-                  child: _LinkifiedText(caption)),
-            if ((e.redacted || !e.isMedia) && body.isNotEmpty)
+                  child:
+                      _LinkifiedText(caption, client: c, emoticons: emoticons)),
+            if ((e.redacted || (!e.isMedia && !e.isPollStart)) &&
+                body.isNotEmpty)
               _LinkifiedText(body,
+                  client: c,
+                  emoticons: emoticons,
                   style: e.redacted
                       ? const TextStyle(
                           color: Colors.grey, fontStyle: FontStyle.italic)
                       : e.msgtype == 'm.notice'
                           ? const TextStyle(color: Colors.grey)
                           : null),
+            for (final url in previewUrls)
+              _LinkPreviewCard(client: c, url: url, ts: e.ts),
             if (e.edited && !e.redacted)
               const Text('(edited)',
                   style: TextStyle(color: Colors.grey, fontSize: 11)),
@@ -1326,17 +1508,85 @@ class _ShellPageState extends State<ShellPage> {
                 padding: const EdgeInsets.only(top: 4),
                 child: Wrap(spacing: 6, runSpacing: 4, children: [
                   for (final (key, count) in reactions)
-                    Chip(
-                      label: Text('$key $count',
-                          style: const TextStyle(fontSize: 12)),
-                      visualDensity: VisualDensity.compact,
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
+                    _reactionChip(room, key, count, emoticons),
                 ]),
               ),
+            if (!inThread && thread != null && thread.count > 0)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: ActionChip(
+                  key: ValueKey('thread-chip-${e.id}'),
+                  avatar: const Icon(Icons.forum_outlined, size: 16),
+                  label: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: Text(
+                      '${thread.count} ${thread.count == 1 ? 'reply' : 'replies'}'
+                      '${thread.latest == null ? '' : ' · ${room.memberNames[thread.latest!.sender] ?? (thread.latest!.sender.startsWith('@') ? thread.latest!.sender.substring(1).split(':').first : thread.latest!.sender)}: ${thread.latest!.previewText}'}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  onPressed: () => _openThreads(room, rootId: e.id),
+                ),
+              ),
+            if (receiptUsers.isNotEmpty) _receiptStack(room, receiptUsers),
           ]),
         ),
       ]),
+    );
+  }
+
+  /// Reaction chip: unicode key as text, custom emoji key
+  /// (mxc:// or :shortcode: from a pack) as its image.
+  Widget _reactionChip(
+      MxRoom room, String key, int count, Map<String, String> emoticons) {
+    final mxc =
+        key.startsWith('mxc://') ? key : emoticons[key.replaceAll(':', '')];
+    return Tooltip(
+      message: key.startsWith('mxc://') ? 'Custom emoji reaction' : key,
+      child: Chip(
+        label: mxc == null
+            ? Text('$key $count', style: const TextStyle(fontSize: 12))
+            : Row(mainAxisSize: MainAxisSize.min, children: [
+                _MxInlineEmoticon(client: c, mxc: mxc, fallback: key, size: 18),
+                const SizedBox(width: 4),
+                Text('$count', style: const TextStyle(fontSize: 12)),
+              ]),
+        visualDensity: VisualDensity.compact,
+        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+    );
+  }
+
+  /// Read receipts: overlapping avatar stack at the message's
+  /// bottom right, names in the tooltip.
+  Widget _receiptStack(MxRoom room, List<String> users) {
+    String nameOf(String id) =>
+        room.memberNames[id] ??
+        (id.startsWith('@') ? id.substring(1).split(':').first : id);
+    final shown = users.take(5).toList();
+    return Align(
+      alignment: Alignment.centerRight,
+      child: Tooltip(
+        message: 'Read by ${users.map(nameOf).join(', ')}',
+        child: Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            for (var i = 0; i < shown.length; i++)
+              Transform.translate(
+                offset: Offset(i == 0 ? 0 : -6.0 * i, 0),
+                child: _MxAvatar(
+                    client: c,
+                    name: nameOf(shown[i]),
+                    mxc: room.memberAvatars[shown[i]],
+                    radius: 9),
+              ),
+            if (users.length > shown.length)
+              Text('+${users.length - shown.length}',
+                  style: const TextStyle(color: Colors.grey, fontSize: 11)),
+          ]),
+        ),
+      ),
     );
   }
 
@@ -1661,7 +1911,11 @@ class _ShellPageState extends State<ShellPage> {
                       style: const TextStyle(
                           color: Colors.white, fontWeight: FontWeight.bold))),
               title: Text(c.session?.userId ?? ''),
-              subtitle: Text(c.session?.baseUrl ?? '')),
+              subtitle: Text([
+                c.session?.baseUrl ?? '',
+                if (c.presence[c.session?.userId] != null)
+                  c.presence[c.session?.userId]!.label,
+              ].where((s) => s.isNotEmpty).join(' · '))),
           ListTile(
               leading: const Icon(Icons.cloud_outlined),
               title: const Text('Sliding sync'),
@@ -1686,6 +1940,468 @@ class _ShellPageState extends State<ShellPage> {
       );
 }
 
+/// Read-only threads panel: list of the room's threads (loaded
+/// first, then GET /threads), tap opens the thread timeline —
+/// root plus m.thread replies from /relations, root context
+/// fetched when the root was not loaded. No reply box.
+class _ThreadsPanel extends StatefulWidget {
+  const _ThreadsPanel(
+      {required this.client,
+      required this.room,
+      required this.stamp,
+      required this.eventBuilder,
+      required this.onJump,
+      this.initialRootId});
+  final MatrixClient client;
+  final MxRoom room;
+  final String Function(int ts) stamp;
+  final Widget Function(MxEvent e) eventBuilder;
+  final void Function(String eventId) onJump;
+  final String? initialRootId;
+  @override
+  State<_ThreadsPanel> createState() => _ThreadsPanelState();
+}
+
+class _ThreadsPanelState extends State<_ThreadsPanel> {
+  List<MxThread> _threads = [];
+  String? _error;
+  bool _loadingList = true;
+  String? _openRootId;
+  MxThread? _openThread;
+  bool _loadingThread = false;
+  String? _threadError;
+  String _query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _threads = widget.room.threads;
+    _loadList();
+    if (widget.initialRootId != null) {
+      _open(widget.initialRootId!);
+    }
+  }
+
+  Future<void> _loadList() async {
+    try {
+      final threads = await widget.client.fetchThreads(widget.room);
+      if (mounted) {
+        setState(() {
+          _threads = threads;
+          _loadingList = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _loadingList = false;
+          _error = "Couldn't load threads from server: $e "
+              '— showing threads from loaded messages.';
+          _threads = widget.room.threads;
+        });
+      }
+    }
+  }
+
+  Future<void> _open(String rootId) async {
+    setState(() {
+      _openRootId = rootId;
+      _openThread = widget.room.threadFor(rootId);
+      _loadingThread = true;
+      _threadError = null;
+    });
+    try {
+      final thread = await widget.client.fetchThread(widget.room, rootId);
+      if (mounted && _openRootId == rootId) {
+        setState(() {
+          _openThread = thread;
+          _loadingThread = false;
+          _threads = widget.room.threads;
+        });
+      }
+    } catch (e) {
+      if (mounted && _openRootId == rootId) {
+        setState(() {
+          _loadingThread = false;
+          _threadError = "Couldn't load this thread: $e "
+              '— showing loaded replies.';
+          _openThread = widget.room.threadFor(rootId);
+        });
+      }
+    }
+  }
+
+  String _nameOf(String userId) =>
+      widget.room.memberNames[userId] ??
+      (userId.startsWith('@') ? userId.substring(1).split(':').first : userId);
+
+  @override
+  Widget build(BuildContext context) {
+    final room = widget.room;
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 8, 8),
+        child: Row(children: [
+          if (_openRootId != null)
+            IconButton(
+              icon: const Icon(Icons.arrow_back),
+              tooltip: 'Back to threads',
+              onPressed: () => setState(() => _openRootId = null),
+            )
+          else
+            const Icon(Icons.forum_outlined, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+                _openRootId == null
+                    ? 'Threads — ${room.displayName}'
+                    : 'Thread',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+          ),
+          if (_openRootId != null)
+            IconButton(
+              icon: const Icon(Icons.open_in_new),
+              tooltip: 'Jump to thread root in timeline',
+              onPressed: () => widget.onJump(_openRootId!),
+            ),
+          IconButton(
+            icon: const Icon(Icons.close),
+            tooltip: 'Close threads',
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+        ]),
+      ),
+      if (_error != null && _openRootId == null) _panelBanner(_error!),
+      if (_threadError != null && _openRootId != null)
+        _panelBanner(_threadError!),
+      Expanded(child: _openRootId == null ? _list() : _threadView()),
+    ]);
+  }
+
+  Widget _panelBanner(String text) => Container(
+        margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFF5C2E2E),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Row(children: [
+          const Icon(Icons.cloud_off, color: Colors.orange, size: 18),
+          const SizedBox(width: 8),
+          Expanded(child: Text(text)),
+        ]),
+      );
+
+  Widget _list() {
+    final q = _query.trim().toLowerCase();
+    final threads = [
+      for (final t in _threads)
+        if (q.isEmpty ||
+            (t.root?.previewText.toLowerCase().contains(q) ?? false) ||
+            (t.latest?.previewText.toLowerCase().contains(q) ?? false))
+          t,
+    ];
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        child: TextField(
+          onChanged: (v) => setState(() => _query = v),
+          decoration: const InputDecoration(
+            hintText: 'Search threads',
+            prefixIcon: Icon(Icons.search),
+            filled: true,
+            border: OutlineInputBorder(
+                borderSide: BorderSide.none,
+                borderRadius: BorderRadius.all(Radius.circular(10))),
+          ),
+        ),
+      ),
+      Expanded(
+        child: threads.isEmpty
+            ? Center(
+                child: _loadingList
+                    ? const CircularProgressIndicator()
+                    : const Column(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(Icons.forum_outlined,
+                            size: 40, color: Colors.grey),
+                        SizedBox(height: 10),
+                        Text('No threads in this room'),
+                      ]),
+              )
+            : ListView.builder(
+                itemCount: threads.length,
+                itemBuilder: (_, i) {
+                  final t = threads[i];
+                  final root = t.root;
+                  return ListTile(
+                    key: ValueKey('thread-${t.rootId}'),
+                    leading: _MxAvatar(
+                        client: widget.client,
+                        name: root == null ? '?' : _nameOf(root.sender),
+                        mxc: root == null
+                            ? null
+                            : widget.room.memberAvatars[root.sender],
+                        radius: 18),
+                    title: Text(
+                        root == null
+                            ? 'Thread root not loaded'
+                            : '${_nameOf(root.sender)}: ${root.previewText}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis),
+                    subtitle: Text(
+                      [
+                        '${t.count} ${t.count == 1 ? 'reply' : 'replies'}',
+                        if (t.participated) 'you participated',
+                        if (t.latest != null)
+                          'latest: ${_nameOf(t.latest!.sender)}: '
+                              '${t.latest!.previewText}',
+                      ].join(' · '),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: t.latest == null
+                        ? null
+                        : Text(widget.stamp(t.latest!.ts),
+                            style: const TextStyle(
+                                color: Colors.grey, fontSize: 12)),
+                    onTap: () => _open(t.rootId),
+                  );
+                },
+              ),
+      ),
+    ]);
+  }
+
+  Widget _threadView() {
+    final thread = _openThread;
+    final root = thread?.root ?? widget.room.eventById(_openRootId!);
+    final replies = thread?.replies ?? const <MxEvent>[];
+    return Column(children: [
+      Expanded(
+        child: ListView(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          children: [
+            if (root != null) widget.eventBuilder(root),
+            if (root == null && !_loadingThread)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Text('Thread root could not be loaded',
+                    style: TextStyle(color: Colors.grey)),
+              ),
+            const Divider(),
+            if (_loadingThread)
+              const Padding(
+                padding: EdgeInsets.all(12),
+                child: Center(child: CircularProgressIndicator()),
+              ),
+            if (!_loadingThread && replies.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 16),
+                child: Text('No replies loaded',
+                    style: TextStyle(color: Colors.grey)),
+              ),
+            for (final reply in replies) widget.eventBuilder(reply),
+          ],
+        ),
+      ),
+      const Padding(
+        padding: EdgeInsets.all(10),
+        child: TextField(
+          enabled: false,
+          decoration: InputDecoration(
+            hintText: 'Sending disabled',
+            prefixIcon: Icon(Icons.lock),
+            filled: true,
+            border: OutlineInputBorder(
+                borderSide: BorderSide.none,
+                borderRadius: BorderRadius.all(Radius.circular(22))),
+          ),
+        ),
+      ),
+    ]);
+  }
+}
+
+/// Media gallery for one room: grid of loaded images, videos
+/// and stickers (newest first), tap jumps to the message in
+/// context. Spoiler media stays covered until tapped here too.
+/// Load older pulls more history into the grid.
+class _GalleryPanel extends StatefulWidget {
+  const _GalleryPanel(
+      {required this.client, required this.room, required this.onJump});
+  final MatrixClient client;
+  final MxRoom room;
+  final void Function(String eventId) onJump;
+  @override
+  State<_GalleryPanel> createState() => _GalleryPanelState();
+}
+
+class _GalleryPanelState extends State<_GalleryPanel> {
+  bool _loadingOlder = false;
+  String? _error;
+
+  Future<void> _loadOlder() async {
+    if (_loadingOlder) return;
+    setState(() {
+      _loadingOlder = true;
+      _error = null;
+    });
+    try {
+      await widget.client.loadOlder(widget.room);
+    } catch (e) {
+      _error = 'Load older failed: $e';
+    }
+    if (mounted) setState(() => _loadingOlder = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = widget.room.mediaItems;
+    final width = MediaQuery.sizeOf(context).width;
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 8, 8),
+        child: Row(children: [
+          const Icon(Icons.photo_library_outlined, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text('Media — ${widget.room.displayName}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+          ),
+          if (widget.room.prevBatch != null)
+            TextButton(
+              onPressed: _loadingOlder ? null : _loadOlder,
+              child: Text(_loadingOlder ? 'Loading…' : 'Load older'),
+            ),
+          IconButton(
+            icon: const Icon(Icons.close),
+            tooltip: 'Close media gallery',
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+        ]),
+      ),
+      if (_error != null)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: Text(_error!, style: const TextStyle(color: Colors.orange)),
+        ),
+      Expanded(
+        child: items.isEmpty
+            ? const Center(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(Icons.photo_library_outlined,
+                      size: 40, color: Colors.grey),
+                  SizedBox(height: 10),
+                  Text('No media in loaded messages'),
+                ]),
+              )
+            : GridView.builder(
+                padding: const EdgeInsets.all(12),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: width > 900
+                      ? 5
+                      : width > 560
+                          ? 4
+                          : 3,
+                  crossAxisSpacing: 8,
+                  mainAxisSpacing: 8,
+                ),
+                itemCount: items.length,
+                itemBuilder: (_, i) => _GalleryCell(
+                  client: widget.client,
+                  event: items[i],
+                  onJump: () => widget.onJump(items[i].id),
+                ),
+              ),
+      ),
+    ]);
+  }
+}
+
+class _GalleryCell extends StatefulWidget {
+  const _GalleryCell(
+      {required this.client, required this.event, required this.onJump});
+  final MatrixClient client;
+  final MxEvent event;
+  final VoidCallback onJump;
+  @override
+  State<_GalleryCell> createState() => _GalleryCellState();
+}
+
+class _GalleryCellState extends State<_GalleryCell> {
+  bool _revealed = false;
+  Future<Uint8List>? _bytes;
+
+  Future<Uint8List> _load() => _bytes ??= widget.client.fetchMedia(
+      widget.event.posterMxc ?? widget.event.mxc!,
+      width: 300,
+      height: 300);
+
+  @override
+  Widget build(BuildContext context) {
+    final e = widget.event;
+    final covered = e.isSpoiler && !_revealed;
+    return InkWell(
+      key: ValueKey('gallery-${e.id}'),
+      onTap: covered ? () => setState(() => _revealed = true) : widget.onJump,
+      borderRadius: BorderRadius.circular(10),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: ColoredBox(
+          color: const Color(0xFF241B30),
+          child: Stack(fit: StackFit.expand, children: [
+            if (covered)
+              const Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.visibility_off, color: Colors.grey),
+                    SizedBox(height: 4),
+                    Text('Spoiler',
+                        style: TextStyle(color: Colors.grey, fontSize: 12)),
+                  ])
+            else
+              FutureBuilder<Uint8List>(
+                future: _load(),
+                builder: (_, snap) => snap.hasData
+                    ? Image.memory(snap.data!,
+                        fit: e.isSticker ? BoxFit.contain : BoxFit.cover,
+                        cacheWidth: 300,
+                        semanticLabel: e.isSticker ? e.body : null,
+                        errorBuilder: (_, __, ___) => const Center(
+                            child:
+                                Icon(Icons.broken_image, color: Colors.grey)))
+                    : const Center(
+                        child: Icon(Icons.image_outlined, color: Colors.grey)),
+              ),
+            if (e.msgtype == 'm.video')
+              const Center(
+                child: CircleAvatar(
+                    radius: 18,
+                    backgroundColor: Colors.black54,
+                    child: Icon(Icons.play_arrow, size: 22)),
+              ),
+            if (e.isSticker)
+              const Positioned(
+                left: 6,
+                bottom: 6,
+                child: Chip(
+                  label: Text('Sticker', style: TextStyle(fontSize: 10)),
+                  visualDensity: VisualDensity.compact,
+                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
 
 /// Read-only pinned-messages panel for one room. Previews load via
 /// [MatrixClient.fetchPinnedEvents] (loaded timeline first, single
@@ -1733,8 +2449,8 @@ class _PinsPanelState extends State<_PinsPanel> {
             child: Text('Pinned messages — ${room.displayName}',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                    fontSize: 17, fontWeight: FontWeight.w700)),
+                style:
+                    const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
           ),
           IconButton(
             icon: const Icon(Icons.close),
@@ -1808,11 +2524,19 @@ class _PinsPanelState extends State<_PinsPanel> {
 /// square corners are not copied).
 class _MxAvatar extends StatefulWidget {
   const _MxAvatar(
-      {required this.client, required this.name, this.mxc, this.radius = 22});
+      {required this.client,
+      required this.name,
+      this.mxc,
+      this.radius = 22,
+      this.presence});
   final MatrixClient client;
   final String name;
   final String? mxc;
   final double radius;
+
+  /// m.presence dot (online green / away amber / offline grey);
+  /// null = unknown, no dot.
+  final MxPresence? presence;
   @override
   State<_MxAvatar> createState() => _MxAvatarState();
 }
@@ -1851,23 +2575,51 @@ class _MxAvatarState extends State<_MxAvatar> {
           style: const TextStyle(
               color: Colors.white, fontWeight: FontWeight.bold)),
     );
-    if (_bytes == null) return fallback;
-    return FutureBuilder<Uint8List>(
-      future: _bytes,
-      builder: (_, snap) {
-        if (!snap.hasData) return fallback;
-        return ClipOval(
-          child: Image.memory(
-            snap.data!,
-            width: diameter,
-            height: diameter,
-            fit: BoxFit.cover, // center-crop, never stretch
-            cacheWidth: 96,
-            cacheHeight: 96,
-            errorBuilder: (_, __, ___) => fallback,
+    final avatar = _bytes == null
+        ? fallback
+        : FutureBuilder<Uint8List>(
+            future: _bytes,
+            builder: (_, snap) {
+              if (!snap.hasData) return fallback;
+              return ClipOval(
+                child: Image.memory(
+                  snap.data!,
+                  width: diameter,
+                  height: diameter,
+                  fit: BoxFit.cover, // center-crop, never stretch
+                  cacheWidth: 96,
+                  cacheHeight: 96,
+                  errorBuilder: (_, __, ___) => fallback,
+                ),
+              );
+            },
+          );
+    final presence = widget.presence;
+    if (presence == null) return avatar;
+    final dot = presence.online
+        ? const Color(0xFF3BA55D)
+        : presence.status == 'unavailable'
+            ? const Color(0xFFFAA81A)
+            : Colors.grey;
+    return Tooltip(
+      message: presence.label,
+      child: Stack(clipBehavior: Clip.none, children: [
+        avatar,
+        Positioned(
+          right: -1,
+          bottom: -1,
+          child: Container(
+            key: ValueKey('presence-${presence.status}'),
+            width: widget.radius * 0.55,
+            height: widget.radius * 0.55,
+            decoration: BoxDecoration(
+              color: dot,
+              shape: BoxShape.circle,
+              border: Border.all(color: const Color(0xFF171021), width: 2),
+            ),
           ),
-        );
-      },
+        ),
+      ]),
     );
   }
 }
@@ -1877,11 +2629,13 @@ class _MxImage extends StatefulWidget {
       {required this.client,
       required this.mxc,
       required this.event,
-      this.displaySize});
+      this.displaySize,
+      this.semanticsLabel});
   final MatrixClient client;
   final String mxc;
   final MxEvent event;
   final (double, double)? displaySize;
+  final String? semanticsLabel;
   @override
   State<_MxImage> createState() => _MxImageState();
 }
@@ -1891,7 +2645,8 @@ class _MxImageState extends State<_MxImage> {
   @override
   void initState() {
     super.initState();
-    _bytes = widget.client.fetchMedia(widget.mxc);
+    _bytes = widget.client
+        .fetchMedia(widget.mxc, thumbnail: !widget.event.isSticker);
   }
 
   @override
@@ -1920,7 +2675,9 @@ class _MxImageState extends State<_MxImage> {
                               ),
                             )),
                     child: Image.memory(snap.data!,
-                        fit: BoxFit.contain, cacheWidth: 840),
+                        fit: BoxFit.contain,
+                        cacheWidth: 840,
+                        semanticLabel: widget.semanticsLabel),
                   );
                 }
                 if (snap.hasError) {
@@ -2084,11 +2841,17 @@ class _VideoDialogState extends State<_VideoDialog> {
       );
 }
 
-/// Selectable text with tappable http(s) links.
+/// Selectable text with tappable http(s) links and inline
+/// custom emoticons (:shortcode: from image packs / the
+/// message's formatted_body). A message of only emoticons
+/// renders them jumbo.
 class _LinkifiedText extends StatefulWidget {
-  const _LinkifiedText(this.text, {this.style});
+  const _LinkifiedText(this.text,
+      {this.style, this.client, this.emoticons = const {}});
   final String text;
   final TextStyle? style;
+  final MatrixClient? client;
+  final Map<String, String> emoticons;
   @override
   State<_LinkifiedText> createState() => _LinkifiedTextState();
 }
@@ -2110,17 +2873,41 @@ class _LinkifiedTextState extends State<_LinkifiedText> {
       r.dispose();
     }
     _recognizers.clear();
-    final spans = <TextSpan>[];
-    final pattern = RegExp(r'https?://[^\s<>"]+');
+    final text = widget.text;
+    final codes = RegExp(r':([A-Za-z0-9_\-+]+):')
+        .allMatches(text)
+        .where((m) => widget.emoticons.containsKey(m.group(1)))
+        .toList();
+    final jumbo = widget.client != null &&
+        codes.isNotEmpty &&
+        codes.length <= 3 &&
+        text.replaceAll(RegExp(r':[A-Za-z0-9_\-+]+:'), '').trim().isEmpty;
+    final spans = <InlineSpan>[];
+    final pattern = RegExp(r'https?://[^\s<>"]+|:([A-Za-z0-9_\-+]+):');
     var at = 0;
-    for (final match in pattern.allMatches(widget.text)) {
+    for (final match in pattern.allMatches(text)) {
+      final code = match.group(1);
+      if (code != null && !widget.emoticons.containsKey(code)) continue;
+      if (match.start > at) {
+        spans.add(TextSpan(text: text.substring(at, match.start)));
+      }
+      if (code != null) {
+        spans.add(WidgetSpan(
+          alignment: PlaceholderAlignment.middle,
+          child: _MxInlineEmoticon(
+            client: widget.client!,
+            mxc: widget.emoticons[code]!,
+            fallback: ':$code:',
+            size: jumbo ? 48 : 22,
+          ),
+        ));
+        at = match.end;
+        continue;
+      }
       var url = match.group(0)!;
       // Trailing sentence punctuation is not part of the link.
       while (url.isNotEmpty && '.,;:!?)'.contains(url[url.length - 1])) {
         url = url.substring(0, url.length - 1);
-      }
-      if (match.start > at) {
-        spans.add(TextSpan(text: widget.text.substring(at, match.start)));
       }
       final recognizer = TapGestureRecognizer()
         ..onTap = () =>
@@ -2134,9 +2921,348 @@ class _LinkifiedTextState extends State<_LinkifiedText> {
       ));
       at = match.start + url.length;
     }
-    if (at < widget.text.length) {
-      spans.add(TextSpan(text: widget.text.substring(at)));
+    if (at < text.length) {
+      spans.add(TextSpan(text: text.substring(at)));
     }
     return SelectableText.rich(TextSpan(children: spans), style: widget.style);
   }
+}
+
+/// One custom emoticon image inline in text / a reaction chip.
+/// Falls back to its :shortcode: text until loaded / on error.
+class _MxInlineEmoticon extends StatefulWidget {
+  const _MxInlineEmoticon(
+      {required this.client,
+      required this.mxc,
+      required this.fallback,
+      this.size = 22});
+  final MatrixClient client;
+  final String mxc;
+  final String fallback;
+  final double size;
+  @override
+  State<_MxInlineEmoticon> createState() => _MxInlineEmoticonState();
+}
+
+class _MxInlineEmoticonState extends State<_MxInlineEmoticon> {
+  late Future<Uint8List> _bytes;
+  @override
+  void initState() {
+    super.initState();
+    _bytes = widget.client.fetchMedia(widget.mxc, thumbnail: false);
+  }
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+        message: widget.fallback,
+        child: FutureBuilder<Uint8List>(
+          future: _bytes,
+          builder: (_, snap) => snap.hasData
+              ? Image.memory(snap.data!,
+                  width: widget.size,
+                  height: widget.size,
+                  fit: BoxFit.contain,
+                  cacheWidth: 96,
+                  semanticLabel: widget.fallback,
+                  errorBuilder: (_, __, ___) => Text(widget.fallback))
+              : Text(widget.fallback),
+        ),
+      );
+}
+
+/// Spoiler media cover (MSC4193): the media is not downloaded
+/// until revealed; the cover shows the reason. Reveal is
+/// per-message, this session only; hide re-covers it.
+class _SpoilerMedia extends StatelessWidget {
+  const _SpoilerMedia(
+      {super.key,
+      required this.event,
+      required this.revealed,
+      required this.onReveal,
+      required this.onHide,
+      required this.child});
+  final MxEvent event;
+  final bool revealed;
+  final VoidCallback onReveal, onHide;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    if (revealed) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        child,
+        TextButton.icon(
+          key: ValueKey('spoiler-hide-${event.id}'),
+          onPressed: onHide,
+          icon: const Icon(Icons.visibility_off, size: 16),
+          label: const Text('Hide spoiler'),
+        ),
+      ]);
+    }
+    final (w, h) = event.posterDisplaySize;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: InkWell(
+        key: ValueKey('spoiler-reveal-${event.id}'),
+        onTap: onReveal,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          width: w,
+          height: h < 120 ? 120 : h,
+          decoration: BoxDecoration(
+            color: const Color(0xFF241B30),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFF3D2C55)),
+          ),
+          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+            const Icon(Icons.visibility_off, size: 36, color: Colors.grey),
+            const SizedBox(height: 8),
+            const Text('Spoiler — tap to reveal',
+                style: TextStyle(fontWeight: FontWeight.w700)),
+            if (event.spoilerReason != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                child: Text(event.spoilerReason!,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.grey)),
+              ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// Read-only poll card (MSC3381): question, answer bars with
+/// counts when results are visible (disclosed or ended), my
+/// selections checked, voting disabled — sending is off, and
+/// voting is sending. Undisclosed open polls hide results.
+class _PollCard extends StatefulWidget {
+  const _PollCard(
+      {required this.client, required this.room, required this.event});
+  final MatrixClient client;
+  final MxRoom room;
+  final MxEvent event;
+  @override
+  State<_PollCard> createState() => _PollCardState();
+}
+
+class _PollCardState extends State<_PollCard> {
+  @override
+  void initState() {
+    super.initState();
+    // Votes may not be in the loaded timeline (old poll);
+    // relations merge into the room and the shell rebuilds.
+    if (widget.client.autoSync) {
+      widget.client.fetchPollRelations(widget.room, widget.event.id);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final result = widget.room
+        .tallyPoll(widget.event, widget.client.session?.userId ?? '');
+    if (result == null) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 6),
+        child: Text('📊 Poll (could not be read)',
+            style: TextStyle(color: Colors.grey)),
+      );
+    }
+    final poll = result.poll;
+    final maxVotes = result.votes.values.fold(0, (a, b) => a > b ? a : b);
+    return Container(
+      key: ValueKey('poll-${widget.event.id}'),
+      margin: const EdgeInsets.symmetric(vertical: 6),
+      padding: const EdgeInsets.all(14),
+      constraints: const BoxConstraints(maxWidth: 520),
+      decoration: BoxDecoration(
+        color: const Color(0xFF241B30),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF3D2C55)),
+      ),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          const Icon(Icons.poll_outlined, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+              child: Text(poll.question,
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w700))),
+        ]),
+        const SizedBox(height: 4),
+        Text(
+          [
+            result.ended ? 'Poll ended' : 'Poll open',
+            if (poll.maxSelections > 1) 'choose up to ${poll.maxSelections}',
+            if (result.resultsVisible)
+              '${result.voters} ${result.voters == 1 ? 'vote' : 'votes'}',
+          ].join(' · '),
+          style: const TextStyle(color: Colors.grey, fontSize: 12),
+        ),
+        const SizedBox(height: 10),
+        for (final (id, text) in poll.answers)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child:
+                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Icon(
+                    result.mySelections.contains(id)
+                        ? Icons.check_circle
+                        : Icons.radio_button_unchecked,
+                    size: 18,
+                    color: result.mySelections.contains(id)
+                        ? const Color(0xFF8E6CC8)
+                        : Colors.grey),
+                const SizedBox(width: 8),
+                Expanded(child: Text(text)),
+                if (result.resultsVisible)
+                  Text(
+                    '${result.votes[id] ?? 0}'
+                    '${result.totalVotes == 0 ? '' : ' · ${((result.votes[id] ?? 0) * 100 / result.totalVotes).round()}%'}',
+                    style: const TextStyle(color: Colors.grey),
+                  ),
+              ]),
+              if (result.resultsVisible) ...[
+                const SizedBox(height: 4),
+                LinearProgressIndicator(
+                  value: maxVotes == 0 ? 0 : (result.votes[id] ?? 0) / maxVotes,
+                  minHeight: 6,
+                  borderRadius: BorderRadius.circular(3),
+                  backgroundColor: const Color(0xFF171021),
+                  color: const Color(0xFF8E6CC8),
+                ),
+              ],
+            ]),
+          ),
+        if (!result.resultsVisible)
+          const Text('Results hidden until the poll ends',
+              style: TextStyle(color: Colors.grey, fontSize: 12)),
+        const SizedBox(height: 4),
+        const Row(children: [
+          Icon(Icons.lock, size: 14, color: Colors.grey),
+          SizedBox(width: 6),
+          Text('Voting disabled — sending is off',
+              style: TextStyle(color: Colors.grey, fontSize: 12)),
+        ]),
+      ]),
+    );
+  }
+}
+
+/// Link preview card from the homeserver preview_url API.
+/// Renders nothing while loading, on failure, or when the
+/// server has no preview for the URL.
+class _LinkPreviewCard extends StatefulWidget {
+  const _LinkPreviewCard(
+      {required this.client, required this.url, required this.ts});
+  final MatrixClient client;
+  final String url;
+  final int ts;
+  @override
+  State<_LinkPreviewCard> createState() => _LinkPreviewCardState();
+}
+
+class _LinkPreviewCardState extends State<_LinkPreviewCard> {
+  late Future<MxLinkPreview?> _preview;
+  @override
+  void initState() {
+    super.initState();
+    _preview = widget.client.fetchLinkPreview(widget.url, ts: widget.ts);
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<MxLinkPreview?>(
+        future: _preview,
+        builder: (_, snap) {
+          final p = snap.data;
+          if (p == null || p.isEmpty) return const SizedBox.shrink();
+          final host = Uri.tryParse(widget.url)?.host ?? widget.url;
+          return Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: InkWell(
+              key: ValueKey('link-preview-${widget.url}'),
+              onTap: () => launchUrl(Uri.parse(widget.url),
+                  mode: LaunchMode.externalApplication),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                constraints: const BoxConstraints(maxWidth: 520),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF241B30),
+                  borderRadius: BorderRadius.circular(12),
+                  border: const Border(
+                      left: BorderSide(color: Color(0xFF8E6CC8), width: 3)),
+                ),
+                child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(p.siteName ?? host,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Colors.grey, fontSize: 12)),
+                              if (p.title != null)
+                                Text(p.title!,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w700)),
+                              if (p.description != null)
+                                Text(p.description!,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(color: Colors.grey)),
+                            ]),
+                      ),
+                      if (p.imageMxc != null) ...[
+                        const SizedBox(width: 12),
+                        _PreviewImage(client: widget.client, mxc: p.imageMxc!),
+                      ],
+                    ]),
+              ),
+            ),
+          );
+        },
+      );
+}
+
+class _PreviewImage extends StatefulWidget {
+  const _PreviewImage({required this.client, required this.mxc});
+  final MatrixClient client;
+  final String mxc;
+  @override
+  State<_PreviewImage> createState() => _PreviewImageState();
+}
+
+class _PreviewImageState extends State<_PreviewImage> {
+  late Future<Uint8List> _bytes;
+  @override
+  void initState() {
+    super.initState();
+    _bytes = widget.client.fetchMedia(widget.mxc, width: 240, height: 240);
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<Uint8List>(
+        future: _bytes,
+        builder: (_, snap) => snap.hasData
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: Image.memory(snap.data!,
+                    width: 96,
+                    height: 96,
+                    fit: BoxFit.cover,
+                    cacheWidth: 192,
+                    errorBuilder: (_, __, ___) => const SizedBox.shrink()),
+              )
+            : const SizedBox.shrink(),
+      );
 }
