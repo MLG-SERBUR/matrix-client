@@ -7,7 +7,9 @@ Status: real read-only Matrix client. SSO/OIDC login (MAS,
 dynamic registration + PKCE; loopback redirect desktop/Windows,
 `elephano://callback` Android), simplified sliding sync
 (MSC4186) rooms/timeline/media thumbnails, inbox jump-to-message,
-jump-to-unread + scroll-to-bottom, search over loaded messages,
+pinned messages panel (read-only; click jumps + highlights,
+Back returns to the prior room/scroll), jump-to-unread +
+scroll-to-bottom, search over loaded messages,
 logout. Sending disabled as a testing precaution (no send
 endpoints called). Token storage: Windows Credential Locker;
 app-private file elsewhere. Media soak mode retained.

@@ -90,6 +90,9 @@ public sealed class MatrixRoom
     // m.room.create type lands.
     public bool IsSpaceRoom => IsSpace || Children.Count > 0;
     public List<MatrixEvent> Timeline = new();
+    // m.room.pinned_events state: event ids in pinned order
+    // (newest pin last, per spec append convention).
+    public List<string> PinnedEventIds = new();
     public string? ReadReceiptEventId;
     public string? PrevBatch;
     public long LastTs;
@@ -363,6 +366,7 @@ public sealed class MatrixClient
             new[] { "m.room.topic", "" }, new[] { "m.room.create", "" },
             new[] { "m.room.encryption", "" },
             new[] { "m.room.canonical_alias", "" },
+            new[] { "m.room.pinned_events", "" },
             new[] { "m.space.child", "*" },
             new[] { "m.room.member", "$LAZY" },
         };
@@ -492,6 +496,18 @@ public sealed class MatrixClient
                 room.Alias = Str("alias") ?? "";
                 if (string.IsNullOrEmpty(room.Name)) room.Name = room.Alias;
                 break;
+            case "m.room.pinned_events":
+                // Empty/missing pinned = all unpinned; clear, don't
+                // keep showing stale pins. Dedupe, keep pinned order.
+                room.PinnedEventIds = content.ValueKind == JsonValueKind.Object
+                    && content.TryGetProperty("pinned", out var pinned)
+                    && pinned.ValueKind == JsonValueKind.Array
+                    ? pinned.EnumerateArray()
+                        .Where(p => p.ValueKind == JsonValueKind.String)
+                        .Select(p => p.GetString()!)
+                        .Where(id => id.Length > 0).Distinct().ToList()
+                    : new List<string>();
+                break;
             case "m.room.member":
                 if (ev.TryGetProperty("state_key", out var mk)
                     && mk.GetString() is { Length: > 0 } userId)
@@ -529,6 +545,9 @@ public sealed class MatrixClient
         if (type == "m.room.message")
         {
             body = content.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
+            if (body.Length == 0 && ev.TryGetProperty("unsigned", out var un)
+                && un.TryGetProperty("redacted_because", out _))
+                body = "🗑 Message deleted";
             msgtype = content.TryGetProperty("msgtype", out var mt) ? mt.GetString() : null;
             if (content.TryGetProperty("url", out var u)) { mxc = u.GetString()!; mediaMxc = mxc; }
             // Videos/files: render info.thumbnail_url, not the media itself.
@@ -552,6 +571,11 @@ public sealed class MatrixClient
         }
         else if (type == "m.room.encrypted")
             body = "🔒 Encrypted message (decryption not yet supported)";
+        else if (ev.TryGetProperty("unsigned", out var unsigned)
+            && unsigned.TryGetProperty("redacted_because", out _))
+            // Redacted pin target: keep a placeholder row instead of
+            // dropping it, so the pins panel explains itself.
+            body = "🗑 Message deleted";
         else return null;
         return new MatrixEvent(ev.GetProperty("event_id").GetString()!,
             ev.GetProperty("sender").GetString()!, type, body, mxc,
@@ -678,10 +702,72 @@ public sealed class MatrixClient
             if (root.TryGetProperty(key, out var arr))
                 events.AddRange(arr.EnumerateArray().Select(ParseEvent)
                     .Where(e => e != null).Cast<MatrixEvent>());
-        if (root.TryGetProperty("event", out var ev) && ParseEvent(ev) is { } one)
+        if (root.TryGetProperty("event", out var ev)
+            && (ParseEvent(ev) ?? PlaceholderEvent(ev)) is { } one)
             events.Add(one);
         MergeEvents(room, events);
         return room.Timeline.Any(e => e.Id == eventId);
+    }
+
+    // One event by id (pinned message not in the loaded timeline).
+    // Read-only fetch; does not merge into the timeline — jumping
+    // does that via EnsureEventAsync /context. Null = server could
+    // not return it (deleted, no access, unknown id).
+    public async Task<MatrixEvent?> GetEventAsync(MatrixRoom room,
+        string eventId, CancellationToken ct = default)
+    {
+        var known = room.Timeline.FirstOrDefault(e => e.Id == eventId);
+        if (known != null) return known;
+        var path = $"/_matrix/client/v3/rooms/{Uri.EscapeDataString(room.Id)}"
+            + $"/event/{Uri.EscapeDataString(eventId)}";
+        var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+        if (!resp.IsSuccessStatusCode) return null;
+        var ev = JsonDocument.Parse(
+            await resp.Content.ReadAsStringAsync(ct)).RootElement;
+        return ParseEvent(ev) ?? PlaceholderEvent(ev);
+    }
+
+    // Pinned state/non-message event: placeholder row so the pins
+    // panel and jump target exist instead of vanishing.
+    private MatrixEvent? PlaceholderEvent(JsonElement ev)
+    {
+        if (!ev.TryGetProperty("event_id", out var id)
+            || id.GetString() is not { Length: > 0 } eventId) return null;
+        var type = ev.TryGetProperty("type", out var t) ? t.GetString() : null;
+        return new MatrixEvent(eventId,
+            ev.TryGetProperty("sender", out var s) ? s.GetString() ?? "" : "",
+            type ?? "", $"📌 Pinned event ({type ?? "unknown"})", null,
+            ev.TryGetProperty("origin_server_ts", out var ts)
+                && ts.ValueKind == JsonValueKind.Number ? ts.GetInt64() : 0,
+            null, null, null, null, null,
+            ev.TryGetProperty("room_id", out var rid) ? rid.GetString() : null);
+    }
+
+    // Sender avatar for someone outside the $LAZY member set (old
+    // pinned message). Negative-cached as "" so the panel does not
+    // refetch on every render; member state overwrites it later.
+    public async Task<string> GetUserAvatarAsync(string userId,
+        CancellationToken ct = default)
+    {
+        if (UserAvatars.TryGetValue(userId, out var known)) return known;
+        string avatar = "";
+        try
+        {
+            var resp = await SendAsync(HttpMethod.Get,
+                $"/_matrix/client/v3/profile/{Uri.EscapeDataString(userId)}/avatar_url",
+                null, ct);
+            if (resp.IsSuccessStatusCode)
+            {
+                var j = JsonDocument.Parse(
+                    await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                if (j.TryGetProperty("avatar_url", out var a)
+                    && a.ValueKind == JsonValueKind.String)
+                    avatar = a.GetString() ?? "";
+            }
+        }
+        catch { /* initial fallback */ }
+        UserAvatars[userId] = avatar;
+        return avatar;
     }
 
     public sealed record Notification(MatrixRoom Room, MatrixEvent Event,

@@ -95,19 +95,21 @@
                  VerticalAlignment="Center" TextWrapping="Wrap" Margin="24"/>
     </Grid>
     <Grid Grid.Column="2" RowDefinitions="Auto,*,Auto,Auto" Background="#151019">
-      <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" Padding="18,12" Background="#211832">
-        <Grid Width="40" Height="40" Margin="0,0,12,0" VerticalAlignment="Center">
+      <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,*,Auto" Padding="18,12" Background="#211832">
+        <Button x:Name="BackButton" Grid.Column="0" Content="← Back" Click="Back_Click" ToolTipService.ToolTip="Back to previous room and scroll position" Visibility="Collapsed" Margin="0,0,12,0" VerticalAlignment="Center"/>
+        <Grid Grid.Column="1" Width="40" Height="40" Margin="0,0,12,0" VerticalAlignment="Center">
           <Border CornerRadius="20" Background="#6D4C9F">
             <TextBlock x:Name="HeaderInitial" Text="?" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Border>
           <Ellipse Width="40" Height="40"><Ellipse.Fill><ImageBrush x:Name="HeaderAvatarBrush" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
         </Grid>
-        <StackPanel Grid.Column="1">
+        <StackPanel Grid.Column="2">
           <TextBlock x:Name="RoomTitle" Text="Elephano" Foreground="White" FontSize="18" FontWeight="SemiBold"/>
           <TextBlock x:Name="RoomTopic" Text="" Foreground="#B9A8CC" FontSize="12" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
           <TextBlock x:Name="Status" Text="" Foreground="#8E7CA8" FontSize="11"/>
         </StackPanel>
-        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+        <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="8">
+          <Button x:Name="PinsButton" Content="📌" Click="Pins_Click" ToolTipService.ToolTip="Pinned messages"/>
           <Button Content="📞" Click="Call_Click" ToolTipService.ToolTip="Call"/>
           <Button Content="⋮" Click="Settings_Click" ToolTipService.ToolTip="Settings"/>
         </StackPanel>
@@ -128,6 +130,7 @@
             </Grid>
             <StackPanel Grid.Row="1" Grid.Column="1" Margin="10,0,0,0" Spacing="3">
               <TextBlock Text="{Binding Header}" Foreground="#C9A7EB" FontWeight="SemiBold" Visibility="{Binding HeaderVisibility}"/>
+              <TextBlock Text="📌 Pinned" Foreground="#9C8BB5" FontSize="11" FontWeight="SemiBold" Visibility="{Binding PinnedVisibility}"/>
               <Border Background="#2A2135" CornerRadius="8" Padding="10" Visibility="{Binding ReplyVisibility}">
                 <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap"/></Border>
               <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Visibility="{Binding ThumbVisibility}"><Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" Stretch="Uniform"/></Border>

@@ -29,3 +29,7 @@
 | Inbox All/Highlights | Toggle All ↔ Highlights | All = every notification (no only param), Highlights = mentions only; each mode keeps its own pages/token, switching back is instant |
 | Inbox this room | Toggle "This room" chip | Only current room's notifications shown, counts follow filter, Load more still pages older server notifications |
 | Parity polish | Room list/header/timeline/composer/login | Circular avatars everywhere, red badge on highlight, bold unread names, header avatar + 🔒 Encrypted label, red Unread divider, file tile, image retry, jump-bottom only when scrolled up, lock composer pill, Enter signs in |
+| Pins | Room with pinned messages; open 📌 panel | Header shows 📌 count; panel lists pins newest-pin-first with circular sender avatar (center-crop, no stretch), sender, body, stamp; empty room says no pinned messages |
+| Pins jump | Click a pin outside loaded history; click a deleted/unloadable pin | Context fetched from server, jumps + highlights + 📌 Pinned label on row; failure reopens pins panel with reason |
+| Pins back | Jump from a pin (same room scrolled up, and cross-room via inbox/search), then ← Back | Returns to prior room, space filter, and scroll position (bottom if that is where you were); Back hides when history empty |
+| Pins live | Pin/unpin from another client while panel open / room open | Header count, row 📌 labels, and open panel update from m.room.pinned_events state without flicker; no pin/unpin controls (sending disabled) |

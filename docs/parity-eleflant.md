@@ -42,3 +42,17 @@ Compared against Eleflant (Flutter branch) `lib/shell.dart` +
       Elephano fixed 3-column (known gap, Android)
 - [ ] Inline search message-hit rows: Eleflant lists hits in the
       room list; Elephano filters rooms inline + server Search panel
+
+## Pinned messages
+- [x] `m.room.pinned_events` in sliding-sync required_state +
+      timeline state events applied; header 📌 count
+- [x] Pins panel (inbox-row polish): circular center-crop sender
+      avatar (square crop only, initial fallback, profile lookup
+      for senders outside the lazy member set), sender/body/stamp,
+      newest pin first, empty/loading/error states, Refresh
+- [x] Click pin: /context fetch when outside loaded history,
+      jump + highlight, 📌 Pinned row label; failure reopens
+      panel with reason
+- [x] ← Back after any jump (pins/inbox/search) returns to prior
+      room, space filter, and scroll position
+- [x] Read-only: no pin/unpin actions while sending is disabled

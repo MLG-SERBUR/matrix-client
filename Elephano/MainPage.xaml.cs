@@ -109,6 +109,8 @@ public sealed partial class MainPage : Page
         private bool _highlight;
         public bool Highlight { get => _highlight; set { _highlight = value; Raise(); Raise(nameof(HighlightVisibility)); } }
         public Visibility HighlightVisibility => Highlight ? Visibility.Visible : Visibility.Collapsed;
+        public bool Pinned { get; set; }
+        public Visibility PinnedVisibility => Pinned ? Visibility.Visible : Visibility.Collapsed;
         public void Refresh() => RaiseAll();
     }
 
@@ -148,6 +150,28 @@ public sealed partial class MainPage : Page
     private InboxState Inbox => _inboxStates.TryGetValue(
         _inboxOnlyHighlight, out var st)
         ? st : _inboxStates[_inboxOnlyHighlight] = new InboxState();
+    // Which panel is open ("inbox"/"pins"/"search"/…), so a sync
+    // that changes the current room's pins re-renders the pins
+    // panel instead of leaving stale rows up.
+    private string _panelKind = "";
+    // Pinned messages panel state. Items are (event id, fetched
+    // event or null when the server could not return it), newest
+    // pin first. Fetched events cache by room+event; a pin whose
+    // fetch failed is not cached, so Refresh retries it.
+    private string? _pinsRoomId;
+    private string _pinsSignature = "";
+    private List<(string Id, MatrixEvent? Event)> _pinItems = new();
+    private bool _pinsLoading;
+    private string? _pinsError;
+    private int _pinsSeq;
+    private readonly Dictionary<string, MatrixEvent> _pinEventCache = new();
+    // Jump history: where Back returns to (room, scroll offset,
+    // pinned-to-bottom, space filter) captured before each
+    // successful jump (pins/inbox/search).
+    private sealed record NavEntry(string RoomId, double Offset,
+        bool PinnedBottom, string? SpaceId);
+    private readonly List<NavEntry> _backStack = new();
+    private DateTime _restoringUntil = DateTime.MinValue;
 
     public MainPage()
     {
@@ -331,6 +355,12 @@ public sealed partial class MainPage : Page
             : _client.Rooms.Count == 0 ? "No rooms yet — syncing…"
             : space != null ? $"No rooms in {space.Name}" : "No rooms";
         UpdateJumpButtons();
+        // Pins panel follows the open room and live pin/unpin
+        // state changes (m.room.pinned_events in required_state
+        // or timeline state events).
+        if (_panelKind == "pins" && _current != null && !_pinsLoading
+            && _pinsSignature != PinsSignature(_current))
+            _ = LoadPinsAsync();
     }
 
     private readonly Dictionary<string, RoomVm> _headerVms = new();
@@ -394,6 +424,14 @@ public sealed partial class MainPage : Page
         if (RoomTopic.Text != topic) RoomTopic.Text = topic;
         var vis = topic.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (RoomTopic.Visibility != vis) RoomTopic.Visibility = vis;
+        int pins = _current.PinnedEventIds.Count;
+        var pinsLabel = pins > 0 ? $"📌 {pins}" : "📌";
+        if (!Equals(PinsButton.Content, pinsLabel))
+        {
+            PinsButton.Content = pinsLabel;
+            ToolTipService.SetToolTip(PinsButton, pins > 0
+                ? $"Pinned messages ({pins})" : "Pinned messages");
+        }
     }
 
     private async Task<BitmapImage?> LoadBitmapAsync(string mxc, int width,
@@ -669,6 +707,7 @@ public sealed partial class MainPage : Page
             { _rowByEvent.Remove(_messages[i].EventId); _messages.RemoveAt(i); }
 
         var unreadTarget = UnreadTarget(_current);
+        var pinnedIds = new HashSet<string>(_current.PinnedEventIds);
         string? prevSender = null; long prevTs = 0;
         for (int i = 0; i < events.Count; i++)
         {
@@ -697,13 +736,16 @@ public sealed partial class MainPage : Page
             var header = $"{sender}  {DateTimeOffset.FromUnixTimeMilliseconds(e.Ts).LocalDateTime:HH:mm}";
             bool unreadStart = unreadTarget != null && e.Id == unreadTarget.Id;
             bool isFile = e.MsgType == "m.file";
+            bool pinned = pinnedIds.Contains(e.Id);
             if (row.Header != header || row.Body != body || row.Reply != reply
                 || row.Reactions != reacts || row.Grouped != grouped
-                || row.UnreadStart != unreadStart || row.IsFile != isFile)
+                || row.UnreadStart != unreadStart || row.IsFile != isFile
+                || row.Pinned != pinned)
             {
                 row.Header = header; row.Body = body; row.Reply = reply;
                 row.Reactions = reacts; row.Grouped = grouped;
                 row.UnreadStart = unreadStart; row.IsFile = isFile;
+                row.Pinned = pinned;
                 row.Refresh();
             }
             if (e.MsgType == "m.video" && e.MediaMxc != null
@@ -758,14 +800,17 @@ public sealed partial class MainPage : Page
         _scroller = sv;
         sv.ViewChanged += (_, _) =>
         {
-            // Programmatic room-switch scroll must not unpin itself.
+            // Programmatic room-switch scroll must not unpin itself;
+            // Back-restore scroll must not rewrite the restored pin.
             if (DateTime.UtcNow <= _forceBottomUntil) _pinnedBottom = true;
-            else _pinnedBottom = sv.ScrollableHeight - sv.VerticalOffset < 80;
+            else if (DateTime.UtcNow > _restoringUntil)
+                _pinnedBottom = sv.ScrollableHeight - sv.VerticalOffset < 80;
             var bottomVis = sv.ScrollableHeight - sv.VerticalOffset > 600
                 ? Visibility.Visible : Visibility.Collapsed;
             if (JumpBottom.Visibility != bottomVis)
                 JumpBottom.Visibility = bottomVis;
-            if (sv.VerticalOffset < 250) _ = LoadOlderAsync();
+            if (sv.VerticalOffset < 250
+                && DateTime.UtcNow > _restoringUntil) _ = LoadOlderAsync();
         };
         sv.SizeChanged += (_, _) => { if (_pinnedBottom) QueueScrollToBottom(); };
     }
@@ -879,12 +924,20 @@ public sealed partial class MainPage : Page
     }
 
     // Jump with visible outcome: success highlights the row and
-    // says so; failure says why and runs onFailure (inbox reopens
-    // with its banner) instead of silently landing nowhere.
+    // says so; failure says why and runs onFailure (inbox/pins
+    // panel reopens with its banner) instead of silently landing
+    // nowhere. Context around the target is fetched from the
+    // server (/context via EnsureEventAsync) when it is not in
+    // the loaded timeline. A successful jump pushes where the
+    // user was (room + scroll + space filter) for Back.
     private async void JumpToEvent(MatrixRoom room, MatrixEvent ev,
         Action<string>? onFailure = null)
     {
+        var origin = _current == null ? null : new NavEntry(
+            _current.Id, TimelineScroller()?.VerticalOffset ?? 0,
+            _pinnedBottom, _selectedSpaceId);
         Panel.Visibility = Visibility.Collapsed;
+        _panelKind = "";
         Status.Text = "jumping…";
         bool ensured;
         try { ensured = await _client.EnsureEventAsync(room, ev.Id); }
@@ -916,9 +969,17 @@ public sealed partial class MainPage : Page
         _pinnedBottom = false;
         if (_rowByEvent.TryGetValue(ev.Id, out var row))
         {
+            if (origin != null
+                && !(origin.RoomId == room.Id && _backStack.Count > 0
+                    && _backStack[^1] == origin))
+            {
+                _backStack.Add(origin);
+                if (_backStack.Count > 20) _backStack.RemoveAt(0);
+                UpdateBackButton();
+            }
             Timeline.ScrollIntoView(row, ScrollIntoViewAlignment.Leading);
             foreach (var r in _messages) r.Highlight = r == row;
-            Status.Text = $"jumped to message in {room.Name}";
+            Status.Text = $"jumped to message in {room.Name} · ← Back returns";
             _ = Task.Delay(3000).ContinueWith(_ =>
                 DispatcherQueue.TryEnqueue(() => row.Highlight = false));
         }
@@ -927,6 +988,63 @@ public sealed partial class MainPage : Page
             Status.Text = "jump failed: message not in loaded timeline";
             onFailure?.Invoke(Status.Text);
         }
+    }
+
+    private void UpdateBackButton() => BackButton.Visibility =
+        _backStack.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    // Back from a jump: prior room, prior space filter, prior
+    // scroll offset (or bottom, when that is where the user was).
+    private void Back_Click(object sender, RoutedEventArgs e)
+    {
+        if (_backStack.Count == 0) return;
+        var entry = _backStack[^1];
+        _backStack.RemoveAt(_backStack.Count - 1);
+        UpdateBackButton();
+        if (!_client.Rooms.TryGetValue(entry.RoomId, out var room))
+        { Status.Text = "back failed: room no longer available"; return; }
+        if (_selectedSpaceId != entry.SpaceId)
+        {
+            _selectedSpaceId = entry.SpaceId;
+            _client.SubscribeSpace(entry.SpaceId);
+            _spacesSignature = "";
+        }
+        Refresh(_client.Rooms.Keys.ToList());
+        var vm = _rooms.FirstOrDefault(v => v.Room.Id == room.Id);
+        if (vm != null)
+        {
+            _suppressSelection = true;
+            Rooms.SelectedItem = vm;
+            _suppressSelection = false;
+        }
+        if (_current?.Id != room.Id) SelectRoom(room, scrollBottom: false);
+        else UpdateTimeline();
+        foreach (var r in _messages) r.Highlight = false;
+        _pinnedBottom = entry.PinnedBottom;
+        _forceBottomUntil = DateTime.MinValue;
+        _restoringUntil = DateTime.UtcNow.AddSeconds(2);
+        if (entry.PinnedBottom) QueueScrollToBottom();
+        else QueueScrollToOffset(entry.Offset);
+        Status.Text = $"back to {room.Name}";
+    }
+
+    // Restore a scroll offset across layout passes (rows/media
+    // settle after the room switch), clamped to what exists now.
+    private void QueueScrollToOffset(double offset)
+    {
+        void Pass(int left) => DispatcherQueue.TryEnqueue(
+            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (DateTime.UtcNow > _restoringUntil) return;
+            var sv = TimelineScroller();
+            if (sv == null) return;
+            HookScroller(sv);
+            sv.UpdateLayout();
+            sv.ChangeView(null,
+                Math.Min(offset, sv.ScrollableHeight), null, true);
+            if (left > 0) Pass(left - 1);
+        });
+        Pass(3);
     }
 
     private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) =>
@@ -1005,6 +1123,7 @@ public sealed partial class MainPage : Page
             HeaderInitial.Text = "?";
             HeaderAvatarBrush.ImageSource = null;
             _headerAvatarMxc = "";
+            PinsButton.Content = "📌";
         }
     }
 
@@ -1015,15 +1134,20 @@ public sealed partial class MainPage : Page
     private void CancelReply_Click(object sender, RoutedEventArgs e) =>
         ReplyBanner.Visibility = Visibility.Collapsed;
 
-    private void ShowPanel(string title, IEnumerable<UIElement> body)
+    private void ShowPanel(string title, IEnumerable<UIElement> body,
+        string kind = "")
     {
+        _panelKind = kind;
         PanelTitle.Text = title;
         PanelBody.Children.Clear();
         foreach (var el in body) PanelBody.Children.Add(el);
         Panel.Visibility = Visibility.Visible;
     }
-    private void ClosePanel_Click(object sender, RoutedEventArgs e) =>
+    private void ClosePanel_Click(object sender, RoutedEventArgs e)
+    {
         Panel.Visibility = Visibility.Collapsed;
+        _panelKind = "";
+    }
 
     private static TextBlock Text(string s) => new()
     {
@@ -1225,7 +1349,7 @@ public sealed partial class MainPage : Page
         }
         else if (state.Items.Count > 0 && !_inboxLoading)
             body.Add(Text("End of notifications."));
-        ShowPanel("Inbox", body);
+        ShowPanel("Inbox", body, "inbox");
     }
 
     // Structured row like Eleflant/Cinny: room avatar, title
@@ -1323,6 +1447,225 @@ public sealed partial class MainPage : Page
         return btn;
     }
 
+    // ---- Pinned messages (read-only; sending disabled) ----
+    private static string PinsSignature(MatrixRoom room) =>
+        room.Id + "|" + string.Join(",", room.PinnedEventIds);
+
+    private void Pins_Click(object sender, RoutedEventArgs e)
+    {
+        if (_current == null)
+        {
+            ShowPanel("Pinned messages", new UIElement[]
+                { Text("Select a room to see its pinned messages.") },
+                "pins");
+            return;
+        }
+        _ = LoadPinsAsync();
+    }
+
+    // Fetch every pinned event (timeline first, then /event for
+    // pins outside loaded history), newest pin first. Shown pins
+    // survive a failed refresh behind an error banner, like the
+    // inbox. No pin/unpin actions: sending stays disabled.
+    private async Task LoadPinsAsync()
+    {
+        var room = _current;
+        if (room == null || _pinsLoading) return;
+        _pinsLoading = true;
+        int seq = ++_pinsSeq;
+        if (_pinsRoomId != room.Id) _pinItems.Clear();
+        _pinsRoomId = room.Id;
+        _pinsSignature = PinsSignature(room);
+        RenderPins();
+        try
+        {
+            var ids = room.PinnedEventIds.AsEnumerable().Reverse().ToList();
+            using var gate = new SemaphoreSlim(6);
+            var fetched = await Task.WhenAll(ids.Select(async id =>
+            {
+                var key = room.Id + "\n" + id;
+                if (_pinEventCache.TryGetValue(key, out var cached))
+                    return (Id: id, Event: (MatrixEvent?)cached);
+                await gate.WaitAsync();
+                try
+                {
+                    var ev = await _client.GetEventAsync(room, id);
+                    if (ev != null) _pinEventCache[key] = ev;
+                    return (Id: id, Event: ev);
+                }
+                finally { gate.Release(); }
+            }));
+            // Sender avatars for pins by people outside the lazy
+            // member set; profile lookup, negative-cached.
+            await Task.WhenAll(fetched
+                .Where(f => f.Event != null)
+                .Select(f => f.Event!.Sender).Distinct()
+                .Where(s => !_client.UserAvatars.ContainsKey(s))
+                .Select(s => _client.GetUserAvatarAsync(s)));
+            if (seq != _pinsSeq) return;
+            _pinItems = fetched.ToList();
+            _pinsError = null;
+        }
+        catch (Exception ex)
+        {
+            if (seq != _pinsSeq) return;
+            _pinsError = "Couldn't load pinned messages: " + ex.Message
+                + (_pinItems.Count > 0 ? " — showing pins already loaded." : "");
+        }
+        finally
+        {
+            _pinsLoading = false;
+            if (seq == _pinsSeq && _panelKind == "pins") RenderPins();
+            // Pins changed again mid-load: reload once, current.
+            if (_panelKind == "pins" && _current != null
+                && _pinsSignature != PinsSignature(_current))
+                _ = LoadPinsAsync();
+        }
+    }
+
+    private void RenderPins(string? banner = null)
+    {
+        var room = _pinsRoomId != null
+            && _client.Rooms.TryGetValue(_pinsRoomId, out var r) ? r : _current;
+        var body = new List<UIElement>();
+        int count = room?.PinnedEventIds.Count ?? 0;
+        var header = new StackPanel
+        { Orientation = Orientation.Horizontal, Spacing = 8 };
+        header.Children.Add(Text(room == null
+            ? "Select a room to see its pinned messages."
+            : count == 0 ? $"No pinned messages in {room.Name}."
+            : $"{count} pinned in {room.Name} · newest pin first"));
+        var refresh = new Button
+        {
+            Content = _pinsLoading ? "Loading…" : "↻ Refresh",
+            IsEnabled = !_pinsLoading && room != null,
+        };
+        ToolTipService.SetToolTip(refresh, "Refresh pinned messages");
+        refresh.Click += (_, _) => _ = LoadPinsAsync();
+        header.Children.Add(refresh);
+        body.Add(header);
+        var error = banner ?? _pinsError;
+        if (error != null)
+            body.Add(new Border
+            {
+                Background = new SolidColorBrush(
+                    Windows.UI.Color.FromArgb(255, 0x5C, 0x2E, 0x2E)),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 8, 10, 8),
+                Child = Text(error),
+            });
+        if (room != null)
+            foreach (var item in _pinItems) body.Add(PinRow(room, item));
+        if (_pinsLoading && _pinItems.Count == 0 && count > 0)
+            body.Add(Text("Loading pinned messages…"));
+        body.Add(new TextBlock
+        {
+            Text = "Read-only: pinning and unpinning are disabled "
+                + "while sending is disabled. Click a pin to jump to it.",
+            FontSize = 12, TextWrapping = TextWrapping.Wrap,
+            Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x9C, 0x8B, 0xB5)),
+        });
+        ShowPanel("📌 Pinned messages", body, "pins");
+    }
+
+    // Structured row like the inbox: circular center-crop sender
+    // avatar (square crop thumbnail only, initial fallback — never
+    // stretched), sender, body, stamp. Click jumps + highlights,
+    // fetching context when the pin is outside loaded history;
+    // failure reopens this panel with the reason.
+    private Button PinRow(MatrixRoom room, (string Id, MatrixEvent? Event) item)
+    {
+        var ev = item.Event;
+        var sender = ev == null ? "Unavailable" : RoomVm.Short(ev.Sender);
+        var text = ev == null
+            ? "Message deleted or not loadable from server"
+            : ev.Type == "m.room.encrypted" ? "🔒 Encrypted message"
+            : ev.MsgType == "m.image" && RoomVm.IsFilename(ev.Body)
+                ? "🖼 " + ev.Body
+            : ev.MsgType == "m.video" ? "🎬 " + ev.Body
+            : ev.MsgType == "m.file" ? "📎 " + ev.Body
+            : ev.Body;
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(44) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = GridLength.Auto });
+        var avatar = new Grid { Width = 36, Height = 36 };
+        avatar.Children.Add(new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            Background = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x6D, 0x4C, 0x9F)),
+            Child = new TextBlock
+            {
+                Text = InitialOf(sender),
+                Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        });
+        var pinBrush = new ImageBrush { Stretch = Stretch.UniformToFill };
+        avatar.Children.Add(new Ellipse
+            { Width = 36, Height = 36, Fill = pinBrush });
+        if (ev != null
+            && _client.UserAvatars.TryGetValue(ev.Sender, out var mxc)
+            && mxc.Length > 0)
+            _ = LoadAvatarBrushAsync(mxc, pinBrush);
+        grid.Children.Add(avatar);
+        var lines = new StackPanel { Spacing = 2 };
+        lines.Children.Add(new TextBlock
+        {
+            Text = "📌 " + sender,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        lines.Children.Add(new TextBlock
+        {
+            Text = text,
+            Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0xB9, 0xA8, 0xCC)),
+            FontSize = 13, MaxLines = 3,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        Grid.SetColumn(lines, 1);
+        grid.Children.Add(lines);
+        if (ev != null && ev.Ts > 0)
+        {
+            var stamp = new TextBlock
+            {
+                Text = DateTimeOffset.FromUnixTimeMilliseconds(ev.Ts)
+                    .LocalDateTime.ToString("MMM d HH:mm"),
+                FontSize = 11,
+                Foreground = new SolidColorBrush(
+                    Windows.UI.Color.FromArgb(255, 0x9C, 0x8B, 0xB5)),
+            };
+            Grid.SetColumn(stamp, 2);
+            grid.Children.Add(stamp);
+        }
+        var btn = new Button
+        {
+            Content = grid,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(10, 8, 10, 8),
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30)),
+            Opacity = ev == null ? 0.7 : 1.0,
+        };
+        ToolTipService.SetToolTip(btn, "Jump to this pinned message");
+        var target = ev ?? new MatrixEvent(item.Id, "", "m.room.message",
+            "", null, 0, null, null, null);
+        btn.Click += (_, _) => JumpToEvent(room, target,
+            msg => RenderPins(msg + " — pick another pin, or Refresh."));
+        return btn;
+    }
+
     private void Search_Click(object sender, RoutedEventArgs e)
     {
         var box = new TextBox { PlaceholderText = "Search messages" };
@@ -1359,7 +1702,7 @@ public sealed partial class MainPage : Page
                 results.Children.Add(btn);
             }
         };
-        ShowPanel("Search", new UIElement[] { box, results });
+        ShowPanel("Search", new UIElement[] { box, results }, "search");
     }
 
     private void Settings_Click(object sender, RoutedEventArgs e)
@@ -1372,6 +1715,10 @@ public sealed partial class MainPage : Page
             _current = null; _messages.Clear(); _rowByEvent.Clear();
             _rooms.Clear(); _roomVmById.Clear(); _spacesSignature = "";
             _inboxStates.Clear(); _inboxError = null;
+            _backStack.Clear(); UpdateBackButton();
+            _pinItems.Clear(); _pinEventCache.Clear();
+            _pinsRoomId = null; _pinsSignature = ""; _pinsError = null;
+            _pinsSeq++; PinsButton.Content = "📌";
             _inboxOnlyHighlight = false; _inboxCurrentRoomOnly = false;
             _inboxSeq++;
             _selectedSpaceId = null; HomeTitle.Text = "Home";
