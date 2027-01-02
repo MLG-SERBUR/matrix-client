@@ -964,4 +964,134 @@ void main() {
     expect(find.textContaining('Login failed: Enter your username'),
         findsOneWidget);
   });
+  testWidgets('pins panel: preview, context jump+highlight, back-nav, '
+      'empty state, sending disabled', (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final seen = <String>[];
+    Map<String, dynamic> ev(String id, int ts, String body) => {
+      'event_id': id,
+      'type': 'm.room.message',
+      'sender': '@mina:matrix.org',
+      'origin_server_ts': ts,
+      'content': {'msgtype': 'm.text', 'body': body},
+    };
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        seen.add('$method $uri');
+        if (uri.path.contains('/context/')) {
+          return {
+            'start': 's1',
+            'events_before': [ev(r'$ctx-before', 400, 'before the pin')],
+            'event': ev(r'$pin-old', 500, 'ancient pinned wisdom'),
+            'events_after': [ev(r'$ctx-after', 600, 'after the pin')],
+          };
+        }
+        if (uri.pathSegments.last == r'$pin-old') {
+          return ev(r'$pin-old', 500, 'ancient pinned wisdom');
+        }
+        throw Exception('unexpected $method $uri');
+      },
+    )..autoSync = false;
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'required_state': [
+            {
+              'type': 'm.room.pinned_events',
+              'state_key': '',
+              'sender': '@mod:matrix.org',
+              'content': {
+                'pinned': [r'$pin-old', r'$e59'],
+              },
+            },
+            {
+              'type': 'm.room.member',
+              'state_key': '@mina:matrix.org',
+              'sender': '@mina:matrix.org',
+              'content': {'membership': 'join', 'displayname': 'Mina M'},
+            },
+          ],
+          'timeline': [
+            for (var i = 0; i < 60; i++) ev('\$e$i', 1000 + i, 'message $i'),
+          ],
+        },
+        '!b:matrix.org': {
+          'name': 'Random',
+          'timeline': [ev(r'$b1', 900, 'random hello')],
+        },
+      },
+    });
+    await t.pumpWidget(
+      MaterialApp(
+        home: ShellPage(client: c, onLogout: () {}),
+      ),
+    );
+    await t.pump();
+    // Sit at the bottom, then open the panel: badge count, previews
+    // for the unloaded pin (single-event fetch) and the loaded pin.
+    ScrollPosition pos() => t
+        .state<ScrollableState>(
+          find
+              .descendant(
+                of: find.byKey(const ValueKey('timeline-!a:matrix.org')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        )
+        .position;
+    pos().jumpTo(pos().maxScrollExtent);
+    await t.pump();
+    expect(find.text('2'), findsOneWidget); // pin badge
+    await t.tap(find.byKey(const ValueKey('pins-button')));
+    await t.pumpAndSettle();
+    expect(find.text('Pinned messages — General'), findsOneWidget);
+    expect(find.text('ancient pinned wisdom'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey(r'pin-$e59')),
+        matching: find.text('message 59'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Mina M'), findsWidgets);
+    expect(seen.where((u) => u.contains('/event/')).length, 1);
+    // No pin/unpin affordance, composer still disabled.
+    expect(find.byTooltip('Pin message'), findsNothing);
+    expect(find.byTooltip('Unpin message'), findsNothing);
+    // Tap the unloaded pin: context loads, landing highlighted
+    // with surrounding context and a back chip.
+    await t.tap(find.byKey(const ValueKey(r'pin-$pin-old')));
+    await t.pumpAndSettle();
+    expect(seen.last, contains('/context/'));
+    expect(find.text('before the pin'), findsOneWidget);
+    expect(find.text('ancient pinned wisdom'), findsOneWidget);
+    expect(find.text('after the pin'), findsOneWidget);
+    expect(find.byKey(const ValueKey('pins-back')), findsOneWidget);
+    final composer = t.widget<TextField>(find.byType(TextField).last);
+    expect(composer.enabled, isFalse);
+    // Back returns to the bottom we jumped from, chip gone.
+    await t.tap(find.byKey(const ValueKey('pins-back')));
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey('pins-back')), findsNothing);
+    expect(pos().maxScrollExtent - pos().pixels, lessThan(80));
+    // Room with no pins: panel says so.
+    await t.tap(find.text('Random'));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('pins-button')));
+    await t.pumpAndSettle();
+    expect(find.text('No pinned messages in this room'), findsOneWidget);
+    await t.tap(find.byTooltip('Close pinned messages'));
+    await t.pumpAndSettle();
+    expect(find.text('No pinned messages in this room'), findsNothing);
+  });
+
 }

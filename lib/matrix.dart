@@ -98,6 +98,24 @@ class MxEvent {
               content['expires_ts'] != 0;
       return active ? '$who joined the call' : '$who left the call';
     }
+    if (type == 'm.room.pinned_events') {
+      List<String> ids(Map<String, dynamic> c) =>
+          ((c['pinned'] as List?) ?? []).whereType<String>().toList();
+      final now = ids(content), before = ids(prevContent);
+      final added = now.where((id) => !before.contains(id)).length;
+      final removed = before.where((id) => !now.contains(id)).length;
+      if (added > 0 && removed == 0) {
+        return added == 1
+            ? '$who pinned a message'
+            : '$who pinned $added messages';
+      }
+      if (removed > 0 && added == 0) {
+        return removed == 1
+            ? '$who unpinned a message'
+            : '$who unpinned $removed messages';
+      }
+      return null;
+    }
     if (stateKey != null) {
       // Other state (name/topic/avatar/power levels/...): header and
       // room list already reflect it; no raw type line in timeline.
@@ -281,6 +299,23 @@ class MxRoom {
   /// extension; drives inbox read state and jump-to-unread.
   String? readReceiptEventId;
   String? prevBatch;
+
+  /// Pinned event ids from `m.room.pinned_events` state, in the
+  /// order the state lists them. Read-only: this client never
+  /// writes pin state.
+  List<String> pinnedEventIds = [];
+
+  /// Pinned events fetched singly for the pins panel, kept out of
+  /// [events] so a preview fetch does not splice an old event into
+  /// the timeline without its context. Jumping loads context.
+  final pinnedCache = <String, MxEvent>{};
+  MxEvent? eventById(String id) {
+    for (final e in events) {
+      if (e.id == id) return e;
+    }
+    return pinnedCache[id];
+  }
+
   final events = <MxEvent>[];
   final _ids = <String>{};
   String get displayName => name.isNotEmpty ? name : (alias ?? id);
@@ -936,6 +971,7 @@ class MatrixClient {
     ['m.room.create', ''],
     ['m.room.encryption', ''],
     ['m.room.canonical_alias', ''],
+    ['m.room.pinned_events', ''],
     ['m.room.member', r'$LAZY'],
     // Every space child, so the hierarchy can filter the room list.
     // '*' = all state keys (each child room id is a state key).
@@ -1065,6 +1101,15 @@ class MatrixClient {
         r.encrypted = c['algorithm'] != null;
       case 'm.room.canonical_alias':
         r.alias = c['alias'] as String?;
+      case 'm.room.pinned_events':
+        // Latest state wins outright (required_state and timeline
+        // both land here); empty/missing list = no pins. Dedupe,
+        // keep state order.
+        final seen = <String>{};
+        r.pinnedEventIds = [
+          for (final id in (c['pinned'] as List?) ?? [])
+            if (id is String && id.isNotEmpty && seen.add(id)) id,
+        ];
       case 'm.room.member':
         final userId = s['state_key'] as String?;
         if (userId == null || userId.isEmpty) return;
@@ -1250,6 +1295,40 @@ class MatrixClient {
     if (wasEmpty && j['start'] is String) room.prevBatch = j['start'];
     changes.add(null);
     return room;
+  }
+
+  /// Pinned events for the pins panel, in pinned order. Loaded
+  /// timeline/cache hits need no request; the rest fetch singly
+  /// (GET /rooms/{id}/event/{eventId}) so previews do not splice
+  /// context into the timeline — jumping does that. An event that
+  /// fails to load (redacted, no access, network) comes back null
+  /// in its slot instead of failing the whole panel.
+  Future<List<MxEvent?>> fetchPinnedEvents(MxRoom room) async {
+    final out = <MxEvent?>[];
+    for (final id in room.pinnedEventIds) {
+      final known = room.eventById(id);
+      if (known != null) {
+        out.add(known);
+        continue;
+      }
+      try {
+        final s = session!;
+        final uri = Uri.parse(
+            '${s.baseUrl}/_matrix/client/v3/rooms/${Uri.encodeComponent(room.id)}'
+            '/event/${Uri.encodeComponent(id)}');
+        final j = await _req('GET', uri) as Map<String, dynamic>;
+        final e = MxEvent.fromJson(j);
+        if (e.id.isEmpty) {
+          out.add(null);
+        } else {
+          room.pinnedCache[e.id] = e;
+          out.add(e);
+        }
+      } catch (_) {
+        out.add(null);
+      }
+    }
+    return out;
   }
 
   /// Server-side message search (POST /search), as Elephano does;

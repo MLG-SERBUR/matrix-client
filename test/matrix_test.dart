@@ -61,6 +61,7 @@ void main() {
   spaceTests();
   hierarchyTests();
   polishTests();
+  pinsTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -1182,5 +1183,134 @@ void polishTests() {
     });
     expect(c.childSpacesOf('!root:matrix.org').map((r) => r.displayName),
         ['Alpha', 'Beta', 'Zeta']);
+  });
+}
+
+void pinsTests() {
+  Map<String, dynamic> pinState(
+    List<String> ids, {
+    List<String>? prev,
+    String sender = '@mod:matrix.org',
+  }) => {
+    'event_id': r'$pins',
+    'type': 'm.room.pinned_events',
+    'state_key': '',
+    'sender': sender,
+    'origin_server_ts': 5000,
+    'content': {'pinned': ids},
+    if (prev != null)
+      'unsigned': {
+        'prev_content': {'pinned': prev},
+      },
+  };
+
+  test('pinned_events required_state, parse/dedupe/replace/clear, labels', () {
+    final c = MatrixClient();
+    final req = c.syncRequest();
+    final listState =
+        (((req['lists'] as Map)['all'] as Map)['required_state'] as List);
+    expect(listState, contains(equals(['m.room.pinned_events', ''])));
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'required_state': [
+            pinState([r'$p1', r'$p2', r'$p1', '']),
+          ],
+          'timeline': [],
+        },
+      },
+    });
+    final room = c.rooms['!a:matrix.org']!;
+    expect(room.pinnedEventIds, [r'$p1', r'$p2']);
+    // Timeline state replaces outright, order as listed.
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'timeline': [
+            pinState([r'$p2', r'$p3'], prev: [r'$p1', r'$p2']),
+          ],
+        },
+      },
+    });
+    expect(room.pinnedEventIds, [r'$p2', r'$p3']);
+    // Empty list clears; missing key clears too.
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'required_state': [pinState([])],
+        },
+      },
+    });
+    expect(room.pinnedEventIds, isEmpty);
+    // Human labels, never the raw type.
+    expect(
+      MxEvent.fromJson(pinState([r'$x'], prev: [])).systemLabel,
+      'mod pinned a message',
+    );
+    expect(
+      MxEvent.fromJson(pinState([], prev: [r'$x', r'$y'])).systemLabel,
+      'mod unpinned 2 messages',
+    );
+    expect(
+      MxEvent.fromJson(pinState([r'$x'], prev: [r'$x'])).systemLabel,
+      isNull,
+    );
+  });
+
+  test('fetchPinnedEvents: loaded free, unloaded fetched+cached, '
+      'failure is a null slot, order kept', () async {
+    final seen = <String>[];
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        seen.add('$method $uri');
+        if (uri.pathSegments.last == r'$old') {
+          return {
+            'event_id': r'$old',
+            'type': 'm.room.message',
+            'sender': '@mina:matrix.org',
+            'origin_server_ts': 100,
+            'content': {'msgtype': 'm.text', 'body': 'old pinned'},
+          };
+        }
+        throw Exception('HTTP 404: not found');
+      },
+    );
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'required_state': [
+            pinState([r'$old', r'$gone', r'$loaded']),
+          ],
+          'timeline': [
+            {
+              'event_id': r'$loaded',
+              'type': 'm.room.message',
+              'sender': '@jon:matrix.org',
+              'origin_server_ts': 9000,
+              'content': {'msgtype': 'm.text', 'body': 'loaded pinned'},
+            },
+          ],
+        },
+      },
+    });
+    final room = c.rooms['!a:matrix.org']!;
+    final pins = await c.fetchPinnedEvents(room);
+    expect(pins.map((e) => e?.body), ['old pinned', null, 'loaded pinned']);
+    expect(seen.length, 2);
+    expect(seen.first, contains(r'/rooms/!a%3Amatrix.org/event/%24old'));
+    // Preview fetch does not splice the old event into the timeline.
+    expect(room.events.map((e) => e.id), [r'$loaded']);
+    // Cached: only the failing one retries.
+    await c.fetchPinnedEvents(room);
+    expect(seen.length, 3);
+    expect(seen.last, contains(r'/event/%24gone'));
   });
 }

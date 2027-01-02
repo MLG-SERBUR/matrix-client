@@ -81,6 +81,10 @@ class _ShellPageState extends State<ShellPage> {
   String? _notifError;
   DateTime? _notifFetchedAt;
   Timer? _highlightTimer;
+  // Where a pins-panel jump came from, for back-navigation to the
+  // previous timeline position. Null = no pin jump to return from.
+  ({String roomId, double offset, bool wasBottom})? _pinReturn;
+  String? _jumpError;
   // Server search results for the room-list search box; null = use
   // loaded-timeline fallback.
   List<(String, MxEvent)>? _searchHits;
@@ -148,6 +152,8 @@ class _ShellPageState extends State<ShellPage> {
 
   void _select(String roomId, {String? eventId, bool jumpBottom = false}) {
     _pinnedBottom = jumpBottom;
+    _pinReturn = null;
+    _jumpError = null;
     setState(() {
       _roomId = roomId;
       _tab = 0;
@@ -374,21 +380,22 @@ class _ShellPageState extends State<ShellPage> {
   /// Jump to a notification/search hit: fetch context when the
   /// event is not loaded; on failure stay put with a banner
   /// instead of silently landing nowhere.
-  Future<void> _jumpTo(String roomId, String eventId) async {
+  Future<bool> _jumpTo(String roomId, String eventId) async {
     setState(() => _status = 'jumping…');
     final loaded = c.rooms[roomId]?.events.any((e) => e.id == eventId) ?? false;
     if (!loaded) {
       try {
         await c.fetchEventContext(roomId, eventId);
       } catch (e) {
-        if (!mounted) return;
-        // Banner in the inbox, status line everywhere else (a
-        // search jump failure must not land silently).
+        if (!mounted) return false;
+        // Banner in the inbox/chat, status line everywhere else (a
+        // search/pin jump failure must not land silently).
         setState(() {
           _notifError = 'jump failed: $e — pick another, or Refresh.';
+          _jumpError = _notifError;
           _status = 'jump failed: $e';
         });
-        return;
+        return false;
       }
       final nowLoaded =
           c.rooms[roomId]?.events.any((e) => e.id == eventId) ?? false;
@@ -397,16 +404,66 @@ class _ShellPageState extends State<ShellPage> {
           setState(() {
             _notifError = 'jump failed: message not loadable from server '
                 '— pick another, or Refresh.';
+            _jumpError = _notifError;
             _status = 'jump failed: message not loadable from server';
           });
         }
-        return;
+        return false;
       }
     }
-    if (!mounted) return;
+    if (!mounted) return false;
     _select(roomId, eventId: eventId);
     setState(() => _status =
         'jumped to message in ${c.rooms[roomId]?.displayName ?? roomId}');
+    return true;
+  }
+
+  /// Pins panel (read-only): pinned messages for the open room,
+  /// tap jumps to the message in context and offers back-navigation
+  /// to the position the jump came from. No pin/unpin actions —
+  /// sending/state writes stay disabled.
+  void _openPins(MxRoom room) {
+    final offset = _timeline.hasClients ? _timeline.position.pixels : 0.0;
+    final wasBottom = _pinnedBottom;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetContext) => FractionallySizedBox(
+        heightFactor: 0.75,
+        child: _PinsPanel(
+          client: c,
+          room: room,
+          stamp: _stamp,
+          onJump: (eventId) async {
+            Navigator.of(sheetContext).pop();
+            if (await _jumpTo(room.id, eventId) && mounted) {
+              setState(() => _pinReturn =
+                  (roomId: room.id, offset: offset, wasBottom: wasBottom));
+            }
+          },
+        ),
+      ),
+    );
+  }
+
+  void _returnFromPin() {
+    final back = _pinReturn;
+    if (back == null) return;
+    setState(() {
+      _pinReturn = null;
+      _highlightEventId = null;
+    });
+    _highlightTimer?.cancel();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (back.wasBottom) {
+        _jumpBottom(animate: false);
+      } else if (_timeline.hasClients) {
+        _pinnedBottom = false;
+        _timeline.jumpTo(
+            back.offset.clamp(0, _timeline.position.maxScrollExtent));
+      }
+    });
   }
 
   Future<void> _openNotification(MxNotification n) =>
@@ -977,6 +1034,16 @@ class _ShellPageState extends State<ShellPage> {
         ]),
         actions: [
           IconButton(
+            key: const ValueKey('pins-button'),
+            icon: room.pinnedEventIds.isEmpty
+                ? const Icon(Icons.push_pin_outlined)
+                : Badge(
+                    label: Text('${room.pinnedEventIds.length}'),
+                    child: const Icon(Icons.push_pin)),
+            tooltip: 'Pinned messages',
+            onPressed: () => _openPins(room),
+          ),
+          IconButton(
               icon: const Icon(Icons.call),
               tooltip: 'Call',
               onPressed: () => setState(() => _tab = 2)),
@@ -986,6 +1053,25 @@ class _ShellPageState extends State<ShellPage> {
               onPressed: () => setState(() => _tab = 3)),
         ],
       ),
+      if (_jumpError != null)
+        Container(
+          margin: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(
+            color: const Color(0xFF5C2E2E),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Row(children: [
+            const Icon(Icons.cloud_off, color: Colors.orange, size: 18),
+            const SizedBox(width: 8),
+            Expanded(child: Text(_jumpError!)),
+            IconButton(
+              icon: const Icon(Icons.close, size: 18),
+              tooltip: 'Dismiss',
+              onPressed: () => setState(() => _jumpError = null),
+            ),
+          ]),
+        ),
       Expanded(
         child: Stack(children: [
           NotificationListener<ScrollNotification>(
@@ -1097,6 +1183,17 @@ class _ShellPageState extends State<ShellPage> {
               ),
             ),
           ),
+          if (_pinReturn != null && _pinReturn!.roomId == room.id)
+            Positioned(
+              left: 16,
+              top: 12,
+              child: ActionChip(
+                key: const ValueKey('pins-back'),
+                avatar: const Icon(Icons.arrow_back, size: 18),
+                label: const Text('Back to previous position'),
+                onPressed: _returnFromPin,
+              ),
+            ),
           Positioned(
             right: 16,
             bottom: 16,
@@ -1587,6 +1684,121 @@ class _ShellPageState extends State<ShellPage> {
               }),
         ]),
       );
+}
+
+
+/// Read-only pinned-messages panel for one room. Previews load via
+/// [MatrixClient.fetchPinnedEvents] (loaded timeline first, single
+/// event fetch otherwise); tapping a pin jumps to it in context.
+/// No pin/unpin affordance: state writes stay disabled.
+class _PinsPanel extends StatefulWidget {
+  const _PinsPanel(
+      {required this.client,
+      required this.room,
+      required this.stamp,
+      required this.onJump});
+  final MatrixClient client;
+  final MxRoom room;
+  final String Function(int ts) stamp;
+  final void Function(String eventId) onJump;
+  @override
+  State<_PinsPanel> createState() => _PinsPanelState();
+}
+
+class _PinsPanelState extends State<_PinsPanel> {
+  late Future<List<MxEvent?>> _pins;
+
+  @override
+  void initState() {
+    super.initState();
+    _pins = widget.client.fetchPinnedEvents(widget.room);
+  }
+
+  String _preview(MxEvent e) {
+    if (e.type == 'm.room.encrypted') return 'Encrypted message';
+    final text = e.caption ?? e.filename ?? e.body;
+    return text.isEmpty ? 'Message' : text;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final room = widget.room;
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 8, 8),
+        child: Row(children: [
+          const Icon(Icons.push_pin, size: 20),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text('Pinned messages — ${room.displayName}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    fontSize: 17, fontWeight: FontWeight.w700)),
+          ),
+          IconButton(
+            icon: const Icon(Icons.close),
+            tooltip: 'Close pinned messages',
+            onPressed: () => Navigator.of(context).pop(),
+          ),
+        ]),
+      ),
+      Expanded(
+        child: room.pinnedEventIds.isEmpty
+            ? const Center(
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(Icons.push_pin_outlined, size: 40, color: Colors.grey),
+                  SizedBox(height: 10),
+                  Text('No pinned messages in this room'),
+                ]),
+              )
+            : FutureBuilder<List<MxEvent?>>(
+                future: _pins,
+                builder: (_, snap) {
+                  if (!snap.hasData) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  final pins = snap.data!;
+                  return ListView.builder(
+                    itemCount: pins.length,
+                    itemBuilder: (_, i) {
+                      final e = pins[i];
+                      if (e == null) {
+                        return const ListTile(
+                          leading: Icon(Icons.push_pin_outlined),
+                          title: Text('Message unavailable'),
+                          subtitle: Text(
+                              'It may have been removed or is not loadable.'),
+                          enabled: false,
+                        );
+                      }
+                      final who = room.memberNames[e.sender] ??
+                          (e.sender.startsWith('@')
+                              ? e.sender.substring(1).split(':').first
+                              : e.sender);
+                      return ListTile(
+                        key: ValueKey('pin-${e.id}'),
+                        leading: _MxAvatar(
+                            client: widget.client,
+                            name: who,
+                            mxc: room.memberAvatars[e.sender],
+                            radius: 18),
+                        title: Text(who,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(_preview(e),
+                            maxLines: 3, overflow: TextOverflow.ellipsis),
+                        trailing: Text(widget.stamp(e.ts),
+                            style: const TextStyle(
+                                color: Colors.grey, fontSize: 12)),
+                        onTap: () => widget.onJump(e.id),
+                      );
+                    },
+                  );
+                },
+              ),
+      ),
+    ]);
+  }
 }
 
 /// Room/space/user avatar: authenticated 96x96 mxc thumbnail

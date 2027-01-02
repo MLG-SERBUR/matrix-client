@@ -7,7 +7,9 @@ Status: real sliding-sync client — password + SSO sign-in, space
 tree rail, rooms, timeline media/captions/replies/reactions,
 inbox from the server notifications API (All / Highlights /
 this-room filters, date grouping, pagination, jump-to-event with
-context fetch), jump-to-unread, scroll-to-bottom, server search
+context fetch), read-only pinned messages panel
+(m.room.pinned_events, jump in context with back-navigation),
+jump-to-unread, scroll-to-bottom, server search
 with loaded fallback, sync status line. Sending is disabled for
 now.
 
