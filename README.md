@@ -55,7 +55,7 @@ bundled livekit-client JS, multiview tiles, per-track volume,
 stereo screenshare receive; no mic/camera/screen publishing;
 encrypted-room call media keys not yet handled). See
 docs/calls.md. Token storage: Windows Credential Locker;
-app-private file elsewhere. Media soak mode retained.
+app-private file elsewhere.
 E2EE: vodozemac 0.12.0 via own Rust FFI (`native/vodozemac-ffi`,
 win-x64 + android arm64/arm32/x64 natives bundled and
 CI-verified inside the artifacts): device/one-time key upload,
