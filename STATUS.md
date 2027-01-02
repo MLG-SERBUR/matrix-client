@@ -23,6 +23,7 @@ Last audit: 2027-01-01.
 | Smooth scroll, stick-to-bottom, unread/bottom | yes | yes |
 | No whole-page flicker on sync/alt-tab | yes | yes |
 | Rolling latest releases, README downloads | yes | yes |
+| Pinned messages panel, jump, back-nav | yes | yes |
 
 ## Remaining (not done, do not claim done)
 
@@ -39,7 +40,6 @@ Last audit: 2027-01-01.
 | Multi-account, push/ringing | no | no | Push deferred by decision |
 | Android arm64 live verification | build only | build only | APKs ship; device pass owed |
 | Performance gate at large-account scale | partial | partial | Directional soak only; decisive rerun owed |
-| Jump-back navigation, pins | no | no | |
 
 ## Rule
 
