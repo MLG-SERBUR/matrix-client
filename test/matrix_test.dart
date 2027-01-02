@@ -60,6 +60,7 @@ void main() {
   parityTests();
   spaceTests();
   hierarchyTests();
+  polishTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -681,7 +682,8 @@ void spaceTests() {
     c.applySync({
       'rooms': {
         '!root:matrix.org': room('Root Space',
-            space: true, ts: 1500,
+            space: true,
+            ts: 1500,
             avatar: 'mxc://matrix.org/rootavatar',
             children: [
               child('!alpha:matrix.org', suggested: true, order: 'a'),
@@ -715,11 +717,12 @@ void spaceTests() {
         ['Beta Room']);
     expect(c.roomsForSpace(null).map((r) => r.displayName),
         ['Outside Room', 'Beta Room', 'Alpha Room']);
-    expect(c.childSpacesOf('!root:matrix.org').single.displayName,
-        'Nested Space');
-    // Rail: every joined space flat, recency order.
-    expect(c.spaces.map((r) => r.displayName),
-        ['Nested Space', 'Root Space']);
+    expect(
+        c.childSpacesOf('!root:matrix.org').single.displayName, 'Nested Space');
+    // Rail tree: alphabetical roots, nested under its parent.
+    expect(c.spaces.map((r) => r.displayName), ['Root Space', 'Nested Space']);
+    expect(c.spaceTree().map((t) => (t.$1.displayName, t.$2)),
+        [('Root Space', 0), ('Nested Space', 1)]);
     c.rooms['!alpha:matrix.org']!.notificationCount = 3;
     c.rooms['!beta:matrix.org']!.notificationCount = 2;
     expect(c.spaceUnread('!root:matrix.org'), 5);
@@ -747,7 +750,11 @@ void spaceTests() {
       'rooms': {
         '!root:matrix.org': {
           'required_state': [
-            {'type': 'm.space.child', 'state_key': '!alpha:matrix.org', 'content': {}}
+            {
+              'type': 'm.space.child',
+              'state_key': '!alpha:matrix.org',
+              'content': {}
+            }
           ]
         },
         '!nested:matrix.org': {
@@ -775,8 +782,8 @@ void hierarchyTests() {
   test('hierarchy load: unjoined child in space not Home, member avatar',
       () async {
     final seen = <String>[];
-    final c = MatrixClient(request: (method, uri,
-        {json, form, auth = true}) async {
+    final c =
+        MatrixClient(request: (method, uri, {json, form, auth = true}) async {
       seen.add('$method $uri');
       return {
         'rooms': [
@@ -838,54 +845,55 @@ void hierarchyTests() {
         contains('/_matrix/client/v1/rooms/!root%3Amatrix.org/hierarchy'));
     expect(seen.single, contains('limit=100'));
     // Unjoined hierarchy room: inside its space, not Home, not rail.
-    expect(c.roomsForSpace('!root:matrix.org').single.displayName,
-        'Secret Room');
+    expect(
+        c.roomsForSpace('!root:matrix.org').single.displayName, 'Secret Room');
     expect(c.roomsForSpace(null), isEmpty);
     expect(c.spaces.single.displayName, 'Root Space');
     expect(c.rooms['!secret:matrix.org']!.alias, '#secret:matrix.org');
-    expect(c.rooms['!secret:matrix.org']!.avatarMxc,
-        'mxc://matrix.org/secret');
+    expect(c.rooms['!secret:matrix.org']!.avatarMxc, 'mxc://matrix.org/secret');
     final root = c.rooms['!root:matrix.org']!;
     expect(root.memberAvatars['@mina:matrix.org'], 'mxc://matrix.org/mina');
     expect(root.memberNames['@mina:matrix.org'], 'Mina');
     expect(root.spaceChildren['!secret:matrix.org']!.suggested, isTrue);
   });
 
-  test('JuiceMC subspace: hierarchy children_state/room_type classify, '
+  test(
+      'JuiceMC subspace: hierarchy children_state/room_type classify, '
       'sticky against untyped sync', () async {
     Map<String, dynamic> syncRoom(
       String name,
       int ts, {
       bool space = false,
       List<String> children = const [],
-    }) => {
-      'name': name,
-      'required_state': [
+    }) =>
         {
-          'type': 'm.room.create',
-          'state_key': '',
-          // JuiceMC's subspace create carries no type at all.
-          'content': {if (space) 'type': 'm.space'},
-        },
-        for (final id in children)
-          {
-            'type': 'm.space.child',
-            'state_key': id,
-            'content': {
-              'via': ['matrix.org'],
+          'name': name,
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              // JuiceMC's subspace create carries no type at all.
+              'content': {if (space) 'type': 'm.space'},
             },
-          },
-      ],
-      'timeline': [
-        {
-          'event_id': '\$m$ts',
-          'type': 'm.room.message',
-          'sender': '@mina:matrix.org',
-          'origin_server_ts': ts,
-          'content': {'msgtype': 'm.text', 'body': 'hi $name'},
-        },
-      ],
-    };
+            for (final id in children)
+              {
+                'type': 'm.space.child',
+                'state_key': id,
+                'content': {
+                  'via': ['matrix.org'],
+                },
+              },
+          ],
+          'timeline': [
+            {
+              'event_id': '\$m$ts',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': {'msgtype': 'm.text', 'body': 'hi $name'},
+            },
+          ],
+        };
     final c = MatrixClient(
       request: (method, uri, {json, form, auth = true}) async {
         expect(uri.path, contains('/hierarchy'));
@@ -984,9 +992,10 @@ void hierarchyTests() {
     expect(juice.isSpaceRoom, isTrue);
     expect(c.rooms['!typed:matrix.org']!.isSpaceRoom, isTrue);
     expect(c.rooms['!empty:matrix.org']!.isSpaceRoom, isTrue);
+    // Child spaces: order hint, then name (Elephano parity).
     expect(c.childSpacesOf('!parent:matrix.org').map((r) => r.displayName), [
-      'JuiceMC',
       'Empty Space',
+      'JuiceMC',
     ]);
     expect(
       c.childSpacesOf('!juice:matrix.org').single.displayName,
@@ -1014,6 +1023,164 @@ void hierarchyTests() {
       'rooms': {'!juice:matrix.org': syncRoom('JuiceMC', 2500)},
     });
     expect(juice.isSpaceRoom, isTrue);
-    expect(c.childSpacesOf('!parent:matrix.org').first.displayName, 'JuiceMC');
+    expect(c.childSpacesOf('!parent:matrix.org').map((r) => r.displayName),
+        contains('JuiceMC'));
+  });
+}
+
+void polishTests() {
+  test('reactions aggregate, reply fallback stripped, edit/redacted, preview',
+      () {
+    final c = MatrixClient();
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    Map<String, dynamic> ev(
+            String id, String type, int ts, Map<String, dynamic> content,
+            {Map<String, dynamic>? unsigned}) =>
+        {
+          'event_id': id,
+          'type': type,
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': ts,
+          'content': content,
+          if (unsigned != null) 'unsigned': unsigned,
+        };
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            ev(r'$orig', 'm.room.message', 1000,
+                {'msgtype': 'm.text', 'body': 'original text'}),
+            ev(r'$reply', 'm.room.message', 2000, {
+              'msgtype': 'm.text',
+              'body': '> <@mina:matrix.org> original text\n\nmy reply',
+              'm.relates_to': {
+                'm.in_reply_to': {'event_id': r'$orig'}
+              },
+            }),
+            ev(r'$r1', 'm.reaction', 3000, {
+              'm.relates_to': {
+                'rel_type': 'm.annotation',
+                'event_id': r'$orig',
+                'key': '👍',
+              }
+            }),
+            ev(r'$r2', 'm.reaction', 3100, {
+              'm.relates_to': {
+                'rel_type': 'm.annotation',
+                'event_id': r'$orig',
+                'key': '👍',
+              }
+            }),
+            ev(r'$r3', 'm.reaction', 3200, {
+              'm.relates_to': {
+                'rel_type': 'm.annotation',
+                'event_id': r'$orig',
+                'key': '🎉',
+              }
+            }),
+            ev(r'$edit', 'm.room.message', 4000, {
+              'msgtype': 'm.text',
+              'body': '* fixed text',
+              'm.new_content': {'msgtype': 'm.text', 'body': 'fixed text'},
+              'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$orig'},
+            }),
+            ev(r'$gone', 'm.room.message', 5000, {}, unsigned: {
+              'redacted_because': {'type': 'm.room.redaction'}
+            }),
+            ev(r'$img', 'm.room.message', 6000, {
+              'msgtype': 'm.image',
+              'body': 'IMG_1234.jpg',
+              'url': 'mxc://matrix.org/img',
+            }),
+          ],
+        },
+      },
+    });
+    final room = c.rooms['!a:matrix.org']!;
+    expect(room.reactions[r'$orig'], [('👍', 2), ('🎉', 1)]);
+    final byId = {for (final e in room.events) e.id: e};
+    expect(byId[r'$reply']!.displayBody, 'my reply');
+    expect(byId[r'$edit']!.displayBody, 'fixed text');
+    expect(byId[r'$edit']!.edited, isTrue);
+    expect(byId[r'$gone']!.redacted, isTrue);
+    expect(byId[r'$gone']!.previewText, 'Message deleted');
+    // Preview: media kind label, never the bare filename.
+    expect(room.preview, 'mina: 📷 Photo');
+  });
+
+  test('heartbeat sync with no visible change emits nothing', () async {
+    final c = MatrixClient();
+    var emissions = 0;
+    final sub = c.changes.stream.listen((_) => emissions++);
+    final sync = {
+      'pos': 'p1',
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'notification_count': 1,
+          'timeline': [
+            {
+              'event_id': r'$1',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 1000,
+              'content': {'msgtype': 'm.text', 'body': 'hi'},
+            }
+          ],
+        },
+      },
+    };
+    c.applySync(sync);
+    await Future<void>.delayed(Duration.zero);
+    expect(emissions, 1);
+    c.applySync(sync); // identical heartbeat
+    c.applySync({'pos': 'p2', 'rooms': <String, dynamic>{}});
+    await Future<void>.delayed(Duration.zero);
+    expect(emissions, 1);
+    await sub.cancel();
+  });
+
+  test('child spaces sort by order hint then name', () {
+    final c = MatrixClient();
+    Map<String, dynamic> space(String name, List<(String, String?)> children) =>
+        {
+          'name': name,
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              'content': {'type': 'm.space'}
+            },
+            for (final (id, order) in children)
+              {
+                'type': 'm.space.child',
+                'state_key': id,
+                'content': {
+                  'via': ['matrix.org'],
+                  if (order != null) 'order': order,
+                }
+              },
+          ],
+          'timeline': [],
+        };
+    c.applySync({
+      'rooms': {
+        '!root:matrix.org': space('Root', [
+          ('!zeta:matrix.org', null),
+          ('!beta:matrix.org', 'b'),
+          ('!alpha:matrix.org', 'a'),
+        ]),
+        '!alpha:matrix.org': space('Alpha', []),
+        '!beta:matrix.org': space('Beta', []),
+        '!zeta:matrix.org': space('Zeta', []),
+      },
+    });
+    expect(c.childSpacesOf('!root:matrix.org').map((r) => r.displayName),
+        ['Alpha', 'Beta', 'Zeta']);
   });
 }

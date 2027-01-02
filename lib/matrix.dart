@@ -18,12 +18,15 @@ import 'package:url_launcher/url_launcher.dart';
 
 class MxEvent {
   MxEvent(this.id, this.type, this.sender, this.ts, this.content,
-      {this.stateKey, this.prevContent = const {}});
+      {this.stateKey, this.prevContent = const {}, this.redacted = false});
   final String id, type, sender;
   final int ts;
   final Map<String, dynamic> content;
   final String? stateKey;
   final Map<String, dynamic> prevContent;
+
+  /// unsigned.redacted_because present: content is stripped.
+  final bool redacted;
   String get body => (content['body'] ?? '') as String;
   String? get msgtype => content['msgtype'] as String?;
   String? get mxc => content['url'] as String?;
@@ -106,14 +109,80 @@ class MxEvent {
   bool get isSystemEvent =>
       type != 'm.room.message' && type != 'm.room.encrypted';
   bool get isMedia =>
-      msgtype == 'm.image' || msgtype == 'm.video' || msgtype == 'm.file';
+      msgtype == 'm.image' ||
+      msgtype == 'm.video' ||
+      msgtype == 'm.file' ||
+      msgtype == 'm.audio' ||
+      msgtype == 'm.sticker';
+
+  /// m.relates_to target + key, for m.reaction aggregation.
+  String? get relatesToId {
+    final rel = content['m.relates_to'];
+    return rel is Map ? rel['event_id'] as String? : null;
+  }
+
+  String? get reactionKey {
+    final rel = content['m.relates_to'];
+    return rel is Map ? rel['key'] as String? : null;
+  }
+
+  bool get isReaction =>
+      type == 'm.reaction' && relatesToId != null && reactionKey != null;
+
+  /// Edited replacement content (m.new_content), if this is an edit.
+  Map<String, dynamic>? get _newContent {
+    final rel = content['m.relates_to'];
+    if (rel is Map && rel['rel_type'] == 'm.replace') {
+      final nc = content['m.new_content'];
+      if (nc is Map) return nc.cast<String, dynamic>();
+    }
+    return null;
+  }
+
+  bool get edited => _newContent != null;
+
+  /// Body as shown: edit replacement wins over the '* ...'
+  /// fallback, and the rich-reply fallback quote ('> <@..> ...'
+  /// lines before a blank line) is stripped — the reply quote
+  /// renders separately (Elephano parity).
+  String get displayBody {
+    var text = (_newContent?['body'] as String?) ?? body;
+    if (replyToId != null && text.startsWith('> ')) {
+      final lines = text.split('\n');
+      var i = 0;
+      while (i < lines.length && lines[i].startsWith('>')) {
+        i++;
+      }
+      if (i < lines.length && lines[i].trim().isEmpty) i++;
+      text = lines.sublist(i).join('\n').trimLeft();
+    }
+    return text;
+  }
+
+  /// One-line label for previews/inbox/reply quotes: caption when
+  /// there is one, else a media kind label, never a bare filename
+  /// for image/video/audio/sticker.
+  String get previewText {
+    if (type == 'm.room.encrypted') return '🔒 Encrypted message';
+    if (redacted) return 'Message deleted';
+    final cap = caption;
+    if (cap != null) return cap;
+    return switch (msgtype) {
+      'm.image' => '📷 Photo',
+      'm.video' => '🎥 Video',
+      'm.audio' => '🎵 Audio',
+      'm.sticker' => 'Sticker',
+      'm.file' => '📎 ${filename ?? body}',
+      _ => displayBody,
+    };
+  }
 
   /// Caption text only: filename-as-body is not a caption.
   String? get caption {
-    if (!isMedia) return body.isEmpty ? null : body;
+    if (!isMedia) return displayBody.isEmpty ? null : displayBody;
     // Strip bridge/bot metadata lines, e.g.
     // "* Direct URL: https://.../clip.mp4 (0:44, 2.504 MiB, 376x78)".
-    final cleaned = body
+    final cleaned = displayBody
         .split('\n')
         .where((line) =>
             !RegExp(r'^\s*\*?\s*Direct URL:\s*\S+', caseSensitive: false)
@@ -158,6 +227,7 @@ class MxEvent {
         prevContent: ((j['unsigned'] as Map?)?['prev_content'] as Map?)
                 ?.cast<String, dynamic>() ??
             const {},
+        redacted: (j['unsigned'] as Map?)?['redacted_because'] != null,
       );
 }
 
@@ -213,17 +283,31 @@ class MxRoom {
   String? prevBatch;
   final events = <MxEvent>[];
   final _ids = <String>{};
-  String get displayName =>
-      name.isNotEmpty ? name : (alias ?? id);
+  String get displayName => name.isNotEmpty ? name : (alias ?? id);
   int get lastTs => events.isEmpty ? 0 : events.last.ts;
   String get preview {
     for (final e in events.reversed) {
-      if (e.type == 'm.room.message') {
-        return '${_local(e.sender)}: ${e.caption ?? e.filename ?? e.body}';
+      if (e.type == 'm.room.message' || e.type == 'm.room.encrypted') {
+        final who = memberNames[e.sender] ?? _local(e.sender);
+        return '$who: ${e.previewText}';
       }
-      if (e.type == 'm.room.encrypted') return 'Encrypted message';
     }
     return topic ?? '';
+  }
+
+  /// Reactions aggregated by target event id: [(key, count)] in
+  /// first-seen order (Elephano parity).
+  Map<String, List<(String, int)>> get reactions {
+    final byTarget = <String, Map<String, int>>{};
+    for (final e in events) {
+      if (!e.isReaction) continue;
+      final counts = byTarget.putIfAbsent(e.relatesToId!, () => {});
+      counts[e.reactionKey!] = (counts[e.reactionKey!] ?? 0) + 1;
+    }
+    return {
+      for (final entry in byTarget.entries)
+        entry.key: [for (final c in entry.value.entries) (c.key, c.value)],
+    };
   }
 
   static String _local(String mxid) =>
@@ -240,8 +324,20 @@ class MxRoom {
     if (prepend) {
       events.insertAll(0, fresh);
     } else {
-      events.addAll(fresh);
-      events.sort((a, b) => a.ts.compareTo(b.ts));
+      // Stable merge by ts: List.sort is not stable, so same-ts
+      // events could shuffle order on every sync.
+      fresh.sort((a, b) => a.ts.compareTo(b.ts));
+      final merged = <MxEvent>[];
+      var i = 0, j = 0;
+      while (i < events.length && j < fresh.length) {
+        merged.add(events[i].ts <= fresh[j].ts ? events[i++] : fresh[j++]);
+      }
+      merged
+        ..addAll(events.sublist(i))
+        ..addAll(fresh.sublist(j));
+      events
+        ..clear()
+        ..addAll(merged);
     }
   }
 }
@@ -406,6 +502,10 @@ class MatrixClient {
   final changes = StreamController<void>.broadcast();
   String? lastError;
 
+  /// Last successful sliding sync, for the status line
+  /// (syncing… -> synced HH:mm, Elephano parity).
+  DateTime? lastSyncAt;
+
   static int _byRecency(MxRoom a, MxRoom b) {
     final byTs = b.lastTs.compareTo(a.lastTs);
     return byTs != 0
@@ -418,15 +518,45 @@ class MatrixClient {
       rooms.values.where((r) => r.joined && !r.isSpaceRoom).toList()
         ..sort(_byRecency);
 
-  /// Rail: every joined space, recency order (Elephano parity),
-  /// nested subspaces included flat.
-  List<MxRoom> get spaces =>
-      rooms.values.where((r) => r.joined && r.isSpaceRoom).toList()
-        ..sort(_byRecency);
+  /// Rail: every joined space in tree order (see [spaceTree]).
+  List<MxRoom> get spaces => [for (final (space, _) in spaceTree()) space];
+
+  /// Space tree for the rail (Elephano parity): alphabetical
+  /// roots, nested subspaces under their parent, each space once,
+  /// cycle leftovers appended as roots.
+  List<(MxRoom, int)> spaceTree() {
+    final all = rooms.values.where((r) => r.joined && r.isSpaceRoom).toList()
+      ..sort((a, b) =>
+          a.displayName.toLowerCase().compareTo(b.displayName.toLowerCase()));
+    final nested = <String>{
+      for (final sp in all)
+        for (final childId in sp.spaceChildren.keys)
+          if (rooms[childId]?.joined == true &&
+              (rooms[childId]?.isSpaceRoom ?? false))
+            childId,
+    };
+    final result = <(MxRoom, int)>[];
+    final visited = <String>{};
+    void visit(MxRoom space, int depth) {
+      if (!visited.add(space.id)) return;
+      result.add((space, depth));
+      for (final child in childSpacesOf(space.id)) {
+        if (child.joined) visit(child, depth + 1);
+      }
+    }
+
+    for (final sp in all.where((sp) => !nested.contains(sp.id))) {
+      visit(sp, 0);
+    }
+    for (final sp in all) {
+      visit(sp, 0);
+    }
+    return result;
+  }
 
   /// Unread total under a space, for the rail badge.
-  int spaceUnread(String spaceId) => descendantRoomIds(spaceId).fold(
-      0, (sum, id) => sum + (rooms[id]?.notificationCount ?? 0));
+  int spaceUnread(String spaceId) => descendantRoomIds(spaceId)
+      .fold(0, (sum, id) => sum + (rooms[id]?.notificationCount ?? 0));
 
   /// Parent space of [spaceId] from known `m.space.child` state,
   /// for back-to-parent when the subspace was picked from the rail
@@ -448,7 +578,8 @@ class MatrixClient {
     return parents.isEmpty ? null : parents.first;
   }
 
-  /// Direct child spaces of [spaceId], in space order then name.
+  /// Direct child spaces of [spaceId]: `order` hint first
+  /// (lexicographic, unordered after), then name (Elephano parity).
   List<MxRoom> childSpacesOf(String spaceId) {
     final parent = rooms[spaceId];
     if (parent == null) return const [];
@@ -456,10 +587,12 @@ class MatrixClient {
         .where((ch) => rooms[ch.id]?.isSpaceRoom ?? false)
         .toList()
       ..sort((a, b) {
-        final byRecency = _byRecency(rooms[a.id]!, rooms[b.id]!);
-        if (byRecency != 0) return byRecency;
-        // `order` hint sorts lexicographically; unordered after.
-        return (a.order ?? '~').compareTo(b.order ?? '~');
+        final byOrder = (a.order ?? '~').compareTo(b.order ?? '~');
+        if (byOrder != 0) return byOrder;
+        return rooms[a.id]!
+            .displayName
+            .toLowerCase()
+            .compareTo(rooms[b.id]!.displayName.toLowerCase());
       });
     return [for (final ch in children) rooms[ch.id]!];
   }
@@ -789,6 +922,8 @@ class MatrixClient {
     rooms.clear();
     selectedRoomId = null;
     selectedSpaceId = null;
+    lastError = null;
+    lastSyncAt = null;
     _pos = null;
     await _storage.delete(key: 'eleflant_session');
     changes.add(null);
@@ -842,8 +977,32 @@ class MatrixClient {
     };
   }
 
+  String _roomSignature(MxRoom r) => [
+        r.name,
+        r.avatarMxc,
+        r.topic,
+        r.alias,
+        r.isSpace,
+        r.joined,
+        r.encrypted,
+        r.notificationCount,
+        r.highlightCount,
+        r.readReceiptEventId,
+        r.prevBatch,
+        r.events.length,
+        r.events.isEmpty ? '' : r.events.last.id,
+        for (final ch in r.spaceChildren.values) '${ch.id}:${ch.order}',
+        for (final m in r.memberAvatars.entries) '${m.key}=${m.value}',
+        for (final m in r.memberNames.entries) '${m.key}=${m.value}',
+      ].join('|');
+
   void applySync(Map<String, dynamic> j) {
     _pos = j['pos'] as String? ?? _pos;
+    // Heartbeat sync with no visible change touches nothing:
+    // emitting here rebuilds the whole shell (flicker).
+    final before = {
+      for (final entry in rooms.entries) entry.key: _roomSignature(entry.value),
+    };
     final rawRooms = (j['rooms'] as Map?) ?? {};
     rawRooms.forEach((id, raw) {
       if (raw is! Map) return;
@@ -883,7 +1042,9 @@ class MatrixClient {
         if (eid is String) room.readReceiptEventId = eid;
       }
     });
-    changes.add(null);
+    final changed = rooms.length != before.length ||
+        rooms.entries.any((e) => before[e.key] != _roomSignature(e.value));
+    if (changed) changes.add(null);
   }
 
   void _applyState(MxRoom r, Map<String, dynamic> s) {
@@ -1014,10 +1175,14 @@ class MatrixClient {
     final j =
         await _req('POST', uri, json: syncRequest()) as Map<String, dynamic>;
     applySync(j);
+    lastSyncAt = DateTime.now();
+    lastError = null;
   }
 
-  Future<void> loadOlder(MxRoom room) async {
-    if (room.prevBatch == null) return;
+  /// Returns how many events were added; prevBatch clears at the
+  /// start of history so the UI can stop offering Load older.
+  Future<int> loadOlder(MxRoom room) async {
+    if (room.prevBatch == null) return 0;
     final s = session!;
     final uri = Uri.parse(
             '${s.baseUrl}/_matrix/client/v3/rooms/${Uri.encodeComponent(room.id)}/messages')
@@ -1028,9 +1193,13 @@ class MatrixClient {
     });
     final j = await _req('GET', uri) as Map<String, dynamic>;
     final chunk = ((j['chunk'] as List?) ?? []).reversed.toList();
+    final beforeCount = room.events.length;
     room.addEvents(chunk, prepend: true);
     room.prevBatch = j['end'] as String?;
+    final added = room.events.length - beforeCount;
+    if (added == 0) room.prevBatch = null;
     changes.add(null);
+    return added;
   }
 
   /// GET /_matrix/client/v3/notifications, as Cinny's inbox does:
@@ -1204,8 +1373,7 @@ class MatrixClient {
         (mediaUri(mxc, thumbnail: false)!, true),
         if (thumbnail)
           (
-            mediaUri(mxc,
-                authenticated: false, width: width, height: height)!,
+            mediaUri(mxc, authenticated: false, width: width, height: height)!,
             false
           ),
         (mediaUri(mxc, thumbnail: false, authenticated: false)!, false),

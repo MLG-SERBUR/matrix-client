@@ -1,8 +1,10 @@
 import 'dart:convert';
 
+import 'package:eleflant/main.dart';
 import 'package:eleflant/matrix.dart';
 import 'package:eleflant/shell.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 MatrixClient fakeClient() {
@@ -403,11 +405,16 @@ void main() {
     expect(seen.last, contains('/notifications?only=highlight&limit=24'));
     expect(find.textContaining('highlight ping'), findsOneWidget);
     expect(find.textContaining('plain notification'), findsNothing);
-    // Back to All, then This room filters locally (no new fetch):
-    // server entries are in !b, current room is General (!a).
+    // Back to All: cached pages return instantly (no refetch),
+    // older Load-more page and end marker kept.
+    final beforeAll = seen.length;
     await t.tap(find.text('All'));
     await t.pumpAndSettle();
-    expect(find.textContaining('server ping'), findsOneWidget);
+    expect(seen.length, beforeAll);
+    expect(find.textContaining('older server ping'), findsOneWidget);
+    expect(find.text('End of notifications.'), findsOneWidget);
+    // This room filters locally (no new fetch): server entries
+    // are in !b, current room is General (!a).
     final beforeRoomFilter = seen.length;
     await t.tap(find.textContaining('This room'));
     await t.pumpAndSettle();
@@ -416,9 +423,10 @@ void main() {
     await t.tap(find.text('All'));
     await t.pumpAndSettle();
     // Tap unloaded event: fetch context, jump into its room highlighted.
-    await t.tap(find.textContaining('mentioned you'));
+    await t.tap(find.textContaining('mentioned you').first);
     await t.pumpAndSettle();
     expect(seen.last, contains('/context/'));
+    expect(find.textContaining('jumped to message in'), findsOneWidget);
     expect(find.text('context before'), findsOneWidget);
     expect(find.text('server ping'), findsOneWidget);
     expect(find.text('context after'), findsOneWidget);
@@ -542,16 +550,30 @@ void main() {
     // Sender (user) avatar fetched the same authenticated way.
     expect(mediaSeen.any((u) => u.contains('minaavatar')), isTrue);
 
-    // Pick Root: header names it, list = its rooms incl. nested
-    // subspace's, outside room gone, rail highlight moves.
+    // Rail tree: nested space indented and smaller than root.
+    final rootPos =
+        t.getTopLeft(find.byKey(const ValueKey('space-!root:matrix.org')));
+    final nestedPos =
+        t.getTopLeft(find.byKey(const ValueKey('space-!nested:matrix.org')));
+    expect(nestedPos.dx, greaterThan(rootPos.dx));
+    expect(
+        t.getSize(find.byKey(const ValueKey('space-!nested:matrix.org'))).width,
+        lessThan(t
+            .getSize(find.byKey(const ValueKey('space-!root:matrix.org')))
+            .width));
+    // Pick Root: header names it, Subspaces/Rooms sections, list =
+    // its rooms incl. nested subspace's, outside room gone, and
+    // its first room (Beta, most recent) opens in place of Outside.
     await t.tap(find.byKey(const ValueKey('space-!root:matrix.org')));
     await t.pump();
     await t.pump();
     expect(find.text('Root Space'), findsOneWidget);
+    expect(find.text('Subspaces'), findsOneWidget);
+    expect(find.text('Rooms'), findsOneWidget);
     expect(find.text('Alpha Room'), findsOneWidget);
-    expect(find.text('Beta Room'), findsOneWidget);
-    // Open room stays open (chat header) though filtered out of list.
-    expect(find.text('Outside Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsWidgets);
+    expect(find.text('Outside Room'), findsNothing);
+    expect(find.byIcon(Icons.chevron_right), findsOneWidget);
     // Space avatar image is circular cover-crop, not stretched.
     final avatarImg = t.widget<Image>(find
         .descendant(
@@ -571,7 +593,7 @@ void main() {
     await t.pump();
     await t.pump();
     expect(find.text('Nested Space'), findsOneWidget);
-    expect(find.text('Beta Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsWidgets);
     expect(find.text('Alpha Room'), findsNothing);
     expect(railSelected('space-!nested:matrix.org'), isTrue);
 
@@ -580,16 +602,17 @@ void main() {
     await t.pump();
     await t.pump();
     expect(find.text('Home'), findsOneWidget);
-    expect(find.text('Outside Room'), findsWidgets);
+    expect(find.text('Outside Room'), findsOneWidget);
     expect(find.text('Alpha Room'), findsOneWidget);
-    expect(find.text('Beta Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsWidgets);
     expect(railSelected('space-home'), isTrue);
     expect(c.selectedSpaceId, isNull);
     final composer = t.widget<TextField>(find.byType(TextField).last);
     expect(composer.enabled, isFalse);
   });
 
-  testWidgets('JuiceMC subspace: drill filter/title/highlight, '
+  testWidgets(
+      'JuiceMC subspace: drill filter/title/highlight, '
       'back-to-parent, Home', (t) async {
     t.view.physicalSize = const Size(1400, 900);
     t.view.devicePixelRatio = 1;
@@ -643,33 +666,34 @@ void main() {
       int ts, {
       bool space = false,
       List<String> children = const [],
-    }) => {
-      'name': name,
-      'required_state': [
+    }) =>
         {
-          'type': 'm.room.create',
-          'state_key': '',
-          'content': {if (space) 'type': 'm.space'},
-        },
-        for (final id in children)
-          {
-            'type': 'm.space.child',
-            'state_key': id,
-            'content': {
-              'via': ['matrix.org'],
+          'name': name,
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              'content': {if (space) 'type': 'm.space'},
             },
-          },
-      ],
-      'timeline': [
-        {
-          'event_id': '\$m$ts',
-          'type': 'm.room.message',
-          'sender': '@mina:matrix.org',
-          'origin_server_ts': ts,
-          'content': {'msgtype': 'm.text', 'body': 'hello $name'},
-        },
-      ],
-    };
+            for (final id in children)
+              {
+                'type': 'm.space.child',
+                'state_key': id,
+                'content': {
+                  'via': ['matrix.org'],
+                },
+              },
+          ],
+          'timeline': [
+            {
+              'event_id': '\$m$ts',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': {'msgtype': 'm.text', 'body': 'hello $name'},
+            },
+          ],
+        };
     c.applySync({
       'rooms': {
         '!parent:matrix.org': room(
@@ -725,7 +749,7 @@ void main() {
     );
     expect(find.text('Space'), findsOneWidget);
     expect(find.text('Alpha Room'), findsOneWidget);
-    expect(find.text('Beta Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsWidgets);
     expect(railSelected('space-!parent:matrix.org'), isTrue);
 
     // Drill: title/filter/highlight move to JuiceMC.
@@ -733,7 +757,7 @@ void main() {
     await t.pump();
     await t.pump();
     expect(find.text('JuiceMC'), findsOneWidget);
-    expect(find.text('Beta Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsWidgets);
     expect(find.text('Alpha Room'), findsNothing);
     expect(railSelected('space-!juice:matrix.org'), isTrue);
     expect(railSelected('space-!parent:matrix.org'), isFalse);
@@ -763,8 +787,8 @@ void main() {
     await t.pump();
     expect(find.text('Home'), findsOneWidget);
     expect(find.text('Alpha Room'), findsOneWidget);
-    expect(find.text('Beta Room'), findsOneWidget);
-    expect(find.text('Outside Room'), findsWidgets);
+    expect(find.text('Beta Room'), findsWidgets);
+    expect(find.text('Outside Room'), findsOneWidget);
     expect(railSelected('space-home'), isTrue);
     expect(c.selectedSpaceId, isNull);
 
@@ -779,5 +803,165 @@ void main() {
     await t.pump();
     expect(find.text('Parent Space'), findsOneWidget);
     expect(c.selectedSpaceId, '!parent:matrix.org');
+  });
+
+  testWidgets('reactions, reply quote, grouping, status, settings, call',
+      (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final c = MatrixClient()..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'DEV1',
+        userId: '@me:matrix.org');
+    Map<String, dynamic> ev(
+            String id, String sender, int ts, Map<String, dynamic> content,
+            {String type = 'm.room.message', Map<String, dynamic>? unsigned}) =>
+        {
+          'event_id': id,
+          'type': type,
+          'sender': sender,
+          'origin_server_ts': ts,
+          'content': content,
+          if (unsigned != null) 'unsigned': unsigned,
+        };
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'required_state': [
+            {
+              'type': 'm.room.encryption',
+              'state_key': '',
+              'content': {'algorithm': 'm.megolm.v1.aes-sha2'}
+            },
+            {
+              'type': 'm.room.member',
+              'state_key': '@mina:matrix.org',
+              'content': {'membership': 'join', 'displayname': 'Mina'}
+            },
+          ],
+          'timeline': [
+            ev(r'$orig', '@mina:matrix.org', 100000,
+                {'msgtype': 'm.text', 'body': 'original text'}),
+            ev(r'$grouped', '@mina:matrix.org', 160000,
+                {'msgtype': 'm.text', 'body': 'second in a row'}),
+            ev(r'$reply', '@jon:matrix.org', 200000, {
+              'msgtype': 'm.text',
+              'body': '> <@mina:matrix.org> original text\n\nmy reply',
+              'm.relates_to': {
+                'm.in_reply_to': {'event_id': r'$orig'}
+              },
+            }),
+            ev(
+                r'$r1',
+                '@jon:matrix.org',
+                210000,
+                {
+                  'm.relates_to': {
+                    'rel_type': 'm.annotation',
+                    'event_id': r'$orig',
+                    'key': '👍',
+                  }
+                },
+                type: 'm.reaction'),
+            ev(
+                r'$r2',
+                '@me:matrix.org',
+                220000,
+                {
+                  'm.relates_to': {
+                    'rel_type': 'm.annotation',
+                    'event_id': r'$orig',
+                    'key': '👍',
+                  }
+                },
+                type: 'm.reaction'),
+            ev(r'$edit', '@mina:matrix.org', 300000, {
+              'msgtype': 'm.text',
+              'body': '* fixed text',
+              'm.new_content': {'msgtype': 'm.text', 'body': 'fixed text'},
+              'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$orig'},
+            }),
+            ev(r'$gone', '@jon:matrix.org', 310000, {}, unsigned: {
+              'redacted_because': {'type': 'm.room.redaction'}
+            }),
+            ev(r'$audio', '@mina:matrix.org', 320000, {
+              'msgtype': 'm.audio',
+              'body': 'voice.ogg',
+              'filename': 'voice.ogg',
+              'url': 'mxc://matrix.org/voice',
+              'info': {'size': 2048, 'duration': 5000},
+            }),
+          ],
+        },
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    expect(find.text('🔒 Encrypted'), findsOneWidget);
+    expect(find.textContaining('signed in @me:matrix.org · syncing'),
+        findsOneWidget);
+    expect(find.text('Start of loaded history'), findsOneWidget);
+    expect(find.text('👍 2'), findsOneWidget);
+    expect(find.textContaining('↩ Mina: original text'), findsOneWidget);
+    expect(find.text('my reply'), findsOneWidget);
+    expect(find.textContaining('<@mina'), findsNothing);
+    expect(find.text('second in a row'), findsOneWidget);
+    // Grouped: Mina header for orig/edit/audio only, not the
+    // consecutive second message.
+    expect(find.textContaining('Mina  '), findsNWidgets(3));
+    expect(find.text('fixed text'), findsOneWidget);
+    expect(find.text('(edited)'), findsOneWidget);
+    expect(find.text('Message deleted'), findsOneWidget);
+    expect(find.text('voice.ogg'), findsOneWidget);
+    expect(find.textContaining('2.0 KiB'), findsOneWidget);
+    // Search clear button.
+    await t.enterText(find.byType(TextField).first, 'original');
+    await t.pump();
+    expect(find.byTooltip('Clear search'), findsOneWidget);
+    expect(find.textContaining('Mina: original text'), findsWidgets);
+    await t.tap(find.byTooltip('Clear search'));
+    await t.pump();
+    expect(find.byTooltip('Clear search'), findsNothing);
+    // Settings via header menu: sliding-sync + device rows.
+    await t.tap(find.byIcon(Icons.more_vert));
+    await t.pumpAndSettle();
+    expect(find.text('Sliding sync'), findsOneWidget);
+    expect(find.textContaining('MSC4186'), findsOneWidget);
+    expect(find.text('DEV1'), findsOneWidget);
+    // Call placeholder names the room.
+    await t.tap(find.byTooltip('Call').first);
+    await t.pumpAndSettle();
+    expect(find.text('No active call — General'), findsOneWidget);
+  });
+
+  testWidgets('login: stretch buttons, empty username error, show password',
+      (t) async {
+    t.view.physicalSize = const Size(800, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    const channel =
+        MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+    t.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async => null);
+    addTearDown(() => t.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null));
+    await t.pumpWidget(const EleflantApp());
+    await t.pump();
+    await t.pump();
+    expect(find.text('Eleflant'), findsOneWidget);
+    expect(find.text('Sending is disabled.'), findsOneWidget);
+    expect(t.getSize(find.byType(FilledButton)).width, greaterThan(300));
+    await t.tap(find.byTooltip('Show password'));
+    await t.pump();
+    expect(find.byTooltip('Hide password'), findsOneWidget);
+    await t.tap(find.text('Sign in'));
+    await t.pump();
+    expect(find.textContaining('Login failed: Enter your username'),
+        findsOneWidget);
   });
 }
