@@ -371,7 +371,7 @@ public sealed partial class MainPage : Page
         {
             _spaceHeaderMxc = mxc;
             SpaceHeaderBrush.ImageSource = null;
-            if (mxc.Length > 0) _ = LoadSpaceAvatarAsync(mxc, SpaceHeaderBrush);
+            if (mxc.Length > 0) _ = LoadAvatarBrushAsync(mxc, SpaceHeaderBrush);
         }
     }
 
@@ -386,7 +386,7 @@ public sealed partial class MainPage : Page
             _headerAvatarMxc = _current.AvatarMxc;
             HeaderAvatarBrush.ImageSource = null;
             if (_current.AvatarMxc.Length > 0)
-                _ = LoadSpaceAvatarAsync(_current.AvatarMxc, HeaderAvatarBrush);
+                _ = LoadAvatarBrushAsync(_current.AvatarMxc, HeaderAvatarBrush);
         }
         // Encrypted label like Eleflant; else topic, alias fallback.
         var topic = _current.Encrypted ? "🔒 Encrypted"
@@ -401,11 +401,19 @@ public sealed partial class MainPage : Page
     {
         var file = await _client.ThumbnailAsync(mxc, width, crop);
         if (file == null) return null;
-        var bmp = new BitmapImage { DecodePixelWidth = width };
+        // Both axes for crop: width-only decode of a non-square
+        // source kept its aspect and the avatar stretched it.
+        var bmp = crop
+            ? new BitmapImage { DecodePixelWidth = width, DecodePixelHeight = width }
+            : new BitmapImage { DecodePixelWidth = width };
         // Stream source, not Uri(path): extensionless/odd paths failed
         // to decode, leaving images blank.
         using var fs = File.OpenRead(file);
         await bmp.SetSourceAsync(fs.AsRandomAccessStream());
+        // Avatar guarantee: square or nothing. A non-square crop
+        // result would stretch in the circular brush; initial
+        // fallback beats a distorted picture.
+        if (crop && bmp.PixelWidth != bmp.PixelHeight) return null;
         return bmp;
     }
 
@@ -538,13 +546,16 @@ public sealed partial class MainPage : Page
                 VerticalAlignment = VerticalAlignment.Center,
             },
         });
-        // Ellipse clips the avatar to the circle; a square Image
-        // over the round initial left square corners. No avatar /
-        // load failure: brush stays empty, initial shows through.
+        // Ellipse + brush over a GUARANTEED-square bitmap (crop
+        // thumbnail only, non-square rejected in LoadBitmapAsync):
+        // Fill of a square into a square box cannot distort. The
+        // old oval/squish was a non-square full-download fallback
+        // cached under the crop name. No avatar: initial shows.
         var brush = new ImageBrush { Stretch = Stretch.UniformToFill };
         if (_spaceAvatars.TryGetValue(avatarMxc, out var cached))
             brush.ImageSource = cached;
-        avatar.Children.Add(new Ellipse { Width = size, Height = size, Fill = brush });
+        avatar.Children.Add(new Ellipse
+            { Width = size, Height = size, Fill = brush });
         grid.Children.Add(avatar);
         grid.Children.Add(new Ellipse
         {
@@ -577,16 +588,16 @@ public sealed partial class MainPage : Page
         ToolTipService.SetToolTip(b, name);
         b.Click += Space_Click;
         if (avatarMxc.Length > 0 && brush.ImageSource == null)
-            _ = LoadSpaceAvatarAsync(avatarMxc, brush);
+            _ = LoadAvatarBrushAsync(avatarMxc, brush);
         return b;
     }
 
-    private async Task LoadSpaceAvatarAsync(string mxc, ImageBrush brush)
+    private async Task LoadAvatarBrushAsync(string mxc, ImageBrush brush)
     {
         try
         {
-            // Authenticated mxc thumbnail (ThumbnailAsync sends the
-            // bearer token); failure leaves the initial fallback.
+            if (_spaceAvatars.TryGetValue(mxc, out var cached))
+            { brush.ImageSource = cached; return; }
             var bmp = await LoadBitmapAsync(mxc, 96, crop: true);
             if (bmp != null) DispatcherQueue.TryEnqueue(() =>
             { _spaceAvatars[mxc] = bmp; brush.ImageSource = bmp; });
@@ -1250,6 +1261,11 @@ public sealed partial class MainPage : Page
                 VerticalAlignment = VerticalAlignment.Center,
             },
         });
+        var inboxBrush = new ImageBrush { Stretch = Stretch.UniformToFill };
+        avatar.Children.Add(new Ellipse
+            { Width = 36, Height = 36, Fill = inboxBrush });
+        if (n.Room.AvatarMxc.Length > 0)
+            _ = LoadAvatarBrushAsync(n.Room.AvatarMxc, inboxBrush);
         grid.Children.Add(avatar);
         var lines = new StackPanel { Spacing = 2 };
         lines.Children.Add(new TextBlock

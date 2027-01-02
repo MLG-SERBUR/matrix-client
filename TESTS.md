@@ -19,7 +19,7 @@
 | Spaces rail | Sign in with joined/nested spaces | Home, divider, alphabetical tree with nested indented+smaller, avatar image circular crop (initial fallback), tooltip, selected ring, rail scrolls, bottom Inbox/Call/Settings |
 | Spaces filter | Click a space, then Home | Subspaces section + Rooms recursive joined descendants, header avatar+name+topic, ring moves, search clears, first room opens if current outside; Home restores all joined rooms |
 | Spaces nested | Space containing a subspace | Subspace in Subspaces section with chevron, tap opens it; also indented in rail tree |
-| Avatars | Room/space/user with avatar; avatar removed; non-square avatar | Circular crop, no distortion/square corners, authenticated mxc; initial fallback when absent/failed/removed; sender image in timeline |
+| Avatars | Room/space/user with avatar; avatar removed; non-square avatar (wide bot B, Robrix cube) | Perfect circle, center-crop, ZERO aspect distortion (no oval/squish) on rail, room list, header, timeline sender, inbox; square crop thumbnail only (never full-download fallback), stale non-square cache never reused; initial fallback when absent/failed/removed |
 | Spaces sync | New message in a space room / idle heartbeat | Badge/preview update without whole-rail flicker; idle sync touches nothing |
 | Inbox pagination | Open Inbox with >50 server notifications, click Load more repeatedly | Older pages append via next_token, no duplicates, button disappears at end ("End of notifications.") |
 | Inbox read/unread | Mix of read and unread mentions | Unread bold with ●, read dimmed with ○, header counts unread/shown |

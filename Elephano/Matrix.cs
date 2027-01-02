@@ -833,19 +833,32 @@ public sealed class MatrixClient
         if (parts.Length != 2) return null;
         var dir = Path.Combine(Path.GetTempPath(), "elephano-media");
         Directory.CreateDirectory(dir);
-        var stem = Path.Combine(dir, parts[1] + "-" + width + (crop ? "c" : ""));
+        // v2: pre-fix crop cache could hold the full-size download
+        // fallback (non-square), which then stretched in avatars.
+        var stem = Path.Combine(dir, parts[1] + "-" + width + (crop ? "c2" : ""));
         foreach (var ext in new[] { ".png", ".jpg", ".gif", ".webp" })
             if (File.Exists(stem + ext) && new FileInfo(stem + ext).Length > 0)
                 return stem + ext;
-        foreach (var path in new[]
+        // Crop (avatars): thumbnail endpoints ONLY. Falling back
+        // to the full download caches a non-square original under
+        // the crop name and avatars render it stretched (bot oval,
+        // Robrix squished). No crop -> initial fallback instead.
+        var paths = crop ? new[]
         {
             $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
-                + $"?width={width}&height={width}&method={(crop ? "crop" : "scale")}",
+                + $"?width={width}&height={width}&method=crop",
+            $"/_matrix/media/v3/thumbnail/{parts[0]}/{parts[1]}"
+                + $"?width={width}&height={width}&method=crop",
+        } : new[]
+        {
+            $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
+                + $"?width={width}&height={width}&method=scale",
             $"/_matrix/client/v1/media/download/{parts[0]}/{parts[1]}",
             $"/_matrix/media/v3/thumbnail/{parts[0]}/{parts[1]}"
-                + $"?width={width}&height={width}&method={(crop ? "crop" : "scale")}",
+                + $"?width={width}&height={width}&method=scale",
             $"/_matrix/media/v3/download/{parts[0]}/{parts[1]}",
-        })
+        };
+        foreach (var path in paths)
         {
             try
             {
