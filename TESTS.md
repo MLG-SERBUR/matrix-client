@@ -201,3 +201,9 @@ describes behaviour only, never a framework's widgets or APIs.
 | 95 | Unified entry in every applicable filter | A mention beyond loaded timelines and a mention in an encrypted room exist; check All, Highlights, and each mention's room filter, paging older | Each mention appears once in All, once in Highlights, and once under its room filter — never duplicated within one view, never missing from a view it belongs in; the encrypted-room mention is present from local decrypted evaluation (extends row 83) | A+M | both |
 | 96 | Live arrival under active filter | With Highlights + room A active, receive a mention in room B, a plain notify-all message in room A, then a mention in room A | Only the room A mention appears live, without restart; the other two stay out of the filtered view but are present when the filters are cleared/switched to include them; no entry duplicates on filter switch (extends rows 31, 81) | A+M | both |
 | 97 | Avatar aspect | Rooms/spaces/users with non-square avatars (wide logo, tall image) in rail, room list, header, timeline, inbox | Perfect circle, center-crop, zero aspect distortion (no oval/squish) everywhere; square crop thumbnail only, never full-download fallback or stale non-square cache | A+M | both |
+
+## No-compromises gate
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 98 | No-compromises parity gate | For any feature claimed done, run its rows on both branches, Windows + Android arm64, real account; check STATUS.md | Feature works end to end with equal polish both branches; no stretched avatars, flicker, raw event text, or silent partial state; STATUS.md row moved to done only with live evidence; sending-disabled exception noted until user lifts it | A+M | both |

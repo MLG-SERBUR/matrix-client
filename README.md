@@ -28,4 +28,5 @@ companion to the other.
 - [BENCHMARKS.md](BENCHMARKS.md) — measured stack comparisons.
   Newer results replace older ones; superseded numbers are marked.
 - [TESTS.md](TESTS.md) — regression checklist for both branches.
+- [STATUS.md](STATUS.md) — no-compromises gap table: done vs remaining.
   Every reported bug gets a row.

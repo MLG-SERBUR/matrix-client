@@ -9,6 +9,39 @@ adapt (window, touch, keyboard); capabilities do not shrink on
 mobile. "No compromises" means shipped features work end to end,
 not that every feature ships at once.
 
+## No-compromises acceptance
+
+A feature is not done because a screen exists. It is done only
+when all of these hold, on both branches (Eleflant and Elephano)
+and both platforms (Windows, Android arm64):
+
+1. **End to end on a real account.** Login, sliding sync, and the
+   feature itself verified live, not mock-only, not unit-test-only.
+2. **Parity.** Same feature, same polish, both branches. One
+   branch having it better is a gap in the other, tracked in
+   [STATUS.md](STATUS.md), not a reason to call either done.
+3. **No visual compromise.** No stretched/oval avatars (perfect
+   circle, center-crop, zero aspect distortion everywhere), no
+   cropped or upscaled media posters, no raw event-type text, no
+   filename-as-caption, no whole-page flicker on sync or
+   alt-tab, no placeholder labels where real data exists (topic,
+   avatars, names).
+4. **No silent partial states.** Loaded-only limits, encrypted
+   placeholders, and missing history are shown honestly and
+   counted as remaining gaps, never presented as complete.
+5. **Every reported bug becomes a [TESTS.md](TESTS.md) row** and
+   stays there; a fix is verified against that row on a real
+   build before it is reported fixed. New builds are installed
+   and reopened on the test PC automatically after CI.
+6. **Remaining means remaining.** STATUS.md lists done vs
+   remaining per requirement. Work continues until the remaining
+   column is empty; nobody declares the app done while it is not.
+
+Current explicit exception, held by the user: **sending is
+disabled** as a testing precaution. The composer stays inert and
+no send endpoints are called until the user lifts this. Every
+composer requirement below is therefore remaining, not waived.
+
 ## Decisions
 
 - **Sliding sync (MSC4186) hard-required.** No sync-v2 fallback.
