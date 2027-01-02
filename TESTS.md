@@ -300,3 +300,9 @@ done (extends rows 41, 75, 107, 108).
 | 151 | Room-list search message hits | Type term in room-list search box in Home and inside a space; click a message hit; clear | Filtered rooms plus inline Messages hits (local immediately, server merged/deduped, space-scoped), Searching/no-results/failure honest, click jumps + highlights, clear restores rooms (extends rows 125, 131) | A+M | uno (flutter already) |
 | 152 | File tile download/open | Tap m.file tile incl. small and encrypted files; double-tap; fail download | Busy/disabled once, authenticated download (encrypted hash-verified decrypt), opens in OS app, status names file, failure retries; no Play button on file tiles (extends row 120) | A+M | uno (flutter already) |
 | 153 | Narrow layout proof | Resize ~520px; rooms → room → ‹ Rooms; open panel; jump from search hit; widen | Single pane, panel fits without overflow, header/composer/login unclipped, jump lands on timeline, widening restores multi-pane same room/scroll (extends row 128) | M | uno |
+
+## Image quality (2027-01-01)
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 154 | Timeline image size/quality parity | Same room/media in both apps side by side; wide screenshot, portrait photo, small image, video poster; resize wide/narrow | Both cap display at 420x320 intrinsic aspect (no full-timeline-width stretch, no upscale past intrinsic), thumbnail source/decode at least ~2x display (800x600) so screenshot text is sharp, placeholder reserves exact box with no jump; bound size values are real bindable properties, verified visually on PC not just in code |
