@@ -58,7 +58,10 @@ crypto unit + fake-homeserver 3-device e2e tests (upload, SSSS
 unlock, Olm key share, decrypt, backup, SAS, secret sharing);
 Elephano Rust round-trips + C# fixture suite against real native
 lib. **Live decrypt on the real account is not yet PC-verified
-either branch** (install scripts ready; bridge filing pending),
+either branch** (both latest builds installed + reopened on PC
+2027-01-01 via bridge task `e2ee-install-reopen-1810`, exit 0,
+native crypto libs present, sessions preserved; recovery/
+verification + encrypted-room check still owed),
 so this does not count as Done under the rule above
 (TESTS.md rows 144–150).
 
