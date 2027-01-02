@@ -139,9 +139,15 @@ public sealed class MatrixRoom
     // Per-room display names from m.room.member state ($LAZY +
     // timeline); falls back to the MXID localpart in the UI.
     public Dictionary<string, string> MemberNames = new();
+    // MatrixRTC roster: member id -> member (legacy state +
+    // sticky m.rtc.member), pruned on read by expiry. Slot:
+    // open m.rtc.slot m.call#room + its encryption flag.
+    public Dictionary<string, CallMember> CallMembers = new();
+    public bool CallSlotOpen;
+    public bool CallSlotEncryption;
 }
 
-public sealed class MatrixClient
+public sealed partial class MatrixClient
 {
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(40) };
     public MatrixSession Session { get; private set; } = new();
@@ -549,6 +555,9 @@ public sealed class MatrixClient
             new[] { "m.room.image_pack", "*" },
             new[] { "m.space.child", "*" },
             new[] { "m.room.member", "$LAZY" },
+            new[] { "org.matrix.msc3401.call.member", "*" },
+            new[] { "m.call.member", "*" },
+            new[] { "m.rtc.slot", "*" },
         };
         var body = new Dictionary<string, object?>
         {
@@ -563,11 +572,25 @@ public sealed class MatrixClient
                     ["required_state"] = RequiredState(),
                 },
             },
-            ["extensions"] = new Dictionary<string, object>
-            {
-                ["receipts"] = new Dictionary<string, object> { ["enabled"] = true },
-            },
+            ["extensions"] = Extensions(),
         };
+        Dictionary<string, object> Extensions()
+        {
+            var ext = new Dictionary<string, object>
+            {
+                ["receipts"] = new Dictionary<string, object>
+                    { ["enabled"] = true },
+            };
+            // MSC4480 sticky events: m.rtc.member memberships
+            // arrive here, not in required_state. Dropped for
+            // the session if the server rejects the extension
+            // (see the sync error path), so sync never pins.
+            if (_stickyExt)
+                ext["org.matrix.msc4354.sticky_events"] =
+                    new Dictionary<string, object>
+                    { ["enabled"] = true, ["limit"] = 100 };
+            return ext;
+        }
         var subs = new Dictionary<string, object>();
         if (_subscribedSpace != null)
             subs[_subscribedSpace] = new Dictionary<string, object>
@@ -594,6 +617,12 @@ public sealed class MatrixClient
             if (_pos != null && (text.Contains("M_UNKNOWN_POS")
                     || text.Contains("unknown pos", StringComparison.OrdinalIgnoreCase)))
                 _pos = null;
+            if (_stickyExt && text.Contains("sticky",
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                _stickyExt = false;
+                return await SyncOnceAsync(ct);
+            }
             // Full server text, never truncated: the banner is
             // the only diagnostic the user can report back.
             throw new InvalidOperationException($"sync {resp.StatusCode}: {text}");
@@ -665,6 +694,31 @@ public sealed class MatrixClient
               }
               catch { continue; } // one poison receipt entry
             }
+        // Sticky events extension (MSC4480, either name): feed
+        // m.rtc.member into the call roster.
+        if (TryProp(root, "extensions", out var extS))
+            foreach (var extName in new[] { "sticky_events",
+                         "org.matrix.msc4354.sticky_events" })
+                if (TryProp(extS, extName, out var stickyExt)
+                    && TryProp(stickyExt, "rooms", out var stickyRooms)
+                    && stickyRooms.ValueKind == JsonValueKind.Object)
+                    foreach (var rp in stickyRooms.EnumerateObject())
+                    {
+                        try
+                        {
+                            if (!Rooms.TryGetValue(rp.Name, out var sroom)
+                                || !TryProp(rp.Value, "events",
+                                    out var sevents)
+                                || sevents.ValueKind
+                                    != JsonValueKind.Array)
+                                continue;
+                            foreach (var sev in sevents.EnumerateArray())
+                                ApplyCallEvent(sroom, sev);
+                            if (!changed.Contains(rp.Name))
+                                changed.Add(rp.Name);
+                        }
+                        catch { continue; }
+                    }
         // m.presence, if a server ever sends it in sync: classic
         // top-level shape or a sliding-sync extension. Sender is
         // content.user_id in the extension form, sender in the
@@ -716,7 +770,8 @@ public sealed class MatrixClient
             room.HighlightCount = hCount;
         if (TryProp(r, "required_state", out var state)
             && state.ValueKind == JsonValueKind.Array)
-            foreach (var ev in state.EnumerateArray()) ApplyState(room, ev);
+            foreach (var ev in state.EnumerateArray())
+            { ApplyState(room, ev); ApplyCallEvent(room, ev); }
         if (string.IsNullOrEmpty(room.Name)) room.Name = id;
         if (PropStr(r, "prev_batch") is { } pb) room.PrevBatch = pb;
         if (TryProp(r, "timeline", out var timeline)
@@ -726,7 +781,10 @@ public sealed class MatrixClient
             // rename, avatar, member) update the room too, in
             // timeline order so the latest wins (Eleflant parity).
             foreach (var ev in timeline.EnumerateArray())
+            {
                 if (TryProp(ev, "state_key", out _)) ApplyState(room, ev);
+                ApplyCallEvent(room, ev);
+            }
             var initial = TryProp(r, "initial", out var ini)
                 && ini.ValueKind == JsonValueKind.True;
             var events = timeline.EnumerateArray().Select(ParseEvent)
@@ -1145,15 +1203,11 @@ public sealed class MatrixClient
                  or "m.rtc.member")
         {
             var senderId = sender;
-            bool active = content.ValueKind == JsonValueKind.Object
-                && ((content.TryGetProperty("memberships", out var ms)
-                        && ms.ValueKind == JsonValueKind.Array
-                        && ms.GetArrayLength() > 0)
-                    || (TryProp(content, "application", out _)
-                        && !(TryProp(content, "expires_ts", out var exp)
-                            && exp.ValueKind == JsonValueKind.Number
-                            && exp.TryGetInt64(out var expMs)
-                            && expMs == 0)));
+            long originTs = TryProp(ev, "origin_server_ts", out var ots)
+                && ots.ValueKind == JsonValueKind.Number
+                && ots.TryGetInt64(out var otsMs) ? otsMs : 0;
+            bool active = ParseCallMemberEvent(ev,
+                originTs > 0 ? originTs : 0) != null;
             systemLabel = active
                 ? $"{ShortId(senderId)} joined the call"
                 : $"{ShortId(senderId)} left the call";

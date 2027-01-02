@@ -47,3 +47,9 @@
 | Link previews | Message containing a URL | preview_url OpenGraph card under the message (image/title/description/URL); tap opens the link; dead/no-preview URL shows no card and does not refetch |
 | Sync parse | Sign in / wait through several sync rounds on an account with receipts, presence, threads | No recurring "requires an element of type 'Object'... 'String'" sync banner; rooms/timeline update each round; string-form receipts still show Seen-by; one malformed room/event skips without stalling sync; stale pos resets to initial sync; banner shows full untruncated error |
 | Sync fixture | `dotnet run --project Elephano.Tests` (also CI, gates publish) | All fixture checks pass: string/object receipts, presence degrade, thread root/reply, gallery media, poison entries skipped, receipt delta moves, markdown stripped, call joins collapsed, edit canonical id, poison top-level shapes keep rooms |
+| Call discovery | Open 📞 in a room (Element Call server / legacy foci / neither) | Roster + transports listed read-only, discovery notes shown; no membership written, nobody sees you join |
+| Call join listen | Join listen in a room with an active unencrypted Element Call | Others see you in the call; tiles for camera/screenshare, audio plays, local published tracks = 0, no mic/camera prompt |
+| Call volume | Drag mic and screenshare-audio sliders separately | Only that track changes, 0–100%, persists across rejoin; screenshare stays stereo |
+| Call leave | Leave call / log out / kill the app | Leave: membership clears at once. Kill: delayed leave clears it within ~30s (else 4h legacy / 1h sticky expiry) |
+| Call encrypted | Open 📞 in an encrypted room with a call | Warning shown before joining; media may be black/silent (no E2EE keys yet) |
+| Call fixture | `dotnet run --project Elephano.Tests` | Transport/membership/identity/builder/page-guard checks pass (capture denied, no publish calls in page) |

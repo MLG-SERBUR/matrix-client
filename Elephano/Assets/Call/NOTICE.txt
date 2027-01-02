@@ -1,0 +1,5 @@
+livekit-client.umd.js: LiveKit client SDK for JavaScript, version 2.26.3,
+from https://www.npmjs.com/package/livekit-client (unpkg dist build),
+Apache License 2.0 (see LICENSE-livekit-client.txt). Bundled unmodified
+and inlined into the subscribe-only call page at runtime so no CDN
+ever sees the SFU token and calls work offline.

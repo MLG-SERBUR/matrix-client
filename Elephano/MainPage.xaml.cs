@@ -333,6 +333,20 @@ public sealed partial class MainPage : Page
     private DateTime _inboxRefreshedAt = DateTime.MinValue;
 
     private double _timelineMediaWidth;
+    // Listen-only call state. The WebView instance survives
+    // panel close/reopen while joined (re-adding a native
+    // WebView can reload the page and drop the SFU connection),
+    // so the call panel is never re-rendered wholesale while a
+    // session is live — only its status line updates.
+    private CallSession? _callSession;
+    private Microsoft.UI.Xaml.Controls.WebView2? _callWebView;
+    private TaskCompletionSource<bool>? _callPageReady;
+    private List<RtcTransport> _callTransports = new();
+    private List<string> _callNotes = new();
+    private string _callStatus = "";
+    private bool _callBusy;
+    private TextBlock? _callStatusText;
+    private static string? _livekitJs;
     public MainPage()
     {
         InitializeComponent();
@@ -2271,14 +2285,258 @@ public sealed partial class MainPage : Page
         }
     }
 
-    private void Call_Click(object sender, RoutedEventArgs e) =>
-        ShowPanel("Call", new UIElement[]
+    // Call panel: read-only discovery/roster on open; the only
+    // write in the whole feature is membership, from the
+    // explicit Join listen button. No mic/camera/screen is
+    // ever published (see Call.cs / docs/calls.md).
+    private async void Call_Click(object sender, RoutedEventArgs e)
+    {
+        if (_callSession != null) { RenderCallPanel(); return; }
+        RenderCallPanel();
+        await RefreshCallAsync();
+    }
+
+    private async Task RefreshCallAsync()
+    {
+        if (_current == null || _callBusy) return;
+        var room = _current;
+        _callBusy = true;
+        _callStatus = "Checking call state + transports (read-only)…";
+        RenderCallPanel();
+        try
         {
-            Text(_current == null
-                ? "No active call. Select a room first."
-                : $"No active call in {_current.Name}."),
-            Text("Calling is not available in this build yet."),
-        });
+            await _client.FetchCallStateAsync(room);
+            var (transports, notes) =
+                await _client.DiscoverTransportsAsync();
+            _callTransports = transports;
+            _callNotes = notes;
+            _callStatus = "";
+        }
+        catch (Exception ex)
+        {
+            _callStatus = "Call check failed: " + HumanError(ex);
+        }
+        finally
+        {
+            _callBusy = false;
+            if (_panelKind == "call" && _callSession == null)
+                RenderCallPanel();
+        }
+    }
+
+    private void RenderCallPanel()
+    {
+        var body = new List<UIElement>();
+        var room = _callSession != null
+            ? _client.Rooms.GetValueOrDefault(_callSession.RoomId)
+            : _current;
+        if (room == null && _callSession == null)
+        {
+            body.Add(Text("Select a room first."));
+            ShowPanel("Call", body, "call");
+            return;
+        }
+        body.Add(Text(_callSession != null
+            ? $"Listening in {_callSession.RoomName} "
+                + $"({(_callSession.Sticky ? "sticky m.rtc.member" : "legacy call.member")}, "
+                + "subscribe-only)"
+            : $"Call in {room!.Name}"));
+        if (room is { Encrypted: true } || room is { CallSlotEncryption: true })
+            body.Add(Text("🔒 Encrypted room: call media is "
+                + "end-to-end encrypted and Elephano has no E2EE "
+                + "keys yet — joining may show black/silent tiles."));
+        var members = room != null
+            ? _client.ActiveCallMembers(room) : new List<CallMember>();
+        body.Add(Text(members.Count == 0
+            ? "Nobody is in the call right now."
+            : $"In the call ({members.Count}):"));
+        foreach (var m in members)
+            body.Add(Text("• " + RoomVm.NameOf(room, m.UserId)
+                + (m.DeviceId.Length > 0 ? $" ({m.DeviceId})" : "")
+                + (m.Intent.Length > 0 ? $" · {m.Intent}" : "")
+                + (m.Sticky ? " · sticky" : "")
+                + (m.Transports.Count > 0
+                    ? " · " + string.Join(", ",
+                        m.Transports.Select(t => t.Describe()))
+                    : "")));
+        if (_callSession == null)
+        {
+            body.Add(Text(_callTransports.Count == 0
+                ? "Discovered transports: none yet."
+                : "Discovered transports: " + string.Join(", ",
+                    _callTransports.Select(t => t.Describe()))));
+            foreach (var note in _callNotes)
+                body.Add(Text("· " + note));
+            body.Add(Text("Join listen announces your membership "
+                + "(others see you in the call) and subscribes to "
+                + "audio/video/screenshare. Your microphone, "
+                + "camera and screen are never published, and no "
+                + "chat message is sent."));
+            var join = new Button
+            {
+                Content = _callBusy ? "Working…" : "Join listen",
+                IsEnabled = !_callBusy && room != null
+                    && MatrixClient.SfuTargets(members,
+                        _callTransports).Count > 0,
+            };
+            join.Click += async (_, _) => await JoinListenAsync();
+            var refresh = new Button
+            { Content = "Refresh", IsEnabled = !_callBusy };
+            refresh.Click += async (_, _) =>
+                await RefreshCallAsync();
+            body.Add(join);
+            body.Add(refresh);
+        }
+        else
+        {
+            foreach (var warning in _callSession.Warnings)
+                body.Add(Text("⚠ " + warning));
+            if (_callWebView != null) body.Add(_callWebView);
+            var leave = new Button
+            { Content = "Leave call", IsEnabled = !_callBusy };
+            leave.Click += async (_, _) => await LeaveListenAsync();
+            body.Add(leave);
+        }
+        _callStatusText = Text(_callStatus);
+        body.Add(_callStatusText);
+        ShowPanel("Call", body, "call");
+    }
+
+    private void SetCallStatus(string text)
+    {
+        _callStatus = text;
+        if (_callStatusText != null) _callStatusText.Text = text;
+    }
+
+    private static string LivekitJs()
+    {
+        if (_livekitJs != null) return _livekitJs;
+        using var stream = typeof(MainPage).Assembly
+            .GetManifestResourceStream(
+                "Elephano.livekit-client.umd.js")
+            ?? throw new InvalidOperationException(
+                "bundled livekit-client JS missing");
+        using var reader = new System.IO.StreamReader(stream);
+        return _livekitJs = reader.ReadToEnd();
+    }
+
+    private async Task JoinListenAsync()
+    {
+        if (_current == null || _callBusy || _callSession != null)
+            return;
+        var room = _current;
+        _callBusy = true;
+        _callStatus = "Joining listen-only…";
+        RenderCallPanel();
+        try
+        {
+            var session = await _client.JoinListenAsync(
+                room, _callTransports);
+            _callSession = session;
+            _callPageReady = new TaskCompletionSource<bool>();
+            var webView = new Microsoft.UI.Xaml.Controls.WebView2 { Height = 460 };
+            _callWebView = webView;
+            webView.WebMessageReceived += (_, args) =>
+            {
+                try
+                {
+                    var msg = System.Text.Json.JsonDocument.Parse(
+                        args.WebMessageAsJson).RootElement;
+                    // Android bridge stringifies twice.
+                    if (msg.ValueKind
+                        == System.Text.Json.JsonValueKind.String)
+                        msg = System.Text.Json.JsonDocument.Parse(
+                            msg.GetString()!).RootElement;
+                    var kind = msg.TryGetProperty("kind", out var k)
+                        ? k.GetString() : null;
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (kind == "ready")
+                            _callPageReady?.TrySetResult(true);
+                        else if (kind == "status"
+                            && msg.TryGetProperty("text", out var t))
+                            SetCallStatus(t.GetString() ?? "");
+                        else if (kind == "error"
+                            && msg.TryGetProperty("text", out var et))
+                            SetCallStatus("⚠ " + et.GetString());
+                        else if (kind == "connected")
+                            SetCallStatus("Listening "
+                                + "(subscribe-only).");
+                    });
+                }
+                catch { /* page messages are advisory */ }
+            };
+            RenderCallPanel();
+            await webView.EnsureCoreWebView2Async();
+            webView.NavigateToString(CallPage.Html(LivekitJs()));
+            // Ready message, with a timeout fallback: the join
+            // script is idempotent enough to run after load.
+            await Task.WhenAny(_callPageReady.Task,
+                Task.Delay(TimeSpan.FromSeconds(10)));
+            var cfg = System.Text.Json.JsonSerializer.Serialize(
+                new Dictionary<string, object?>
+                {
+                    ["connections"] = session.Connections.Select(c =>
+                        new Dictionary<string, object?>
+                        {
+                            ["url"] = c.Url,
+                            ["jwt"] = c.Jwt,
+                            ["label"] = c.Label,
+                        }).ToList(),
+                    ["names"] = session.Names,
+                });
+            await webView.ExecuteScriptAsync(
+                $"window.elephanoJoin({cfg})");
+            SetCallStatus("Listening (subscribe-only) in "
+                + session.RoomName + ".");
+        }
+        catch (Exception ex)
+        {
+            _callStatus = "Join listen failed: " + HumanError(ex);
+            if (_callSession != null)
+            {
+                try { await _client.LeaveListenAsync(_callSession); }
+                catch { }
+                _callSession = null;
+                _callWebView = null;
+            }
+        }
+        finally
+        {
+            _callBusy = false;
+            if (_panelKind == "call") RenderCallPanel();
+        }
+    }
+
+    private async Task LeaveListenAsync()
+    {
+        if (_callSession == null || _callBusy) return;
+        _callBusy = true;
+        try
+        {
+            if (_callWebView != null)
+                try
+                {
+                    await _callWebView.ExecuteScriptAsync(
+                        "window.elephanoLeave()");
+                }
+                catch { }
+            await _client.LeaveListenAsync(_callSession);
+            _callStatus = "Left the call.";
+        }
+        catch (Exception ex)
+        {
+            _callStatus = "Leave failed (membership will "
+                + "expire): " + HumanError(ex);
+        }
+        finally
+        {
+            _callSession = null;
+            _callWebView = null;
+            _callBusy = false;
+            if (_panelKind == "call") RenderCallPanel();
+        }
+    }
 
     private void ShowPanel(string title, IEnumerable<UIElement> body,
         string kind = "")
@@ -3058,6 +3316,12 @@ public sealed partial class MainPage : Page
         logout.Click += async (_, _) =>
         {
             _syncCts?.Cancel();
+            if (_callSession != null)
+            {
+                try { await _client.LeaveListenAsync(_callSession); }
+                catch { }
+                _callSession = null; _callWebView = null;
+            }
             await _client.LogoutAsync();
             // Clear every stale surface: header, rail, room list,
             // search, status, panels — nothing from the old
@@ -3198,7 +3462,7 @@ public sealed partial class MainPage : Page
         {
             profile,
             Row("☁", "Sliding sync", "MSC4186 (simplified)"),
-            Row("🔒", "Sending", "Sending disabled — read-only"),
+            Row("🔒", "Sending", "Chat sending disabled; call membership only from Join listen"),
             logout,
         }, "settings");
     }

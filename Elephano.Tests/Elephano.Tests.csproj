@@ -13,6 +13,7 @@
   <ItemGroup>
     <!-- The real sync parser, linked, not copied. -->
     <Compile Include="..\Elephano\Matrix.cs" Link="Matrix.cs" />
+    <Compile Include="..\Elephano\Call.cs" Link="Call.cs" />
     <None Include="sync-fixture.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

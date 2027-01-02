@@ -45,8 +45,14 @@ groups/replied-to-you/wrapping chips/auto-refresh/scroll
 preserved on load more, search avatar/time/snippet rows with
 focus + visible errors, settings own avatar/name, logout clears
 header/rail/search/status, transient status returns to synced,
-narrow single-pane layout under 760px. Sending disabled as a testing precaution (no send
-endpoints called). Token storage: Windows Credential Locker;
+narrow single-pane layout under 760px. Chat sending disabled as a testing precaution. Calls:
+listen-only MatrixRTC (transport discovery v1/unstable/
+well-known, legacy + sticky membership only from the explicit
+Join listen button, subscribe-only LiveKit in a WebView with
+bundled livekit-client JS, multiview tiles, per-track volume,
+stereo screenshare receive; no mic/camera/screen publishing;
+encrypted-room media undecryptable until E2EE). See
+docs/calls.md. Token storage: Windows Credential Locker;
 app-private file elsewhere. Media soak mode retained.
 Encrypted rooms show placeholders (no E2EE yet).
 

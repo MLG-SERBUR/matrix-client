@@ -36,7 +36,15 @@
     -->
     <UnoFeatures>
       Skia;
+      WebView;
     </UnoFeatures>
   </PropertyGroup>
 
+  <ItemGroup>
+    <!-- Bundled LiveKit JS SDK for the subscribe-only call page
+         (see Assets/Call/NOTICE.txt). Embedded so every head
+         carries it; inlined into the page at runtime. -->
+    <EmbeddedResource Include="Assets\Call\livekit-client.umd.js"
+                      LogicalName="Elephano.livekit-client.umd.js" />
+  </ItemGroup>
 </Project>
