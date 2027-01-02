@@ -2194,7 +2194,7 @@ public sealed partial class MatrixClient
                 var resp = await SendAsync(HttpMethod.Get, path, null, default);
                 if (!resp.IsSuccessStatusCode) continue;
                 var bytes = await resp.Content.ReadAsByteArrayAsync();
-                if (bytes.Length < 1024) continue;
+                if (bytes.Length == 0) continue; // small files are real
                 if (fileJson != null)
                     bytes = MatrixCrypto.DecryptMedia(bytes,
                         JsonDocument.Parse(fileJson).RootElement);

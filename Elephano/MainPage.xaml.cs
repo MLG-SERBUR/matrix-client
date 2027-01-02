@@ -122,8 +122,14 @@ public sealed partial class MainPage : Page
         public Visibility UnreadDividerVisibility => UnreadStart
             ? Visibility.Visible : Visibility.Collapsed;
         public string FileMeta = "";
-        public string FileLabel => (IsAudio ? "🎵 " : "📎 ") + Body
-            + (FileMeta.Length > 0 ? $"  ·  {FileMeta}" : "");
+        private bool _fileBusy;
+        public bool FileBusy { get => _fileBusy;
+            set { _fileBusy = value; Raise(); Raise(nameof(FileLabel)); Raise(nameof(FileEnabled)); } }
+        public bool FileEnabled => !_fileBusy && MediaMxc != null;
+        public string FileLabel => (FileBusy ? "⏳ Downloading… "
+            : IsAudio ? "🎵 " : "📎 ") + Body
+            + (FileMeta.Length > 0 ? $"  ·  {FileMeta}" : "")
+            + (FileBusy ? "" : "  ·  tap to download/open");
         public Visibility FileVisibility => IsFile && Body.Length > 0
             ? Visibility.Visible : Visibility.Collapsed;
         public Visibility ThumbFailedVisibility => ThumbFailed && Thumb == null
@@ -141,7 +147,8 @@ public sealed partial class MainPage : Page
             ? Visibility.Visible : Visibility.Collapsed;
         private string? _videoPath;
         public string? VideoPath { get => _videoPath; set { _videoPath = value; Raise(); Raise(nameof(VideoVisibility)); Raise(nameof(PlayVisibility)); Raise(nameof(VideoSource)); } }
-        public bool IsVideo => MediaMxc != null;
+        public bool IsPlayable;
+        public bool IsVideo => IsPlayable && MediaMxc != null;
         public MediaSource? VideoSource => VideoPath == null ? null
             : MediaSource.CreateFromUri(new Uri(VideoPath));
         public Visibility VideoVisibility => VideoPath != null ? Visibility.Visible : Visibility.Collapsed;
@@ -289,6 +296,8 @@ public sealed partial class MainPage : Page
     private DateTime _forceBottomUntil = DateTime.MinValue;
     private bool _loadingOlder;
     private int _searchSeq;
+    private int _roomSearchSeq;
+    private CancellationTokenSource? _roomSearchCts;
     // Inbox state survives panel close/reopen and failed loads:
     // items already shown are never dropped by an error. All and
     // Highlights cache separately (own items + next_token).
@@ -1084,9 +1093,12 @@ public sealed partial class MainPage : Page
         if (width <= 0) width = ActualWidth;
         _narrow = width < 760;
         ColRooms.Width = new GridLength(_narrow
-            ? (_showRooms ? Math.Max(240, width - 64) : 0)
+            ? (_showRooms
+                && Panel.Visibility != Visibility.Visible
+                ? Math.Max(240, width - 64) : 0)
             : width < 1100 ? 260 : 320);
-        ColMain.Width = _narrow && _showRooms
+        ColMain.Width = _narrow && (_showRooms
+                || Panel.Visibility == Visibility.Visible)
             ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
         ColPanel.Width = Panel.Visibility == Visibility.Visible
             ? new GridLength(_narrow
@@ -1454,10 +1466,11 @@ public sealed partial class MainPage : Page
                 }
                 row.Refresh();
             }
-            if (e.MsgType is "m.video" or "m.audio" && e.MediaMxc != null
-                && row.MediaMxc != e.MediaMxc)
+            if (e.MsgType is "m.video" or "m.audio" or "m.file"
+                && e.MediaMxc != null && row.MediaMxc != e.MediaMxc)
             {
                 row.MediaMxc = e.MediaMxc;
+                row.IsPlayable = e.MsgType is "m.video" or "m.audio";
                 row.MediaName = e.Filename ?? e.Body;
                 row.FileJson = e.FileJson;
                 row.Refresh();
@@ -2100,6 +2113,7 @@ public sealed partial class MainPage : Page
             _pinnedBottom, _selectedSpaceId);
         Panel.Visibility = Visibility.Collapsed;
         _panelKind = "";
+        _showRooms = false; // narrow: jump lands on timeline pane
         ApplyLayout();
         SetStatus("jumping…");
         bool ensured;
@@ -2212,8 +2226,115 @@ public sealed partial class MainPage : Page
         Pass(3);
     }
 
-    private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) =>
+    private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e)
+    {
         Refresh(_client.Rooms.Keys.ToList());
+        _ = RunRoomSearchAsync(RoomSearch.Text);
+    }
+
+    // Eleflant parity: typing in the room-list box shows message
+    // hits inline under the filtered rooms (local loaded hits at
+    // once, then server hits merged), scoped to the selected
+    // space; Enter still opens the full search panel. Clearing
+    // the box hides the hits. Stale terms never overwrite newer.
+    private async Task RunRoomSearchAsync(string raw)
+    {
+        int seq = ++_roomSearchSeq;
+        _roomSearchCts?.Cancel();
+        var cts = _roomSearchCts = new CancellationTokenSource();
+        var term = raw.Trim();
+        if (term.Length == 0)
+        {
+            RoomSearchHits.Children.Clear();
+            RoomSearchHitsBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+        MatrixRoom? space = _selectedSpaceId != null
+            && _client.Rooms.TryGetValue(_selectedSpaceId, out var sp)
+            ? sp : null;
+        var scopeIds = space == null ? null
+            : DescendantIds(space)
+                .Where(id => _client.Rooms.TryGetValue(id, out var r)
+                    && !r.IsSpaceRoom)
+                .ToHashSet();
+        if (scopeIds is { Count: 0 }) scopeIds = null;
+        var local = _client.LocalSearch(term, scopeIds);
+        void Render(List<(MatrixRoom Room, MatrixEvent Event)> hits,
+            string note)
+        {
+            RoomSearchHits.Children.Clear();
+            RoomSearchHits.Children.Add(Text("Messages"));
+            if (note.Length > 0)
+                RoomSearchHits.Children.Add(Text(note));
+            foreach (var h in hits.Take(50))
+                RoomSearchHits.Children.Add(
+                    SearchRow(h.Room, h.Event, term));
+            RoomSearchHitsBar.Visibility = Visibility.Visible;
+        }
+        Render(local, "Searching…");
+        await Task.Delay(350);
+        if (seq != _roomSearchSeq) return;
+        List<(MatrixRoom Room, MatrixEvent Event)> server;
+        string? error = null;
+        try { server = await _client.SearchAsync(term, scopeIds, cts.Token); }
+        catch (OperationCanceledException) { return; }
+        catch (Exception ex)
+        {
+            server = new();
+            error = ex is TimeoutException
+                ? "Server search timed out — loaded matches:"
+                : "Server search failed — loaded matches:";
+        }
+        if (seq != _roomSearchSeq) return;
+        var hits = MatrixClient.MergeSearchHits(server, local);
+        Render(hits, error ?? (hits.Count == 0 ? "No message results."
+            : server.Count == 0 && local.Count > 0
+                ? "Matches from loaded messages:" : ""));
+    }
+
+    // File/audio tile tap: authenticated download (encrypted
+    // attachments decrypted + hash-verified in DownloadAsync),
+    // then open with the OS default app. Busy disables repeat
+    // taps; failure stays on the status line and tap retries.
+    private async void FileTile_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not Row row
+            || row.MediaMxc == null || row.FileBusy) return;
+        row.FileBusy = true;
+        SetStatus("downloading " + row.MediaName + "…");
+        try
+        {
+            var file = await _client.DownloadAsync(
+                row.MediaMxc, row.MediaName, row.FileJson);
+            if (file == null)
+            {
+                SetStatus("download failed: " + row.MediaName
+                    + " — tap to retry");
+                return;
+            }
+            bool opened = false;
+            try
+            {
+                opened = await Windows.System.Launcher
+                    .LaunchUriAsync(new Uri(file));
+            }
+            catch { }
+            if (!opened)
+            {
+                try
+                {
+                    System.Diagnostics.Process.Start(
+                        new System.Diagnostics.ProcessStartInfo(file)
+                        { UseShellExecute = true });
+                    opened = true;
+                }
+                catch { }
+            }
+            SetStatus(opened ? "opened " + row.MediaName
+                : "downloaded to " + file + " — no app opened it");
+        }
+        finally { row.FileBusy = false; }
+    }
 
     // Enter in the room filter searches messages (scoped to the
     // selected space): typing "lamp" in a space only filtered

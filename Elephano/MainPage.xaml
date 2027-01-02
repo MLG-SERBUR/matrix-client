@@ -46,7 +46,7 @@
         <Button Content="⚙" Click="Settings_Click" ToolTipService.ToolTip="Settings" Width="48" Height="40" CornerRadius="20"/>
       </StackPanel>
     </Grid>
-    <Grid x:Name="RoomsPane" Grid.Column="1" RowDefinitions="Auto,Auto,Auto,*" Background="#1E1729">
+    <Grid x:Name="RoomsPane" Grid.Column="1" RowDefinitions="Auto,Auto,Auto,*,Auto" Background="#1E1729">
       <StackPanel Grid.Row="0" Padding="16,14,16,8" Spacing="8">
         <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto">
           <Button x:Name="SpaceBackButton" Grid.Column="0" Content="←" Click="SpaceBack_Click" ToolTipService.ToolTip="Back" Visibility="Collapsed" Margin="0,0,8,0" VerticalAlignment="Center"/>
@@ -61,7 +61,7 @@
           <Button Grid.Column="4" Content="🔍" Click="Search_Click" ToolTipService.ToolTip="Search messages (server)"/>
         </Grid>
         <TextBlock x:Name="SpaceTopic" Text="" Foreground="#B9A8CC" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
-        <TextBox x:Name="RoomSearch" PlaceholderText="Filter rooms — Enter searches messages" TextChanged="RoomSearch_TextChanged" KeyDown="RoomSearch_KeyDown"/>
+        <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms and messages" TextChanged="RoomSearch_TextChanged" KeyDown="RoomSearch_KeyDown"/>
       </StackPanel>
       <Border x:Name="SyncErrorBar" Grid.Row="1" Background="#5C2E2E" CornerRadius="8" Margin="12,0,12,8" Padding="10,8" Visibility="Collapsed">
         <Grid ColumnDefinitions="*,Auto">
@@ -98,6 +98,11 @@
           </Grid>
         </DataTemplate></ListView.ItemTemplate>
       </ListView>
+      <Border x:Name="RoomSearchHitsBar" Grid.Row="4" Background="#1B1426" BorderBrush="#4A3A5E" BorderThickness="0,1,0,0" Visibility="Collapsed">
+        <ScrollViewer MaxHeight="320" VerticalScrollBarVisibility="Auto">
+          <StackPanel x:Name="RoomSearchHits" Padding="10" Spacing="6"/>
+        </ScrollViewer>
+      </Border>
       <TextBlock x:Name="RoomsEmpty" Grid.Row="3" Text="No rooms yet — syncing…"
                  Foreground="#9C8BB5" HorizontalAlignment="Center"
                  VerticalAlignment="Center" TextWrapping="Wrap" Margin="24"/>
@@ -164,8 +169,8 @@
               <Button Content="{Binding SpoilerLabel}" Tag="{Binding}" Click="RevealSpoiler_Click" Visibility="{Binding SpoilerVisibility}" HorizontalAlignment="Left"/>
               <Button Content="{Binding PlayLabel}" Tag="{Binding}" Click="PlayVideo_Click" IsEnabled="{Binding PlayEnabled}" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
               <Button Content="↻ Image failed to load — retry" Tag="{Binding}" Click="RetryThumb_Click" Visibility="{Binding ThumbFailedVisibility}" HorizontalAlignment="Left"/>
-              <Border Background="#241B30" CornerRadius="10" Padding="12" HorizontalAlignment="Left" MaxWidth="520" Visibility="{Binding FileVisibility}">
-                <TextBlock Text="{Binding FileLabel}" Foreground="#F1EAF9" TextWrapping="Wrap"/></Border>
+              <Button Tag="{Binding}" Click="FileTile_Click" IsEnabled="{Binding FileEnabled}" Visibility="{Binding FileVisibility}" HorizontalAlignment="Left" MaxWidth="520" Padding="12" Background="#241B30" CornerRadius="10" ToolTipService.ToolTip="Download and open">
+                <TextBlock Text="{Binding FileLabel}" Foreground="#F1EAF9" TextWrapping="Wrap"/></Button>
               <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="{Binding VideoW}" Height="{Binding VideoH}" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
               <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="{Binding BodyVisibility}"/>
               <Button Content="🔑 Request keys from my other devices" Tag="{Binding}" Click="RequestKeys_Click" Visibility="{Binding RequestKeysVisibility}" HorizontalAlignment="Left"/>
