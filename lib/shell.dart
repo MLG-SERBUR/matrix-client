@@ -307,10 +307,11 @@ class _ShellPageState extends State<ShellPage> {
     // Not built yet (virtualized): estimate by index fraction, then retry.
     final room = _room;
     if (room == null || !_timeline.hasClients) return;
-    final i = room.events.indexWhere((e) => e.id == eventId);
+    final rows = room.timelineEvents;
+    final i = rows.indexWhere((e) => e.id == eventId);
     if (i < 0) return;
     final max = _timeline.position.maxScrollExtent;
-    _timeline.jumpTo(max * i / room.events.length);
+    _timeline.jumpTo(max * i / rows.length);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final ctx2 = _eventKeys[eventId]?.currentContext;
       if (ctx2 != null) {
@@ -430,6 +431,8 @@ class _ShellPageState extends State<ShellPage> {
   /// event is not loaded; on failure stay put with a banner
   /// instead of silently landing nowhere.
   Future<bool> _jumpTo(String roomId, String eventId) async {
+    // An edit jumps to its original message, never its own row.
+    eventId = c.rooms[roomId]?.canonicalIdOf(eventId) ?? eventId;
     setState(() => _status = 'jumping…');
     final loaded = c.rooms[roomId]?.events.any((e) => e.id == eventId) ?? false;
     if (!loaded) {
@@ -611,7 +614,7 @@ class _ShellPageState extends State<ShellPage> {
     // Same target as the Unread divider: messages only, reactions
     // and system events don't count.
     final messages = [
-      for (final e in room.events)
+      for (final e in room.timelineEvents)
         if (e.isMessageLike && !e.isThreadReply) e,
     ];
     if (messages.isEmpty) {
@@ -620,7 +623,8 @@ class _ShellPageState extends State<ShellPage> {
     }
     final receiptAt = room.readReceiptEventId == null
         ? -1
-        : messages.indexWhere((e) => e.id == room.readReceiptEventId);
+        : messages.indexWhere(
+            (e) => e.id == room.canonicalIdOf(room.readReceiptEventId!));
     final unread = room.notificationCount;
     final i = receiptAt >= 0 && receiptAt + 1 < messages.length
         ? receiptAt + 1
@@ -1071,7 +1075,7 @@ class _ShellPageState extends State<ShellPage> {
         ...server.where((h) => visibleIds.contains(h.$1))
       else
         for (final r in _visibleRooms)
-          for (final e in r.events)
+          for (final e in r.timelineEvents)
             if (e.isMessageLike &&
                 (e.displayBody.toLowerCase().contains(q) ||
                     e.previewText.toLowerCase().contains(q)))
@@ -1168,8 +1172,11 @@ class _ShellPageState extends State<ShellPage> {
     // Unread divider target: first unread message (reactions,
     // system events and thread replies don't count), via read
     // receipt when known.
+    // Folded rows: an edit shows once, as its original with
+    // the newer body — never original+edit as two messages.
+    final rows = room.timelineEvents;
     final messages = [
-      for (final e in room.events)
+      for (final e in rows)
         if (e.isMessageLike && !e.isThreadReply) e,
     ];
     // Main timeline rows: thread replies live in the thread
@@ -1177,7 +1184,7 @@ class _ShellPageState extends State<ShellPage> {
     // reactions aggregate under their target, hidden system
     // events get no row (and no stray date divider).
     final visible = [
-      for (final e in room.events)
+      for (final e in rows)
         if (!e.isReaction &&
             !e.isPollResponse &&
             !e.isPollEnd &&
@@ -1189,7 +1196,8 @@ class _ShellPageState extends State<ShellPage> {
     if (room.notificationCount > 0 && messages.isNotEmpty) {
       final receiptAt = room.readReceiptEventId == null
           ? -1
-          : messages.indexWhere((e) => e.id == room.readReceiptEventId);
+          : messages.indexWhere(
+              (e) => e.id == room.canonicalIdOf(room.readReceiptEventId!));
       unreadId = receiptAt >= 0 && receiptAt + 1 < messages.length
           ? messages[receiptAt + 1].id
           : messages[(messages.length - room.notificationCount)
@@ -1197,7 +1205,7 @@ class _ShellPageState extends State<ShellPage> {
               .id;
     }
     final reactions = room.reactions;
-    final byId = {for (final e in room.events) e.id: e};
+    final byId = {for (final e in rows) e.id: e};
     final threadsByRoot = {for (final t in room.threads) t.rootId: t};
     final receipts = room.receiptsByEvent(c.session?.userId ?? '');
     // Group consecutive messages from the same sender within
@@ -1496,8 +1504,13 @@ class _ShellPageState extends State<ShellPage> {
       List<String> receiptUsers = const [],
       bool inThread = false}) {
     // Reactions / poll votes aggregate under their target,
-    // never as own rows.
-    if (e.isReaction || e.isPollResponse || e.isPollEnd) {
+    // never as own rows. A raw edit likewise folds into its
+    // original (an orphan edit arrives already canonicalized
+    // to the original id, so it still renders).
+    if (e.isReaction ||
+        e.isPollResponse ||
+        e.isPollEnd ||
+        (e.isEdit && e.id != e.canonicalId)) {
       return const SizedBox.shrink();
     }
     if (e.isSystemEvent) {
@@ -1996,7 +2009,7 @@ class _ShellPageState extends State<ShellPage> {
                             : n.event.sender);
                     final body = n.event.previewText;
                     final replyToMine = n.event.replyToId != null &&
-                        (room?.events.any((e) =>
+                        (room?.timelineEvents.any((e) =>
                                 e.id == n.event.replyToId &&
                                 e.sender == userId) ??
                             false);

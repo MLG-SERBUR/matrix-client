@@ -11,7 +11,10 @@ notifications API (All / Highlights / this-room filters, date
 grouping, pagination, jump-to-event with context fetch),
 read-only pinned messages panel (m.room.pinned_events, jump in
 context with back-navigation), jump-to-unread, scroll-to-bottom,
-server search with loaded fallback, sync status line.
+server search with loaded fallback, sync status line. Edited
+messages (m.replace) canonicalize to the original everywhere —
+timeline, inbox, search, threads, gallery: one row with the
+newer body under the original id, never original+edit duplicates.
 
 Read-only feature batch: threads (list from loaded replies +
 GET /threads, thread timeline from root context + m.thread

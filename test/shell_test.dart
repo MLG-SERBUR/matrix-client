@@ -1057,23 +1057,28 @@ void main() {
         findsOneWidget);
     expect(find.text('Start of loaded history'), findsOneWidget);
     expect(find.text('👍 2'), findsOneWidget);
-    expect(find.textContaining('↩ Mina: original text'), findsOneWidget);
+    // Reply quote shows the edited body, like the message row.
+    expect(find.textContaining('↩ Mina: fixed text'), findsOneWidget);
     expect(find.text('my reply'), findsOneWidget);
     expect(find.textContaining('<@mina'), findsNothing);
     expect(find.text('second in a row'), findsOneWidget);
-    // Grouped: Mina header for orig/edit/audio only, not the
-    // consecutive second message.
-    expect(find.textContaining('Mina  '), findsNWidgets(3));
+    // Grouped: Mina header for orig/audio only, not the
+    // consecutive second message. The edit folds into the
+    // original row: no second message, no old body.
+    expect(find.textContaining('Mina  '), findsNWidgets(2));
     expect(find.text('fixed text'), findsOneWidget);
+    expect(find.text('original text'), findsNothing);
     expect(find.text('(edited)'), findsOneWidget);
     expect(find.text('Message deleted'), findsOneWidget);
     expect(find.text('voice.ogg'), findsOneWidget);
     expect(find.textContaining('2.0 KiB'), findsOneWidget);
     // Search clear button.
-    await t.enterText(find.byType(TextField).first, 'original');
+    await t.enterText(find.byType(TextField).first, 'fixed');
     await t.pump();
     expect(find.byTooltip('Clear search'), findsOneWidget);
-    expect(find.textContaining('Mina: original text'), findsWidgets);
+    // Edited body found once, not original+edit duplicates
+    // (exact text: the reply quote carries a ↩ prefix).
+    expect(find.text('Mina: fixed text'), findsOneWidget);
     await t.tap(find.byTooltip('Clear search'));
     await t.pump();
     expect(find.byTooltip('Clear search'), findsNothing);

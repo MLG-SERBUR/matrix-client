@@ -28,7 +28,8 @@ class MxEvent {
       {this.stateKey,
       this.prevContent = const {},
       this.redacted = false,
-      this.unsigned = const {}});
+      this.unsigned = const {},
+      this.wasEdited = false});
   final String id, sender;
   // Mutable: a decrypted m.room.encrypted event takes on the inner
   // type/content in place, so timeline, search, inbox, media,
@@ -53,6 +54,11 @@ class MxEvent {
 
   /// unsigned.redacted_because present: content is stripped.
   final bool redacted;
+
+  /// This row is an original with a later edit folded in
+  /// ([MxRoom.timelineEvents]): content already carries the
+  /// replacement, so only the "(edited)" marker remains.
+  final bool wasEdited;
   String get body => (content['body'] ?? '') as String;
   String? get msgtype => content['msgtype'] as String?;
 
@@ -294,7 +300,16 @@ class MxEvent {
   /// Thread replies render in the thread view, not the main
   /// timeline — including is_falling_back ones, which only exist
   /// so non-thread clients still show something.
-  String? get threadRootId => relType == 'm.thread' ? relatesToId : null;
+  String? get threadRootId {
+    if (relType == 'm.thread') return relatesToId;
+    // An edit's replacement may carry the thread relation.
+    final rel = _newContent?['m.relates_to'];
+    if (rel is Map && rel['rel_type'] == 'm.thread') {
+      return rel['event_id'] as String?;
+    }
+    return null;
+  }
+
   bool get isThreadReply => threadRootId != null;
 
   Map<String, dynamic> get _bundledThread {
@@ -400,7 +415,63 @@ class MxEvent {
     return null;
   }
 
-  bool get edited => _newContent != null;
+  /// An edit event (m.replace): the same message as its
+  /// original, never a row of its own when the original is
+  /// loaded. Elephano 24661f3 canonicalizes it to the original
+  /// for inbox/search dedupe; the timeline folds it in.
+  bool get isEdit =>
+      relType == 'm.replace' && (relatesToId?.isNotEmpty ?? false);
+
+  /// Id this event is shown/jumped to as: an edit is its
+  /// original.
+  String get canonicalId => isEdit ? relatesToId! : id;
+
+  bool get edited => wasEdited || isEdit;
+
+  /// Same event under another id (an edit shown as its
+  /// original, so taps/highlights land on the message).
+  MxEvent withId(String newId) => MxEvent(newId, type, sender, ts, content,
+      stateKey: stateKey,
+      prevContent: prevContent,
+      redacted: redacted,
+      unsigned: unsigned,
+      wasEdited: wasEdited)
+    ..wasEncrypted = wasEncrypted
+    ..decryptError = decryptError
+    ..encryptedSessionId = encryptedSessionId
+    ..encryptedSenderKey = encryptedSenderKey;
+
+  /// This original with [edit]'s replacement folded in: newer
+  /// body/content, original id/ts/sender and reply/thread
+  /// relation. m.new_content is the complete replacement
+  /// content; without it the edit's '* ...' fallback body is.
+  MxEvent foldedWith(MxEvent edit) {
+    final replacement = edit._newContent;
+    final merged = <String, dynamic>{
+      ...content,
+      if (replacement != null) ...replacement,
+      if (replacement == null) 'body': edit.displayBody,
+    }..remove('m.new_content');
+    // The original's relation (reply/thread) wins; a
+    // replacement rarely carries one, and m.replace itself
+    // must not survive or this row reads as an edit again.
+    final rel = content['m.relates_to'];
+    if (rel != null) {
+      merged['m.relates_to'] = rel;
+    } else if ((merged['m.relates_to'] as Map?)?['rel_type'] == 'm.replace') {
+      merged.remove('m.relates_to');
+    }
+    return MxEvent(id, type, sender, ts, merged,
+        stateKey: stateKey,
+        prevContent: prevContent,
+        redacted: redacted,
+        unsigned: unsigned,
+        wasEdited: true)
+      ..wasEncrypted = wasEncrypted
+      ..decryptError = decryptError
+      ..encryptedSessionId = encryptedSessionId
+      ..encryptedSenderKey = encryptedSenderKey;
+  }
 
   /// Body as shown: edit replacement wins over the '* ...'
   /// fallback, and the rich-reply fallback quote ('> <@..> ...'
@@ -408,6 +479,11 @@ class MxEvent {
   /// renders separately (Elephano parity).
   String get displayBody {
     var text = (_newContent?['body'] as String?) ?? body;
+    // Edit without m.new_content: body is the '* new text'
+    // fallback; the marker is not part of the message.
+    if (isEdit && _newContent == null && text.startsWith('* ')) {
+      text = text.substring(2);
+    }
     // Bridges append a literal '(edited)' to the replacement
     // body; the shell adds its own marker, so strip the body's
     // trailing one(s) or it shows twice.
@@ -478,23 +554,30 @@ class MxEvent {
   }
 
   /// Event id this message replies to (m.in_reply_to), if any.
+  /// An edit's replacement may carry it instead.
   String? get replyToId {
-    final rel = content['m.relates_to'];
-    if (rel is Map) {
-      final inReplyTo = rel['m.in_reply_to'];
-      if (inReplyTo is Map) return inReplyTo['event_id'] as String?;
+    for (final c in [content, _newContent]) {
+      final rel = c?['m.relates_to'];
+      if (rel is Map) {
+        final inReplyTo = rel['m.in_reply_to'];
+        if (inReplyTo is Map) return inReplyTo['event_id'] as String?;
+      }
     }
     return null;
   }
 
   bool mentions(String userId) {
-    final m = content['m.mentions'];
+    // Replacement mentions win outright: an edit that removes
+    // the mention must not resurrect it from the outer content.
+    final m = (_newContent ?? content)['m.mentions'];
     if (m is Map && m['user_ids'] is List) {
       if ((m['user_ids'] as List).contains(userId)) return true;
     }
     // Plain-text fallbacks, as Elephano's local inbox scan does:
-    // full MXID or @localpart.
-    return body.contains(userId) || body.contains('@${_local(userId)}');
+    // full MXID or @localpart, in the body as shown (an edit
+    // that adds/removes the mention counts by its new body).
+    final text = displayBody;
+    return text.contains(userId) || text.contains('@${_local(userId)}');
   }
 
   factory MxEvent.fromJson(Map<String, dynamic> j) => MxEvent(
@@ -674,8 +757,57 @@ class MxRoom {
   /// like [pinnedCache] so listing threads does not splice old
   /// roots into the timeline. Opening a thread loads context.
   final threadCache = <String, MxEvent>{};
-  MxEvent? eventById(String id) {
+
+  /// Canonical id for a loaded event id: an edit id resolves
+  /// to its original; unknown ids pass through.
+  String canonicalIdOf(String id) {
     for (final e in events) {
+      if (e.id == id) return e.canonicalId;
+    }
+    return id;
+  }
+
+  /// Timeline rows with edits canonicalized to their original
+  /// (Elephano 24661f3): the latest same-sender edit folds into
+  /// the original row (newer body, original id/ts), the edit
+  /// event itself gets no row. An edit whose original is not
+  /// loaded still shows once, under the original's id, so the
+  /// message is not lost and jumps land on it. A redacted
+  /// original stays deleted; a redacted or other-sender edit
+  /// changes nothing.
+  List<MxEvent> get timelineEvents {
+    final byId = {for (final e in events) e.id: e};
+    final latestEdit = <String, MxEvent>{};
+    for (final e in events) {
+      if (!e.isEdit || e.redacted) continue;
+      // Only the original's sender can edit it; a bogus edit
+      // must not shadow an earlier valid one.
+      final orig = byId[e.canonicalId];
+      if (orig != null && e.sender != orig.sender) continue;
+      final prev = latestEdit[e.canonicalId];
+      if (prev == null || e.ts >= prev.ts) latestEdit[e.canonicalId] = e;
+    }
+    final out = <MxEvent>[];
+    for (final e in events) {
+      if (e.isEdit) {
+        // Orphan edit (original unloaded): latest one shows as
+        // the original. Otherwise it folded into that row.
+        if (!byId.containsKey(e.canonicalId) &&
+            identical(latestEdit[e.canonicalId], e)) {
+          out.add(e.withId(e.canonicalId));
+        }
+        continue;
+      }
+      final edit = latestEdit[e.id];
+      out.add(edit != null && !e.redacted && edit.sender == e.sender
+          ? e.foldedWith(edit)
+          : e);
+    }
+    return out;
+  }
+
+  MxEvent? eventById(String id) {
+    for (final e in timelineEvents) {
       if (e.id == id) return e;
     }
     return pinnedCache[id] ?? threadCache[id];
@@ -743,7 +875,7 @@ class MxRoom {
   String get displayName => name.isNotEmpty ? name : (alias ?? id);
   int get lastTs => events.isEmpty ? 0 : events.last.ts;
   String get preview {
-    for (final e in events.reversed) {
+    for (final e in timelineEvents.reversed) {
       if (e.isMessageLike && !e.isThreadReply) {
         final who = memberNames[e.sender] ?? _local(e.sender);
         return '$who: ${e.previewText}';
@@ -756,8 +888,11 @@ class MxRoom {
   /// root, plus roots carrying a bundled thread summary, plus
   /// /threads-fetched roots. Newest activity first.
   List<MxThread> get threads {
+    // Folded rows: an edited root/reply shows its new body,
+    // the edit itself is neither a reply nor a root.
+    final rows = timelineEvents;
     final repliesByRoot = <String, List<MxEvent>>{};
-    for (final e in events) {
+    for (final e in rows) {
       final rootId = e.threadRootId;
       if (rootId != null && e.isMessageLike) {
         repliesByRoot.putIfAbsent(rootId, () => []).add(e);
@@ -765,12 +900,14 @@ class MxRoom {
     }
     final rootIds = <String>{
       ...repliesByRoot.keys,
-      for (final e in [...events, ...threadCache.values])
+      for (final e in [...rows, ...threadCache.values])
         if (e.bundledThreadCount > 0) e.id,
     };
+    final rowById = {for (final e in rows) e.id: e};
     final out = <MxThread>[];
     for (final rootId in rootIds) {
-      final root = eventById(rootId);
+      final root =
+          rowById[rootId] ?? pinnedCache[rootId] ?? threadCache[rootId];
       final replies = repliesByRoot[rootId] ?? const <MxEvent>[];
       final bundledLatest = root?.bundledThreadLatest;
       final latest = replies.isNotEmpty &&
@@ -873,16 +1010,18 @@ class MxRoom {
   /// at or before it; a receipt for an unloaded event is skipped
   /// rather than guessed. Thread receipts stay in their thread.
   Map<String, List<String>> receiptsByEvent(String myUserId) {
-    final indexById = {for (var i = 0; i < events.length; i++) events[i].id: i};
+    final rows = timelineEvents;
+    final indexById = {for (var i = 0; i < rows.length; i++) rows[i].id: i};
     final out = <String, List<String>>{};
     for (final entry in readReceipts.entries) {
       if (entry.key == myUserId) continue;
       final receipt = entry.value;
       if (receipt.threadId != null && receipt.threadId != 'main') continue;
-      final at = indexById[receipt.eventId];
+      // A receipt on an edit lands on the original's row.
+      final at = indexById[canonicalIdOf(receipt.eventId)];
       if (at == null) continue;
       for (var i = at; i >= 0; i--) {
-        final e = events[i];
+        final e = rows[i];
         if (e.isMessageLike && !e.isThreadReply) {
           out.putIfAbsent(e.id, () => []).add(entry.key);
           break;
@@ -897,7 +1036,7 @@ class MxRoom {
 
   /// Gallery items: loaded images/videos/stickers, newest first.
   List<MxEvent> get mediaItems => [
-        for (final e in events.reversed)
+        for (final e in timelineEvents.reversed)
           if (!e.redacted &&
               e.mxc != null &&
               (e.msgtype == 'm.image' || e.msgtype == 'm.video' || e.isSticker))
@@ -974,7 +1113,9 @@ class MxNotification {
   /// maps ({'set_tweak': 'highlight', 'value': true}, sound, ...).
   final List<dynamic> actions;
 
-  String get key => '$roomId\u0000${event.id}';
+  /// Dedupe key: an edit is its original (Elephano 24661f3),
+  /// so original+edit never show as two inbox rows.
+  String get key => '$roomId\u0000${event.canonicalId}';
 
   bool get highlight => actions.any(
       (a) => a is Map && a['set_tweak'] == 'highlight' && a['value'] != false);
@@ -1000,43 +1141,99 @@ class MxNotificationsPage {
 
 /// Inbox list: server notifications merged with mentions already in
 /// loaded timelines (which can be newer than the last server page),
-/// deduped by room+event — the server entry wins, it carries the
-/// real read flag — newest first.
+/// deduped by room+canonical event — an edit is its original
+/// (Elephano 24661f3), so original+edit from the server page and
+/// the local scan collapse to one row: the newer (edited) body,
+/// under the original id so the row jumps to the message, with
+/// the server entry's read/highlight flags. Newest first.
 List<MxNotification> mergeNotifications(
     List<MxNotification> server, Iterable<MxRoom> rooms, String userId) {
   final byKey = <String, MxNotification>{};
+  MxNotification canonical(MxNotification n) => n.event.isEdit
+      ? MxNotification(
+          roomId: n.roomId,
+          event: n.event.withId(n.event.canonicalId),
+          read: n.read,
+          ts: n.ts,
+          actions: n.actions)
+      : n;
+  List<dynamic> withHighlight(MxNotification n, bool highlight) =>
+      highlight && !n.highlight
+          ? [
+              ...n.actions,
+              {'set_tweak': 'highlight', 'value': true},
+            ]
+          : n.actions;
+  void add(MxNotification n, {required bool fromServer}) {
+    final existing = byKey[n.key];
+    if (existing == null) {
+      byKey[n.key] = canonical(n);
+    } else if ((n.event.isEdit && n.ts >= existing.ts) ||
+        // A locally folded row carries the edited body at the
+        // original's ts; it still beats a stale server body.
+        (n.event.wasEdited && !existing.event.edited)) {
+      // Newer edited body wins; a local edit keeps the server
+      // entry's read flag, highlight is sticky either way.
+      byKey[n.key] = MxNotification(
+        roomId: n.roomId,
+        event: n.event.withId(n.event.canonicalId),
+        read: fromServer ? n.read : existing.read,
+        ts: n.event.isEdit ? n.ts : existing.ts,
+        actions: withHighlight(n, existing.highlight),
+      );
+    } else if (fromServer && !n.event.isEdit) {
+      // Server original after its edit (pages are newest
+      // first): it must not downgrade the edited body or the
+      // edit's read state, only contribute its highlight flag.
+      byKey[n.key] = existing.event.edited
+          ? MxNotification(
+              roomId: existing.roomId,
+              event: existing.event,
+              read: existing.read,
+              ts: existing.ts,
+              actions: withHighlight(n, existing.highlight))
+          : n;
+    }
+    // A local duplicate of a server entry changes nothing.
+  }
+
   for (final n in server) {
     if (n.roomId.isEmpty || n.event.id.isEmpty) continue;
-    byKey.putIfAbsent(n.key, () => n);
+    add(n, fromServer: true);
   }
   if (userId.isNotEmpty) {
     for (final r in rooms) {
+      // Folded rows: a mention the edit added counts, one it
+      // removed does not, and original+edit scan once.
+      final rows = r.timelineEvents;
       final mine = {
-        for (final e in r.events)
+        for (final e in rows)
           if (e.sender == userId) e.id,
       };
       // Read state: my read receipt when known, else the same
       // unread-tail approximation as the timeline divider.
       final receiptAt = r.readReceiptEventId == null
           ? -1
-          : r.events.indexWhere((e) => e.id == r.readReceiptEventId);
-      final unreadStart = r.events.length - r.notificationCount;
-      for (var i = 0; i < r.events.length; i++) {
-        final e = r.events[i];
+          : rows.indexWhere(
+              (e) => e.id == r.canonicalIdOf(r.readReceiptEventId!));
+      final unreadStart = rows.length - r.notificationCount;
+      for (var i = 0; i < rows.length; i++) {
+        final e = rows[i];
         if (e.sender == userId || !e.isMessageLike) continue;
         final isReplyToMe = e.replyToId != null && mine.contains(e.replyToId);
         if (!isReplyToMe && !e.mentions(userId)) continue;
-        final n = MxNotification(
-          roomId: r.id,
-          event: e,
-          read: receiptAt >= 0 ? i <= receiptAt : i < unreadStart,
-          ts: e.ts,
-          actions: const [
-            'notify',
-            {'set_tweak': 'highlight', 'value': true},
-          ],
-        );
-        byKey.putIfAbsent(n.key, () => n);
+        add(
+            MxNotification(
+              roomId: r.id,
+              event: e,
+              read: receiptAt >= 0 ? i <= receiptAt : i < unreadStart,
+              ts: e.ts,
+              actions: const [
+                'notify',
+                {'set_tweak': 'highlight', 'value': true},
+              ],
+            ),
+            fromServer: false);
       }
     }
   }
@@ -2543,18 +2740,28 @@ class MatrixClient {
     final results = (((j['search_categories'] as Map?)?['room_events']
             as Map?)?['results'] as List?) ??
         [];
-    final hits = <(String, MxEvent)>[];
+    // Deduped by room+canonical event (Elephano 24661f3):
+    // original+edit hits collapse to the newer body under the
+    // original id, so the hit jumps to the message.
+    final hits = <String, (String, MxEvent)>{};
     for (final item in results) {
       final raw = (item as Map?)?['result'];
       if (raw is! Map) continue;
       final roomId = raw['room_id'] as String?;
       if (roomId == null) continue;
       _room(roomId);
-      final hit = MxEvent.fromJson(raw.cast<String, dynamic>());
-      _decryptEvent(roomId, hit);
-      hits.add((roomId, hit));
+      final e = MxEvent.fromJson(raw.cast<String, dynamic>());
+      _decryptEvent(roomId, e);
+      if (e.id.isEmpty) continue;
+      final key = '$roomId\u0000${e.canonicalId}';
+      final prev = hits[key];
+      if (prev == null ||
+          e.ts > prev.$2.ts ||
+          (e.isEdit && e.ts == prev.$2.ts)) {
+        hits[key] = (roomId, e.withId(e.canonicalId));
+      }
     }
-    return hits;
+    return hits.values.toList();
   }
 
   void startSync() {

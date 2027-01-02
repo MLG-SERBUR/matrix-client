@@ -63,6 +63,7 @@ void main() {
   polishTests();
   pinsTests();
   batchTests();
+  editDedupeTests();
   test('sliding sync parse rooms events counts mentions media', () {
     final c = MatrixClient();
     c.session = Session(
@@ -2218,5 +2219,231 @@ void batchTests() {
           'again https://example.com/a',
     }));
     expect(msg.urls, ['https://example.com/a', 'https://example.com/b']);
+  });
+}
+
+/// Edited-message dedupe (Elephano 24661f3 parity): an m.replace
+/// edit is its original in the timeline, inbox, and search —
+/// newer body, original id, server flags — never two rows.
+void editDedupeTests() {
+  Map<String, dynamic> ev(
+          String id, String sender, int ts, Map<String, dynamic> content,
+          {String type = 'm.room.message', Map<String, dynamic>? unsigned}) =>
+      {
+        'event_id': id,
+        'type': type,
+        'sender': sender,
+        'origin_server_ts': ts,
+        'content': content,
+        if (unsigned != null) 'unsigned': unsigned
+      };
+  Map<String, dynamic> edit(
+          String id, String sender, int ts, String orig, String body,
+          {bool newContent = true}) =>
+      ev(id, sender, ts, {
+        'msgtype': 'm.text',
+        'body': '* $body',
+        if (newContent) 'm.new_content': {'msgtype': 'm.text', 'body': body},
+        'm.relates_to': {'rel_type': 'm.replace', 'event_id': orig}
+      });
+  MatrixClient clientWith(List<Map<String, dynamic>> timeline,
+      {MatrixRequest? request}) {
+    final c = MatrixClient(
+        request: request ?? (m, u, {json, form, auth = true}) async => null);
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'notification_count': 0,
+          'timeline': timeline
+        }
+      }
+    });
+    return c;
+  }
+
+  test('timeline folds edit into original, latest same-sender wins', () {
+    final c = clientWith([
+      ev(r'$orig', '@mina:matrix.org', 1000,
+          {'msgtype': 'm.text', 'body': 'original text'}),
+      edit(r'$edit1', '@mina:matrix.org', 2000, r'$orig', 'first fix'),
+      edit(r'$edit2', '@mina:matrix.org', 3000, r'$orig', 'final text'),
+      // Another sender cannot edit Mina's message.
+      edit(r'$bogus', '@jon:matrix.org', 4000, r'$orig', 'hijacked'),
+      ev(r'$after', '@jon:matrix.org', 5000,
+          {'msgtype': 'm.text', 'body': 'after'})
+    ]);
+    final room = c.rooms['!a:matrix.org']!;
+    final rows = room.timelineEvents;
+    expect(rows.map((e) => e.id), [r'$orig', r'$after']);
+    expect(rows.first.displayBody, 'final text');
+    expect(rows.first.edited, isTrue);
+    expect(rows.first.ts, 1000); // original position/time
+    expect(room.eventById(r'$orig')!.displayBody, 'final text');
+    expect(room.canonicalIdOf(r'$edit2'), r'$orig');
+    expect(room.preview, 'jon: after');
+  });
+
+  test('orphan edit shows once under original id; fallback body', () {
+    final c = clientWith([
+      edit(r'$edit1', '@mina:matrix.org', 2000, r'$orig', 'first fix'),
+      edit(r'$edit2', '@mina:matrix.org', 3000, r'$orig', 'final text',
+          newContent: false)
+    ]);
+    final rows = c.rooms['!a:matrix.org']!.timelineEvents;
+    expect(rows.single.id, r'$orig'); // jump lands on the message
+    expect(rows.single.displayBody, 'final text');
+    expect(rows.single.edited, isTrue);
+    expect(rows.single.canonicalId, r'$orig');
+  });
+
+  test('redacted original stays deleted, its edit hidden', () {
+    final c = clientWith([
+      ev(r'$orig', '@mina:matrix.org', 1000, {}, unsigned: {
+        'redacted_because': {'type': 'm.room.redaction'}
+      }),
+      edit(r'$edit', '@mina:matrix.org', 2000, r'$orig', 'zombie text')
+    ]);
+    final rows = c.rooms['!a:matrix.org']!.timelineEvents;
+    expect(rows.single.id, r'$orig');
+    expect(rows.single.previewText, 'Message deleted');
+  });
+
+  test('edited thread reply folds in thread, not main timeline', () {
+    final c = clientWith([
+      ev(r'$root', '@mina:matrix.org', 1000,
+          {'msgtype': 'm.text', 'body': 'root'}),
+      ev(r'$reply', '@jon:matrix.org', 2000, {
+        'msgtype': 'm.text',
+        'body': 'reply v1',
+        'm.relates_to': {'rel_type': 'm.thread', 'event_id': r'$root'}
+      }),
+      edit(r'$edit', '@jon:matrix.org', 3000, r'$reply', 'reply v2')
+    ]);
+    final room = c.rooms['!a:matrix.org']!;
+    expect(room.timelineEvents.map((e) => e.id), [r'$root', r'$reply']);
+    final thread = room.threadFor(r'$root')!;
+    expect(thread.replies.single.displayBody, 'reply v2');
+    expect(thread.latest!.displayBody, 'reply v2');
+  });
+
+  test('inbox: server original+edit+local scan collapse to one row', () {
+    final c = clientWith([
+      ev(r'$orig', '@mina:matrix.org', 1000, {
+        'msgtype': 'm.text',
+        'body': 'hey @me:matrix.org v1',
+        'm.mentions': {
+          'user_ids': ['@me:matrix.org']
+        }
+      }),
+      ev(r'$edit', '@mina:matrix.org', 2000, {
+        'msgtype': 'm.text',
+        'body': '* hey @me:matrix.org v2',
+        'm.new_content': {
+          'msgtype': 'm.text',
+          'body': 'hey @me:matrix.org v2',
+          'm.mentions': {
+            'user_ids': ['@me:matrix.org']
+          }
+        },
+        'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$orig'}
+      })
+    ]);
+    Map<String, dynamic> notif(String id, int ts,
+            {required bool read,
+            required bool highlight,
+            required Map<String, dynamic> content}) =>
+        {
+          'room_id': '!a:matrix.org',
+          'read': read,
+          'ts': ts,
+          'actions': [
+            'notify',
+            if (highlight) {'set_tweak': 'highlight', 'value': true}
+          ],
+          'event': {
+            'event_id': id,
+            'type': 'm.room.message',
+            'sender': '@mina:matrix.org',
+            'origin_server_ts': ts,
+            'content': content
+          }
+        };
+    // Server page is newest first: edit (unread, no highlight
+    // tweak), then original (read, highlight).
+    final server = [
+      MxNotification.fromJson(
+          notif(r'$edit', 2000, read: false, highlight: false, content: {
+        'msgtype': 'm.text',
+        'body': '* hey @me:matrix.org v2',
+        'm.new_content': {'msgtype': 'm.text', 'body': 'hey @me:matrix.org v2'},
+        'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$orig'}
+      })),
+      MxNotification.fromJson(notif(r'$orig', 1000,
+          read: true,
+          highlight: true,
+          content: {'msgtype': 'm.text', 'body': 'hey @me:matrix.org v1'}))
+    ];
+    final merged = mergeNotifications(server, c.roomList, '@me:matrix.org');
+    expect(merged.single.event.id, r'$orig'); // jumps to the message
+    expect(merged.single.event.previewText, 'hey @me:matrix.org v2');
+    expect(merged.single.read, isFalse); // newest event's read state
+    expect(merged.single.highlight, isTrue); // original's flag kept
+    expect(merged.single.ts, 2000);
+  });
+
+  test('inbox: local scan counts edited mention state once', () {
+    final c = clientWith([
+      // Mention added by the edit counts.
+      ev(r'$a', '@mina:matrix.org', 1000,
+          {'msgtype': 'm.text', 'body': 'plain v1'}),
+      edit(r'$a-edit', '@mina:matrix.org', 2000, r'$a', 'hey @me v2'),
+      // Mention removed by the edit does not count.
+      ev(r'$b', '@mina:matrix.org', 3000,
+          {'msgtype': 'm.text', 'body': 'hey @me v1'}),
+      edit(r'$b-edit', '@mina:matrix.org', 4000, r'$b', 'plain v2')
+    ]);
+    final merged = mergeNotifications([], c.roomList, '@me:matrix.org');
+    expect(merged.single.event.id, r'$a');
+    expect(merged.single.event.previewText, 'hey @me v2');
+  });
+
+  test('search dedupes original+edit to newer body, original id', () async {
+    final c = clientWith([], request: (m, u, {json, form, auth = true}) async {
+      Map<String, dynamic> hit(String id, int ts, Map<String, dynamic> c) => {
+            'result': {
+              'event_id': id,
+              'room_id': '!a:matrix.org',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': c
+            }
+          };
+      return {
+        'search_categories': {
+          'room_events': {
+            'results': [
+              hit(r'$edit', 2000, {
+                'msgtype': 'm.text',
+                'body': '* needle v2',
+                'm.new_content': {'msgtype': 'm.text', 'body': 'needle v2'},
+                'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$orig'}
+              }),
+              hit(r'$orig', 1000, {'msgtype': 'm.text', 'body': 'needle v1'}),
+              hit(r'$other', 500, {'msgtype': 'm.text', 'body': 'needle x'})
+            ]
+          }
+        }
+      };
+    });
+    final hits = await c.searchMessages('needle');
+    expect(hits.map((h) => h.$2.id), [r'$orig', r'$other']);
+    expect(hits.first.$2.previewText, 'needle v2');
   });
 }
