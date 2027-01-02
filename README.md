@@ -48,6 +48,30 @@ publisher/SFU negotiate it). Encrypted rooms: call media keys
 are exchanged over Olm, not implemented yet, so joined media
 may be undecryptable there; the call page says so up front.
 
+Encryption (vodozemac Olm/Megolm beside the sync core): device
+identity created/restored per device, pickle + state encrypted at
+rest (keys in platform secure storage), signed device/one-time/
+fallback key upload with replenishment from the e2ee sync
+extension, to-device receiving (room keys, forwarded keys,
+withheld notices, key requests answered only for own verified
+devices, secret sharing with own verified devices, SAS
+verification incoming and outgoing with emoji/decimal compare),
+Megolm decryption in place across timeline/load-older/context/
+relations/pins/search/inbox (decrypted events feed local search
+and mention evaluation; server search still cannot see inside
+encrypted rooms, hits decrypt when the key is held), honest
+undecryptable placeholder with reason + request-keys action,
+encrypted attachments (AES-256-CTR, SHA-256 verified) for image/
+video/file/audio including thumbnails, secret storage unlock by
+recovery key or passphrase, key backup restore (progress shown)
+and upload of newly received sessions, cross-signing: own device
+signed from the self-signing secret, SAS-verified own devices
+signed too. Settings shows fingerprint, verification and backup
+status. Not implemented: sending encrypted messages (sending is
+disabled), creating cross-signing/backup/secret-storage from
+scratch (needs UIA bootstrap), device dehydration, encrypted
+call media keys.
+
 Known limits: thread list/replies and gallery page from loaded
 history (threads fetch 50 roots, 500 replies; gallery load-older
 pages history), presence is per-user endpoint polling with a

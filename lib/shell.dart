@@ -12,6 +12,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'call_page.dart';
+import 'crypto.dart';
 import 'matrix.dart';
 import 'smooth_scroll.dart';
 
@@ -100,6 +101,10 @@ class _ShellPageState extends State<ShellPage> {
   /// drop it; disposed (leaving the call) with the shell.
   late final _callController = CallController(c);
 
+  /// Verification dialog currently shown, by transaction+state,
+  /// so sync rebuilds do not stack dialogs.
+  String? _verificationDialogKey;
+
   bool get _onlyHighlight => _inboxFilter == InboxFilter.highlights;
 
   MatrixClient get c => widget.client;
@@ -136,6 +141,18 @@ class _ShellPageState extends State<ShellPage> {
       }
       setState(() {});
       _refreshPresence();
+      final verification = c.crypto.verification;
+      if (verification != null && verification.needsUser) {
+        final key = '${verification.transactionId}:${verification.state.name}';
+        if (_verificationDialogKey != key) {
+          _verificationDialogKey = key;
+          WidgetsBinding.instance.addPostFrameCallback((_) async {
+            if (!mounted) return;
+            await showVerificationDialog(context, c);
+            _verificationDialogKey = null;
+          });
+        }
+      }
       if (_pinnedBottom) {
         WidgetsBinding.instance
             .addPostFrameCallback((_) => _jumpBottom(animate: false));
@@ -1510,7 +1527,7 @@ class _ShellPageState extends State<ShellPage> {
     final body = e.redacted
         ? 'Message deleted'
         : e.type == 'm.room.encrypted'
-            ? '🔒 Encrypted message (decryption not yet supported)'
+            ? e.previewText
             : e.msgtype == 'm.emote'
                 ? '* $displayName ${e.displayBody}'
                 : e.displayBody;
@@ -1598,6 +1615,30 @@ class _ShellPageState extends State<ShellPage> {
                       : e.msgtype == 'm.notice'
                           ? const TextStyle(color: Colors.grey)
                           : null),
+            if (e.type == 'm.room.encrypted' && e.encryptedSessionId != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: OutlinedButton.icon(
+                  key: ValueKey('request-keys-${e.id}'),
+                  icon: const Icon(Icons.key, size: 16),
+                  label: const Text('Request keys from my other devices'),
+                  onPressed: () async {
+                    try {
+                      await c.crypto.requestKeys(
+                          room.id, e.encryptedSessionId, e.encryptedSenderKey,
+                          force: true);
+                      if (mounted) {
+                        setState(() =>
+                            _status = 'Key request sent to your other devices');
+                      }
+                    } catch (err) {
+                      if (mounted) {
+                        setState(() => _status = 'Key request failed: $err');
+                      }
+                    }
+                  },
+                ),
+              ),
             for (final url in previewUrls)
               _LinkPreviewCard(client: c, url: url, ts: e.ts),
             if (e.edited && !e.redacted)
@@ -1733,27 +1774,47 @@ class _ShellPageState extends State<ShellPage> {
                 : '${(size / (1024 * 1024)).toStringAsFixed(1)} MiB',
       if (dur != null) '${(dur / 1000).round()}s',
     ].join(' · ');
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      padding: const EdgeInsets.all(12),
-      constraints: const BoxConstraints(maxWidth: 420),
-      decoration: BoxDecoration(
-          color: const Color(0xFF241B30),
-          borderRadius: BorderRadius.circular(12)),
-      child: Row(children: [
-        Icon(icon, size: 34),
-        const SizedBox(width: 10),
-        Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(e.filename ?? e.body,
-              maxLines: 2, overflow: TextOverflow.ellipsis),
-          if (detail.isNotEmpty)
-            Text(detail,
-                style: const TextStyle(color: Colors.grey, fontSize: 12)),
-        ])),
-      ]),
+    return InkWell(
+      onTap: e.mxc == null ? null : () => _downloadFile(e),
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        padding: const EdgeInsets.all(12),
+        constraints: const BoxConstraints(maxWidth: 420),
+        decoration: BoxDecoration(
+            color: const Color(0xFF241B30),
+            borderRadius: BorderRadius.circular(12)),
+        child: Row(children: [
+          Icon(icon, size: 34),
+          const SizedBox(width: 10),
+          Expanded(
+              child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                Text(e.filename ?? e.body,
+                    maxLines: 2, overflow: TextOverflow.ellipsis),
+                if (detail.isNotEmpty)
+                  Text(detail,
+                      style: const TextStyle(color: Colors.grey, fontSize: 12)),
+              ])),
+        ]),
+      ),
     );
+  }
+
+  /// Download a file/audio attachment (decrypting encrypted
+  /// attachments) to a temp file and open it.
+  Future<void> _downloadFile(MxEvent e) async {
+    try {
+      final bytes = await c.fetchEventMedia(e, thumbnail: false);
+      final dir = await getTemporaryDirectory();
+      final name =
+          (e.filename ?? e.body).replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+      final file = File('${dir.path}/eleflant-$name');
+      await file.writeAsBytes(bytes, flush: true);
+      await launchUrl(Uri.file(file.path));
+    } catch (err) {
+      if (mounted) setState(() => _status = 'Download failed: $err');
+    }
   }
 
   static const _months = [
@@ -2033,8 +2094,8 @@ class _ShellPageState extends State<ShellPage> {
           const ListTile(
               leading: Icon(Icons.lock),
               title: Text('Sending'),
-              subtitle: Text(
-                  'Chat/media sending disabled; calls listen-only')),
+              subtitle: Text('Chat/media sending disabled; calls listen-only')),
+          _E2eeSettings(client: c),
           ListTile(
               leading: const Icon(Icons.logout),
               title: const Text('Log out'),
@@ -2537,7 +2598,7 @@ class _PinsPanelState extends State<_PinsPanel> {
   }
 
   String _preview(MxEvent e) {
-    if (e.type == 'm.room.encrypted') return 'Encrypted message';
+    if (e.type == 'm.room.encrypted') return e.previewText;
     final text = e.caption ?? e.filename ?? e.body;
     return text.isEmpty ? 'Message' : text;
   }
@@ -2751,8 +2812,8 @@ class _MxImageState extends State<_MxImage> {
   @override
   void initState() {
     super.initState();
-    _bytes = widget.client
-        .fetchMedia(widget.mxc, thumbnail: !widget.event.isSticker);
+    _bytes = widget.client.fetchEventMedia(widget.event,
+        thumbnail: !widget.event.isSticker, mxcOverride: widget.mxc);
   }
 
   @override
@@ -2791,8 +2852,9 @@ class _MxImageState extends State<_MxImage> {
                     color: const Color(0xFF241B30),
                     child: Center(
                       child: TextButton.icon(
-                        onPressed: () => setState(() =>
-                            _bytes = widget.client.fetchMedia(widget.mxc)),
+                        onPressed: () => setState(() => _bytes = widget.client
+                            .fetchEventMedia(widget.event,
+                                mxcOverride: widget.mxc)),
                         icon: const Icon(Icons.refresh),
                         label: const Text('Image failed to load — retry'),
                       ),
@@ -2827,7 +2889,7 @@ class _MxVideo extends StatelessWidget {
               Text('Downloading video…')
             ])));
     try {
-      final bytes = await client.fetchMedia(event.mxc!, thumbnail: false);
+      final bytes = await client.fetchEventMedia(event, thumbnail: false);
       final dir = await getTemporaryDirectory();
       final name = (event.filename ?? event.body)
           .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
@@ -3378,4 +3440,283 @@ class _PreviewImageState extends State<_PreviewImage> {
               )
             : const SizedBox.shrink(),
       );
+}
+
+/// Settings → Encryption: identity fingerprint, verification
+/// state, key backup status, recovery key / passphrase unlock,
+/// own-device list with SAS verification start.
+class _E2eeSettings extends StatefulWidget {
+  const _E2eeSettings({required this.client});
+  final MatrixClient client;
+  @override
+  State<_E2eeSettings> createState() => _E2eeSettingsState();
+}
+
+class _E2eeSettingsState extends State<_E2eeSettings> {
+  final _unlockController = TextEditingController();
+  bool _busy = false;
+  String? _message;
+  List<OwnDevice>? _devices;
+
+  MatrixClient get c => widget.client;
+  CryptoEngine get crypto => c.crypto;
+
+  @override
+  void dispose() {
+    _unlockController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<String> Function() action) async {
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+    try {
+      final result = await action();
+      if (mounted) setState(() => _message = result);
+    } catch (e) {
+      if (mounted) {
+        setState(
+            () => _message = '$e'.replaceFirst(RegExp(r'^Exception: '), ''));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final fingerprint = crypto.fingerprint;
+    final verification = crypto.verification;
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const ListTile(
+        leading: Icon(Icons.enhanced_encryption),
+        title: Text('Encryption'),
+        subtitle: Text('Decryption, key backup and verification. '
+            'Sending stays disabled.'),
+      ),
+      if (crypto.error != null)
+        ListTile(
+          leading: const Icon(Icons.error_outline, color: Colors.redAccent),
+          title: const Text('Encryption unavailable'),
+          subtitle: Text(crypto.error!),
+        )
+      else if (!crypto.ready)
+        const ListTile(
+          leading: Icon(Icons.hourglass_empty),
+          title: Text('Starting encryption…'),
+        )
+      else ...[
+        ListTile(
+          leading: const Icon(Icons.fingerprint),
+          title: const Text('This device'),
+          subtitle: Text('${c.session?.deviceId ?? ''}\n'
+              '${fingerprint == null ? '' : formatFingerprint(fingerprint)}\n'
+              '${crypto.ownDeviceCrossSigned ? 'Verified (signed by your self-signing key)' : 'Not verified yet — verify with another device or enter your recovery key'}'),
+          isThreeLine: true,
+        ),
+        ListTile(
+          leading: const Icon(Icons.backup_outlined),
+          title: const Text('Key backup'),
+          subtitle: Text([
+            if (crypto.backupVersion != null)
+              'Version ${crypto.backupVersion}'
+            else
+              crypto.backupError ?? 'unknown',
+            if (crypto.hasBackupKey)
+              crypto.backupKeyMatches
+                  ? 'backup key held, matches server'
+                  : 'backup key held, does not match server backup'
+            else
+              'backup key not held yet',
+            '${crypto.inboundSessionCount} room keys held',
+          ].join(' · ')),
+        ),
+        if (crypto.statusNote != null)
+          ListTile(
+            leading: const Icon(Icons.info_outline),
+            title: Text(crypto.statusNote!),
+          ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            TextField(
+              controller: _unlockController,
+              obscureText: true,
+              autocorrect: false,
+              decoration: const InputDecoration(
+                labelText: 'Recovery key or passphrase',
+                hintText: 'Unlocks secret storage + key backup',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              FilledButton.icon(
+                icon: const Icon(Icons.lock_open),
+                label: const Text('Unlock + restore keys'),
+                onPressed: _busy
+                    ? null
+                    : () => _run(() async {
+                          final result = await crypto.unlockSecretStorage(
+                            _unlockController.text,
+                            onProgress: (done, total) {
+                              if (mounted) {
+                                setState(() => _message =
+                                    'Restoring backed-up keys $done/$total…');
+                              }
+                            },
+                          );
+                          _unlockController.clear();
+                          return result;
+                        }),
+              ),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.restore),
+                label: const Text('Restore key backup'),
+                onPressed: _busy
+                    ? null
+                    : () => _run(() async {
+                          final (imported, failed) = await crypto.restoreBackup(
+                            onProgress: (done, total) {
+                              if (mounted) {
+                                setState(() => _message =
+                                    'Restoring backed-up keys $done/$total…');
+                              }
+                            },
+                          );
+                          return 'Restored $imported room keys '
+                              '($failed failed).';
+                        }),
+              ),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.devices),
+                label: const Text('Show my devices'),
+                onPressed: _busy
+                    ? null
+                    : () => _run(() async {
+                          final devices = await crypto.ownDevices();
+                          if (mounted) {
+                            setState(() => _devices = devices);
+                          }
+                          return '${devices.length} devices with keys.';
+                        }),
+              ),
+            ]),
+            if (_busy) const LinearProgressIndicator(),
+            if (_message != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(_message!),
+              ),
+          ]),
+        ),
+        if (verification != null &&
+            verification.state != VerificationState.done &&
+            verification.state != VerificationState.cancelled)
+          ListTile(
+            leading: const Icon(Icons.verified_user_outlined),
+            title: Text('Verification with ${verification.peerDeviceId}: '
+                '${verification.state.name}'),
+            subtitle: Text(verification.error ?? ''),
+          ),
+        if (_devices != null)
+          for (final device in _devices!)
+            ListTile(
+              leading: Icon(
+                  device.verified ? Icons.verified_user : Icons.device_unknown),
+              title: Text(
+                  '${device.displayName?.isNotEmpty == true ? device.displayName : device.deviceId}'
+                  '${device.isSelf ? ' (this device)' : ''}'),
+              subtitle: Text(
+                  '${device.deviceId} · ${device.verified ? 'verified' : 'not verified'}'
+                  '${device.ed25519Key == null ? '' : '\n${formatFingerprint(device.ed25519Key!)}'}'),
+              isThreeLine: device.ed25519Key != null,
+              trailing: device.isSelf
+                  ? null
+                  : OutlinedButton(
+                      onPressed: _busy
+                          ? null
+                          : () => _run(() async {
+                                await crypto.startVerification(device.deviceId);
+                                return 'Verification request sent to '
+                                    '${device.deviceId}. Accept it there.';
+                              }),
+                      child: const Text('Verify'),
+                    ),
+            ),
+      ],
+    ]);
+  }
+}
+
+/// Incoming SAS verification dialog: accept/decline a request,
+/// then compare emoji/decimals and confirm or reject.
+Future<void> showVerificationDialog(
+    BuildContext context, MatrixClient client) async {
+  final crypto = client.crypto;
+  final v = crypto.verification;
+  if (v == null || !v.needsUser) return;
+  if (v.state == VerificationState.requested) {
+    final accept = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Verify this device?'),
+        content:
+            Text('${v.peerUserId} device ${v.peerDeviceId} wants to verify '
+                'this device. Only accept if you started this on that device.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Decline')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Accept')),
+        ],
+      ),
+    );
+    if (accept == true) {
+      await crypto.acceptVerificationRequest();
+    } else if (accept == false) {
+      await crypto.cancelVerification();
+    }
+    return;
+  }
+  // SAS shown: compare with the other device.
+  final matches = await showDialog<bool>(
+    context: context,
+    builder: (_) => AlertDialog(
+      title: const Text('Compare verification codes'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        Text('Check these match the codes on ${v.peerDeviceId}:'),
+        const SizedBox(height: 16),
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            for (final (emoji, name) in v.emojis)
+              Column(mainAxisSize: MainAxisSize.min, children: [
+                Text(emoji, style: const TextStyle(fontSize: 32)),
+                Text(name, style: const TextStyle(fontSize: 11)),
+              ]),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Text(v.decimals.join('  '),
+            style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      ]),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text("They don't match")),
+        FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('They match')),
+      ],
+    ),
+  );
+  if (matches != null) await crypto.confirmSas(matches);
 }

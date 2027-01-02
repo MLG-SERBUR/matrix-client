@@ -7,8 +7,10 @@ import 'dart:typed_data';
 import 'package:app_links/app_links.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'crypto.dart';
 import 'rtc.dart';
 
 // Real Matrix core, Dart HTTP implementation of MSC4186 simplified
@@ -27,9 +29,21 @@ class MxEvent {
       this.prevContent = const {},
       this.redacted = false,
       this.unsigned = const {}});
-  final String id, type, sender;
+  final String id, sender;
+  // Mutable: a decrypted m.room.encrypted event takes on the inner
+  // type/content in place, so timeline, search, inbox, media,
+  // reactions and polls all see plaintext through the same model.
+  String type;
+  Map<String, dynamic> content;
   final int ts;
-  final Map<String, dynamic> content;
+
+  /// True when this event arrived as m.room.encrypted (decrypted
+  /// or not). [decryptError] is the honest reason when it could
+  /// not be decrypted; session/sender key feed "request keys".
+  bool wasEncrypted = false;
+  String? decryptError;
+  String? encryptedSessionId;
+  String? encryptedSenderKey;
   final String? stateKey;
   final Map<String, dynamic> prevContent;
 
@@ -41,11 +55,19 @@ class MxEvent {
   final bool redacted;
   String get body => (content['body'] ?? '') as String;
   String? get msgtype => content['msgtype'] as String?;
-  String? get mxc => content['url'] as String?;
+
+  /// Encrypted attachment info (`file`), when present instead of
+  /// a plain `url`.
+  Map<String, dynamic>? get fileInfo =>
+      (content['file'] as Map?)?.cast<String, dynamic>();
+  Map<String, dynamic>? get thumbnailFileInfo =>
+      (info['thumbnail_file'] as Map?)?.cast<String, dynamic>();
+  String? get mxc => content['url'] as String? ?? fileInfo?['url'] as String?;
   Map<String, dynamic> get info =>
       (content['info'] as Map?)?.cast<String, dynamic>() ?? {};
   String? get filename => content['filename'] as String?;
-  String? get posterMxc => info['thumbnail_url'] as String?;
+  String? get posterMxc =>
+      info['thumbnail_url'] as String? ?? thumbnailFileInfo?['url'] as String?;
   int? get mediaWidth => (info['w'] as num?)?.toInt();
   int? get mediaHeight => (info['h'] as num?)?.toInt();
   Map<String, dynamic> get thumbnailInfo =>
@@ -410,7 +432,11 @@ class MxEvent {
   /// there is one, else a media kind label, never a bare filename
   /// for image/video/audio/sticker.
   String get previewText {
-    if (type == 'm.room.encrypted') return '🔒 Encrypted message';
+    if (type == 'm.room.encrypted') {
+      return decryptError == null
+          ? '🔒 Encrypted message'
+          : '🔒 Encrypted message ($decryptError)';
+    }
     if (redacted) return 'Message deleted';
     if (isPollStart) return '📊 ${poll?.question ?? 'Poll'}';
     if (isSticker) return body.isEmpty ? 'Sticker' : 'Sticker: $body';
@@ -679,6 +705,10 @@ class MxRoom {
   final events = <MxEvent>[];
   final _ids = <String>{};
 
+  /// Set by MatrixClient: decrypts m.room.encrypted events in
+  /// place as they land (sync, load-older, context, relations).
+  void Function(String roomId, MxEvent event)? decryptor;
+
   /// Raw MatrixRTC membership events by dedupe key (state:
   /// type|state_key; sticky: sender|sticky_key), latest delivery
   /// wins. Raw maps because sticky expiry fields live outside
@@ -707,9 +737,9 @@ class MxRoom {
   }
 
   /// Active call participants (legacy + sticky), expired dropped.
-  List<RtcMember> callMembers({int? nowMs}) => parseRtcMembers(
-      rtcRawEvents.values,
-      nowMs: nowMs ?? DateTime.now().millisecondsSinceEpoch);
+  List<RtcMember> callMembers({int? nowMs}) =>
+      parseRtcMembers(rtcRawEvents.values,
+          nowMs: nowMs ?? DateTime.now().millisecondsSinceEpoch);
   String get displayName => name.isNotEmpty ? name : (alias ?? id);
   int get lastTs => events.isEmpty ? 0 : events.last.ts;
   String get preview {
@@ -898,6 +928,7 @@ class MxRoom {
       if (r is! Map) continue;
       final e = MxEvent.fromJson(r.cast<String, dynamic>());
       if (e.id.isEmpty || !_ids.add(e.id)) continue;
+      decryptor?.call(id, e);
       fresh.add(e);
     }
     if (prepend) {
@@ -1060,11 +1091,95 @@ class MatrixClient {
   MatrixClient(
       {FlutterSecureStorage? storage,
       MatrixRequest? request,
-      MediaBytesRequest? mediaRequest})
+      MediaBytesRequest? mediaRequest,
+      CryptoStore? cryptoStore})
       : _storage = storage ?? const FlutterSecureStorage(),
         _requestOverride = request,
-        _mediaRequestOverride = mediaRequest;
+        _mediaRequestOverride = mediaRequest {
+    crypto = CryptoEngine(
+      store: cryptoStore ?? _SecureFileCryptoStore(_storage),
+      request: (method, uri, {json}) => _req(method, uri, json: json),
+      accountData: fetchAccountData,
+      onChanged: _onCryptoChanged,
+    );
+  }
   final FlutterSecureStorage _storage;
+
+  /// E2EE engine (crypto.dart). Decryption/key plumbing only;
+  /// sending room events stays disabled.
+  late final CryptoEngine crypto;
+
+  /// Global account data by type (SSSS descriptions/secrets,
+  /// m.direct, image packs, ...), from the sync extension with
+  /// GET fallback in [fetchAccountData].
+  final globalAccountData = <String, Map<String, dynamic>>{};
+  final _pendingCryptoExtensions = <Map<String, dynamic>>[];
+  bool _cryptoExtensions = true;
+
+  MxRoom _room(String roomId, {bool joined = true}) {
+    final room =
+        rooms.putIfAbsent(roomId, () => MxRoom(roomId)..joined = joined);
+    room.decryptor ??= _decryptEvent;
+    return room;
+  }
+
+  void _decryptEvent(String roomId, MxEvent e) {
+    if (e.type != 'm.room.encrypted') return;
+    e.wasEncrypted = true;
+    e.encryptedSessionId = e.content['session_id'] as String?;
+    e.encryptedSenderKey = e.content['sender_key'] as String?;
+    try {
+      final decrypted = crypto.decryptRoomEvent(roomId, e.content);
+      e.type = decrypted.type;
+      e.content = decrypted.content;
+      e.decryptError = null;
+    } on CryptoDecryptException catch (err) {
+      e.decryptError = err.reason;
+      e.encryptedSessionId = err.sessionId ?? e.encryptedSessionId;
+      e.encryptedSenderKey = err.senderKey ?? e.encryptedSenderKey;
+      if (crypto.ready && e.encryptedSessionId != null) {
+        // Once per session per run (engine dedupes): ask own
+        // other devices for the key.
+        crypto
+            .requestKeys(roomId, e.encryptedSessionId, e.encryptedSenderKey)
+            .catchError((_) {});
+      }
+    }
+  }
+
+  /// New keys/secrets/verification state: retry every event that
+  /// is still encrypted, then rebuild.
+  void _onCryptoChanged() {
+    for (final room in rooms.values) {
+      for (final e in [
+        ...room.events,
+        ...room.pinnedCache.values,
+        ...room.threadCache.values
+      ]) {
+        if (e.type == 'm.room.encrypted') _decryptEvent(room.id, e);
+      }
+    }
+    changes.add(null);
+  }
+
+  Future<Map<String, dynamic>?> fetchAccountData(String type) async {
+    final cached = globalAccountData[type];
+    if (cached != null) return cached;
+    final s = session;
+    if (s == null) return null;
+    try {
+      final j = await _req(
+          'GET',
+          Uri.parse('${s.baseUrl}/_matrix/client/v3/user/'
+              '${Uri.encodeComponent(s.userId)}/account_data/'
+              '${Uri.encodeComponent(type)}')) as Map<String, dynamic>;
+      globalAccountData[type] = j;
+      return j;
+    } catch (_) {
+      return null;
+    }
+  }
+
   final MatrixRequest? _requestOverride;
   final MediaBytesRequest? _mediaRequestOverride;
   final _mediaCache = <String, Future<Uint8List>>{};
@@ -1559,6 +1674,8 @@ class MatrixClient {
     lastSyncAt = null;
     _pos = null;
     await _storage.delete(key: 'eleflant_session');
+    globalAccountData.clear();
+    await crypto.wipe();
     changes.add(null);
   }
 
@@ -1625,6 +1742,16 @@ class MatrixClient {
           },
         // m.direct (DM peers for presence) + my image pack.
         'account_data': {'enabled': true},
+        // MSC4186 to-device + e2ee extensions: room keys, secret
+        // sharing, verification, one-time-key counts. Dropped if
+        // a server rejects them (see syncOnce).
+        if (_cryptoExtensions) ...{
+          'to_device': {
+            'enabled': true,
+            if (crypto.toDeviceSince != null) 'since': crypto.toDeviceSince,
+          },
+          'e2ee': {'enabled': true},
+        },
       },
     };
   }
@@ -1643,6 +1770,8 @@ class MatrixClient {
         r.prevBatch,
         r.events.length,
         r.events.isEmpty ? '' : r.events.last.id,
+        r.events.fold<int>(
+            0, (h, e) => h ^ Object.hash(e.id, e.type, e.decryptError)),
         for (final ch in r.spaceChildren.values) '${ch.id}:${ch.order}',
         for (final m in r.memberAvatars.entries) '${m.key}=${m.value}',
         for (final m in r.memberNames.entries) '${m.key}=${m.value}',
@@ -1672,7 +1801,7 @@ class MatrixClient {
     rawRooms.forEach((id, raw) {
       if (raw is! Map) return;
       final roomId = id as String;
-      final r = rooms.putIfAbsent(roomId, () => MxRoom(roomId));
+      final r = _room(roomId);
       if (!r.joined) {
         // Joining can expose state a cached probe verdict could
         // not see (e.g. a forbidden unjoined subspace); re-probe
@@ -1753,6 +1882,9 @@ class MatrixClient {
     for (final entry in (accountData?['global'] as List?) ?? []) {
       if (entry is! Map) continue;
       final content = (entry['content'] as Map?)?.cast<String, dynamic>() ?? {};
+      if (entry['type'] is String) {
+        globalAccountData[entry['type'] as String] = content;
+      }
       switch (entry['type']) {
         case 'm.direct':
           directRooms.clear();
@@ -1784,6 +1916,18 @@ class MatrixClient {
         clientBefore != _clientSignature ||
         rooms.entries.any((e) => before[e.key] != _roomSignature(e.value));
     if (changed) changes.add(null);
+    // To-device/e2ee extensions: process after the timeline so
+    // keys arriving in the same sync re-decrypt what just landed
+    // (engine onChanged retries still-encrypted events).
+    if (extensions.containsKey('to_device') || extensions.containsKey('e2ee')) {
+      if (crypto.ready) {
+        crypto
+            .handleSyncExtensions(extensions.cast<String, dynamic>())
+            .catchError((_) => false);
+      } else {
+        _pendingCryptoExtensions.add(extensions.cast<String, dynamic>());
+      }
+    }
   }
 
   void _applyState(MxRoom r, Map<String, dynamic> s) {
@@ -1994,7 +2138,7 @@ class MatrixClient {
         final m = item.cast<String, dynamic>();
         final id = m['room_id'] as String?;
         if (id == null || id.isEmpty) continue;
-        final room = rooms.putIfAbsent(id, () => MxRoom(id)..joined = false);
+        final room = _room(id, joined: false);
         if (m['name'] is String && (m['name'] as String).isNotEmpty) {
           room.name = m['name'] as String;
         }
@@ -2105,15 +2249,20 @@ class MatrixClient {
     });
     Map<String, dynamic> j;
     try {
-      j = await _req('POST', uri, json: syncRequest())
-          as Map<String, dynamic>;
+      j = await _req('POST', uri, json: syncRequest()) as Map<String, dynamic>;
     } catch (e) {
-      if (!_stickyExtension) rethrow;
-      // A server that rejects the sticky extension must not take
-      // sync down with it; retry once without it, stay off.
-      _stickyExtension = false;
-      j = await _req('POST', uri, json: syncRequest())
-          as Map<String, dynamic>;
+      if (!_stickyExtension && !_cryptoExtensions) rethrow;
+      // A server that rejects an optional extension must not take
+      // sync down with it; drop sticky first, then the crypto
+      // extensions, retrying once each and staying off.
+      if (_stickyExtension) {
+        _stickyExtension = false;
+      } else {
+        _cryptoExtensions = false;
+        crypto.statusNote = 'Server rejected to-device/e2ee sync extensions; '
+            'encrypted rooms will show placeholders.';
+      }
+      j = await _req('POST', uri, json: syncRequest()) as Map<String, dynamic>;
     }
     applySync(j);
     lastSyncAt = DateTime.now();
@@ -2159,13 +2308,19 @@ class MatrixClient {
     var next = j['next_token'] as String?;
     // A token repeating the one just used would page forever.
     if (next == null || next.isEmpty || next == from) next = null;
-    return MxNotificationsPage(
+    final page = MxNotificationsPage(
       [
         for (final n in (j['notifications'] as List?) ?? [])
           if (n is Map) MxNotification.fromJson(n.cast<String, dynamic>()),
       ],
       next,
     );
+    // Server notifications carry ciphertext for encrypted rooms;
+    // decrypt in place so the inbox shows real previews/mentions.
+    for (final n in page.notifications) {
+      _decryptEvent(n.roomId, n.event);
+    }
+    return page;
   }
 
   /// Fetch an event plus surrounding context into its room, for
@@ -2179,7 +2334,7 @@ class MatrixClient {
             '/context/${Uri.encodeComponent(eventId)}')
         .replace(queryParameters: {'limit': '$limit'});
     final j = await _req('GET', uri) as Map<String, dynamic>;
-    final room = rooms.putIfAbsent(roomId, () => MxRoom(roomId));
+    final room = _room(roomId);
     final wasEmpty = room.events.isEmpty;
     room.addEvents([
       ...((j['events_before'] as List?) ?? []),
@@ -2214,6 +2369,7 @@ class MatrixClient {
             '/event/${Uri.encodeComponent(id)}');
         final j = await _req('GET', uri) as Map<String, dynamic>;
         final e = MxEvent.fromJson(j);
+        _decryptEvent(room.id, e);
         if (e.id.isEmpty) {
           out.add(null);
         } else {
@@ -2393,8 +2549,10 @@ class MatrixClient {
       if (raw is! Map) continue;
       final roomId = raw['room_id'] as String?;
       if (roomId == null) continue;
-      rooms.putIfAbsent(roomId, () => MxRoom(roomId));
-      hits.add((roomId, MxEvent.fromJson(raw.cast<String, dynamic>())));
+      _room(roomId);
+      final hit = MxEvent.fromJson(raw.cast<String, dynamic>());
+      _decryptEvent(roomId, hit);
+      hits.add((roomId, hit));
     }
     return hits;
   }
@@ -2403,6 +2561,21 @@ class MatrixClient {
     if (_running) return;
     _running = true;
     () async {
+      // Crypto identity + persisted to-device token before the
+      // first sync, so no to-device batch is acked unprocessed.
+      // Failure leaves unencrypted rooms fully working.
+      final s = session;
+      if (s != null && s.deviceId.isNotEmpty && s.userId.isNotEmpty) {
+        await crypto.init(
+            baseUrl: s.baseUrl, userId: s.userId, deviceId: s.deviceId);
+        for (final extensions in _pendingCryptoExtensions) {
+          await crypto
+              .handleSyncExtensions(extensions)
+              .catchError((_) => false);
+        }
+        _pendingCryptoExtensions.clear();
+        _onCryptoChanged();
+      }
       var first = true;
       while (_running) {
         try {
@@ -2789,5 +2962,88 @@ class MatrixClient {
       _mediaCache.remove(key);
       throw last ?? Exception('media fetch failed');
     });
+  }
+
+  /// Media bytes for an event, decrypting encrypted attachments
+  /// (AES-256-CTR + SHA-256 check) when the event carries a
+  /// `file` / `info.thumbnail_file` instead of a plain URL.
+  /// Thumbnail requests use the encrypted thumbnail when present,
+  /// else the full encrypted file (images) — never a server
+  /// thumbnail of ciphertext.
+  Future<Uint8List> fetchEventMedia(MxEvent event,
+      {bool thumbnail = true, String? mxcOverride}) {
+    // Encrypted thumbnail wins for posters; the full encrypted
+    // file serves downloads and image thumbnails without one. A
+    // plain poster URL on an encrypted video stays a plain fetch.
+    final fileInfo = thumbnail
+        ? (event.thumbnailFileInfo ??
+            (event.msgtype == 'm.video' && mxcOverride != null
+                ? null
+                : event.fileInfo))
+        : event.fileInfo;
+    if (fileInfo == null) {
+      return fetchMedia(mxcOverride ?? event.mxc!, thumbnail: thumbnail);
+    }
+    final mxc = fileInfo['url'] as String?;
+    if (mxc == null) {
+      return Future.error(const FormatException('encrypted media has no URL'));
+    }
+    final key = 'enc|$mxc|${thumbnail ? 'thumb' : 'full'}';
+    return _mediaCache.putIfAbsent(key, () async {
+      try {
+        final ciphertext = await fetchMedia(mxc, thumbnail: false);
+        return decryptEncryptedMedia(ciphertext, fileInfo);
+      } catch (e) {
+        _mediaCache.remove(key);
+        rethrow;
+      }
+    });
+  }
+}
+
+/// Crypto persistence: pickle/store keys in platform secure
+/// storage; the engine-encrypted state blob in the app support
+/// directory (atomic tmp+rename).
+class _SecureFileCryptoStore implements CryptoStore {
+  _SecureFileCryptoStore(this._storage);
+  final FlutterSecureStorage _storage;
+
+  Future<File> _blobFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File('${dir.path}/eleflant_crypto.json');
+  }
+
+  @override
+  Future<String?> readSecret(String key) => _storage.read(key: key);
+  @override
+  Future<void> writeSecret(String key, String value) =>
+      _storage.write(key: key, value: value);
+  @override
+  Future<void> deleteSecret(String key) => _storage.delete(key: key);
+  @override
+  Future<String?> readBlob() async {
+    try {
+      final file = await _blobFile();
+      if (!await file.exists()) return null;
+      return await file.readAsString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> writeBlob(String value) async {
+    final file = await _blobFile();
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(value, flush: true);
+    await tmp.rename(file.path);
+  }
+
+  @override
+  Future<void> deleteBlob() async {
+    try {
+      final file = await _blobFile();
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
   }
 }
