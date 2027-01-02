@@ -4,7 +4,9 @@ Flutter Matrix client for Windows and Android. Requirements and
 benchmarks live on `master`.
 
 Status: real sliding-sync client — password + SSO sign-in, space
-tree rail, rooms, timeline media/captions/replies/reactions,
+tree rail (untyped subspaces classified by a capped, cached
+direct-child hierarchy probe), rooms, timeline
+media/captions/replies/reactions,
 inbox from the server notifications API (All / Highlights /
 this-room filters, date grouping, pagination, jump-to-event with
 context fetch), read-only pinned messages panel

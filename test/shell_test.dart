@@ -620,6 +620,14 @@ void main() {
     final c = MatrixClient(
       request: (method, uri, {json, form, auth = true}) async {
         expect(uri.path, contains('/hierarchy'));
+        if (uri.path.contains('alpha')) {
+          // Child probe: Alpha is an ordinary room.
+          return {
+            'rooms': [
+              {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+            ],
+          };
+        }
         return {
           'rooms': [
             {
@@ -803,6 +811,139 @@ void main() {
     await t.pump();
     expect(find.text('Parent Space'), findsOneWidget);
     expect(c.selectedSpaceId, '!parent:matrix.org');
+  });
+
+  testWidgets(
+      'child probe: untyped subspace omitted by parent hierarchy '
+      'shows as subspace row and drills in', (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    Map<String, dynamic> childState(String id) => {
+          'type': 'm.space.child',
+          'state_key': id,
+          'content': {
+            'via': ['matrix.org'],
+          },
+        };
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        expect(uri.path, contains('/hierarchy'));
+        if (uri.path.contains('juice')) {
+          // Probe root: children_state classifies the untyped
+          // subspace the parent hierarchy could not.
+          return {
+            'rooms': [
+              {
+                'room_id': '!juice:matrix.org',
+                'name': 'JuiceMC',
+                'children_state': [childState('!beta:matrix.org')],
+              },
+              {'room_id': '!beta:matrix.org', 'name': 'Beta Room'},
+            ],
+          };
+        }
+        if (uri.path.contains('alpha')) {
+          return {
+            'rooms': [
+              {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+            ],
+          };
+        }
+        // Parent hierarchy: JuiceMC entry has no room_type and
+        // no children_state (server recurses only typed spaces).
+        return {
+          'rooms': [
+            {
+              'room_id': '!parent:matrix.org',
+              'name': 'Parent Space',
+              'room_type': 'm.space',
+              'children_state': [
+                childState('!juice:matrix.org'),
+                childState('!alpha:matrix.org'),
+              ],
+            },
+            {'room_id': '!juice:matrix.org', 'name': 'JuiceMC'},
+            {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+          ],
+        };
+      },
+    )..autoSync = false;
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    Map<String, dynamic> room(String name, int ts,
+            {bool space = false, List<String> children = const []}) =>
+        {
+          'name': name,
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              'content': {if (space) 'type': 'm.space'},
+            },
+            for (final id in children) childState(id),
+          ],
+          'timeline': [
+            {
+              'event_id': '\$m$ts',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': {'msgtype': 'm.text', 'body': 'hello $name'},
+            },
+          ],
+        };
+    c.applySync({
+      'rooms': {
+        '!parent:matrix.org': room('Parent Space', 1500,
+            space: true, children: ['!juice:matrix.org', '!alpha:matrix.org']),
+        '!juice:matrix.org': room('JuiceMC', 2500),
+        '!alpha:matrix.org': room('Alpha Room', 2000),
+        '!beta:matrix.org': room('Beta Room', 3000),
+      },
+    });
+    // Before the probe JuiceMC is an ordinary room row.
+    expect(c.rooms['!juice:matrix.org']!.isSpaceRoom, isFalse);
+    await c.loadSpaceHierarchy('!parent:matrix.org');
+    await t.pumpWidget(
+      MaterialApp(
+        home: ShellPage(client: c, onLogout: () {}),
+      ),
+    );
+    await t.pump();
+    await t.pump();
+
+    // Home: JuiceMC is in the rail, not a room row.
+    expect(find.text('Home'), findsOneWidget);
+    expect(find.text('JuiceMC'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('space-!juice:matrix.org')),
+      findsOneWidget,
+    );
+    // Parent: subspace row, rooms filter through it.
+    await t.tap(find.byKey(const ValueKey('space-!parent:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Parent Space'), findsOneWidget);
+    expect(find.text('Subspaces'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('subspace-!juice:matrix.org')),
+      findsOneWidget,
+    );
+    expect(find.text('Alpha Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsWidgets);
+    // Drill: only JuiceMC's rooms.
+    await t.tap(find.byKey(const ValueKey('subspace-!juice:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('JuiceMC'), findsOneWidget);
+    expect(find.text('Beta Room'), findsWidgets);
+    expect(find.text('Alpha Room'), findsNothing);
+    expect(c.selectedSpaceId, '!juice:matrix.org');
   });
 
   testWidgets('reactions, reply quote, grouping, status, settings, call',

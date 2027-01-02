@@ -786,6 +786,14 @@ void hierarchyTests() {
     final c =
         MatrixClient(request: (method, uri, {json, form, auth = true}) async {
       seen.add('$method $uri');
+      if (uri.path.contains('secret')) {
+        // Child probe: ordinary room, hierarchy root is itself.
+        return {
+          'rooms': [
+            {'room_id': '!secret:matrix.org', 'name': 'Secret Room'},
+          ],
+        };
+      }
       return {
         'rooms': [
           {
@@ -842,9 +850,17 @@ void hierarchyTests() {
       },
     });
     expect(await c.loadSpaceHierarchy('!root:matrix.org'), isTrue);
-    expect(seen.single,
+    expect(seen.first,
         contains('/_matrix/client/v1/rooms/!root%3Amatrix.org/hierarchy'));
-    expect(seen.single, contains('limit=100'));
+    expect(seen.first, contains('limit=100'));
+    // Unclassified direct child probed once as hierarchy root.
+    expect(seen, hasLength(2));
+    expect(seen.last, contains('!secret%3Amatrix.org/hierarchy'));
+    expect(seen.last, contains('max_depth=1'));
+    // Reload: verdict cached, no second probe.
+    expect(await c.loadSpaceHierarchy('!root:matrix.org'), isTrue);
+    expect(seen, hasLength(3));
+    expect(seen.last, contains('!root%3Amatrix.org/hierarchy'));
     // Unjoined hierarchy room: inside its space, not Home, not rail.
     expect(
         c.roomsForSpace('!root:matrix.org').single.displayName, 'Secret Room');
@@ -898,6 +914,14 @@ void hierarchyTests() {
     final c = MatrixClient(
       request: (method, uri, {json, form, auth = true}) async {
         expect(uri.path, contains('/hierarchy'));
+        if (uri.path.contains('alpha')) {
+          // Child probe: Alpha is an ordinary room.
+          return {
+            'rooms': [
+              {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+            ],
+          };
+        }
         return {
           'rooms': [
             {
@@ -1026,6 +1050,337 @@ void hierarchyTests() {
     expect(juice.isSpaceRoom, isTrue);
     expect(c.childSpacesOf('!parent:matrix.org').map((r) => r.displayName),
         contains('JuiceMC'));
+  });
+
+  test(
+      'child probe: untyped subspace omitted by parent hierarchy '
+      'classifies as subspace, verdicts cached', () async {
+    final seen = <String>[];
+    Map<String, dynamic> childState(String id) => {
+          'type': 'm.space.child',
+          'state_key': id,
+          'content': {
+            'via': ['matrix.org'],
+          },
+        };
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        seen.add('$uri');
+        if (uri.path.contains('juice')) {
+          // Probe root: untyped, but its children_state proves
+          // it is a space and populates its direct children.
+          return {
+            'rooms': [
+              {
+                'room_id': '!juice:matrix.org',
+                'name': 'JuiceMC',
+                'children_state': [childState('!beta:matrix.org')],
+              },
+              {'room_id': '!beta:matrix.org', 'name': 'Beta Room'},
+            ],
+          };
+        }
+        if (uri.path.contains('alpha')) {
+          return {
+            'rooms': [
+              {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+            ],
+          };
+        }
+        // Parent hierarchy: server recurses only into typed
+        // spaces, so JuiceMC's entry has neither room_type nor
+        // children_state and Beta is absent entirely.
+        return {
+          'rooms': [
+            {
+              'room_id': '!parent:matrix.org',
+              'name': 'Parent Space',
+              'room_type': 'm.space',
+              'children_state': [
+                childState('!juice:matrix.org'),
+                childState('!alpha:matrix.org'),
+              ],
+            },
+            {'room_id': '!juice:matrix.org', 'name': 'JuiceMC'},
+            {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+          ],
+        };
+      },
+    );
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    Map<String, dynamic> syncRoom(String name, int ts,
+            {bool space = false, List<String> children = const []}) =>
+        {
+          'name': name,
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              'content': {if (space) 'type': 'm.space'},
+            },
+            for (final id in children) childState(id),
+          ],
+          'timeline': [
+            {
+              'event_id': '\$m$ts',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': ts,
+              'content': {'msgtype': 'm.text', 'body': 'hi $name'},
+            },
+          ],
+        };
+    c.applySync({
+      'rooms': {
+        '!parent:matrix.org': syncRoom('Parent Space', 1500,
+            space: true, children: ['!juice:matrix.org', '!alpha:matrix.org']),
+        '!juice:matrix.org': syncRoom('JuiceMC', 2500),
+        '!alpha:matrix.org': syncRoom('Alpha Room', 2000),
+        '!beta:matrix.org': syncRoom('Beta Room', 3000),
+        '!outside:matrix.org': syncRoom('Outside Room', 4000),
+      },
+    });
+    expect(c.rooms['!juice:matrix.org']!.isSpaceRoom, isFalse);
+    expect(c.childSpacesOf('!parent:matrix.org'), isEmpty);
+
+    var emissions = 0;
+    final sub = c.changes.stream.listen((_) => emissions++);
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    await Future<void>.delayed(Duration.zero);
+    await sub.cancel();
+    // Parent hierarchy, then one capped probe per direct child;
+    // Beta is not a direct child and is never probed.
+    expect(seen, hasLength(3));
+    expect(seen[0], contains('!parent%3Amatrix.org/hierarchy'));
+    expect(seen.skip(1).every((u) => u.contains('max_depth=1')), isTrue);
+    expect(seen.where((u) => u.contains('beta')), isEmpty);
+    // Parent load + JuiceMC classification each emit.
+    expect(emissions, greaterThanOrEqualTo(2));
+
+    expect(c.rooms['!juice:matrix.org']!.isSpaceRoom, isTrue);
+    expect(c.childSpacesOf('!parent:matrix.org').map((r) => r.displayName),
+        ['JuiceMC']);
+    expect(c.roomsForSpace('!parent:matrix.org').map((r) => r.displayName),
+        ['Beta Room', 'Alpha Room']);
+    expect(c.roomsForSpace('!juice:matrix.org').map((r) => r.displayName),
+        ['Beta Room']);
+    expect(c.roomsForSpace(null).map((r) => r.displayName),
+        ['Outside Room', 'Beta Room', 'Alpha Room']);
+    expect(c.parentSpaceOf('!juice:matrix.org')!.displayName, 'Parent Space');
+
+    // Reload: both verdicts cached, only the parent refetches.
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(seen, hasLength(4));
+    expect(seen.last, contains('!parent%3Amatrix.org/hierarchy'));
+  });
+
+  test('child probe cap: batch per load, cache resumes next load', () async {
+    final total = MatrixClient.childProbeCap + 5;
+    String id(int i) => '!r${i.toString().padLeft(2, '0')}:matrix.org';
+    String name(int i) => 'Room ${i.toString().padLeft(2, '0')}';
+    var probes = 0;
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        final roomId = uri.pathSegments[uri.pathSegments.length - 2];
+        if (uri.queryParameters['max_depth'] == '1') {
+          probes++;
+          return {
+            'rooms': [
+              {'room_id': roomId, 'name': roomId},
+            ],
+          };
+        }
+        return {
+          'rooms': [
+            {
+              'room_id': '!parent:matrix.org',
+              'name': 'Parent Space',
+              'room_type': 'm.space',
+              'children_state': [
+                for (var i = 0; i < total; i++)
+                  {
+                    'type': 'm.space.child',
+                    'state_key': id(i),
+                    'content': {
+                      'via': ['matrix.org'],
+                    },
+                  },
+              ],
+            },
+            for (var i = 0; i < total; i++) {'room_id': id(i), 'name': name(i)},
+          ],
+        };
+      },
+    );
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(probes, MatrixClient.childProbeCap);
+    expect(c.childSpacesOf('!parent:matrix.org'), isEmpty);
+    // Next load probes only the remaining children.
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(probes, total);
+    // All verdicts cached: no more probes.
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(probes, total);
+  });
+
+  test(
+      'child probe failures: isolated, 403 cached, transient '
+      'retried, joining evicts', () async {
+    final counts = <String, int>{};
+    Map<String, dynamic> childState(String id, String order) => {
+          'type': 'm.space.child',
+          'state_key': id,
+          'content': {
+            'via': ['matrix.org'],
+            'order': order,
+          },
+        };
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        final roomId = uri.pathSegments[uri.pathSegments.length - 2];
+        counts[roomId] = (counts[roomId] ?? 0) + 1;
+        if (roomId.contains('forbidden')) {
+          throw Exception('HTTP 403: M_FORBIDDEN: not joined');
+        }
+        if (roomId.contains('flaky') && counts[roomId] == 1) {
+          throw Exception('HTTP 500: boom');
+        }
+        if (roomId.contains('juice')) {
+          return {
+            'rooms': [
+              {
+                'room_id': '!juice:matrix.org',
+                'name': 'JuiceMC',
+                'children_state': [childState('!beta:matrix.org', 'a')],
+              },
+              {'room_id': '!beta:matrix.org', 'name': 'Beta Room'},
+            ],
+          };
+        }
+        if (uri.queryParameters['max_depth'] == '1') {
+          return {
+            'rooms': [
+              {'room_id': roomId, 'name': roomId},
+            ],
+          };
+        }
+        return {
+          'rooms': [
+            {
+              'room_id': '!parent:matrix.org',
+              'name': 'Parent Space',
+              'room_type': 'm.space',
+              'children_state': [
+                childState('!forbidden:matrix.org', 'a'),
+                childState('!juice:matrix.org', 'b'),
+                childState('!flaky:matrix.org', 'c'),
+              ],
+            },
+            {'room_id': '!forbidden:matrix.org', 'name': 'Forbidden'},
+            {'room_id': '!juice:matrix.org', 'name': 'JuiceMC'},
+            {'room_id': '!flaky:matrix.org', 'name': 'Flaky Room'},
+          ],
+        };
+      },
+    );
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    // Forbidden first does not block JuiceMC or fail the load.
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(c.childSpacesOf('!parent:matrix.org').map((r) => r.displayName),
+        ['JuiceMC']);
+    expect(counts['!forbidden:matrix.org'], 1);
+    expect(counts['!flaky:matrix.org'], 1);
+    // Reload: 403 verdict cached, transient failure retried.
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(counts['!forbidden:matrix.org'], 1);
+    expect(counts['!juice:matrix.org'], 1);
+    expect(counts['!flaky:matrix.org'], 2);
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(counts['!flaky:matrix.org'], 2);
+    // Joining the forbidden room evicts its cached verdict.
+    c.applySync({
+      'rooms': {
+        '!forbidden:matrix.org': {'name': 'Forbidden', 'timeline': []},
+      },
+    });
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(counts['!forbidden:matrix.org'], 2);
+  });
+
+  test('child probe rate limit stops batch, next load resumes', () async {
+    final counts = <String, int>{};
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        final roomId = uri.pathSegments[uri.pathSegments.length - 2];
+        counts[roomId] = (counts[roomId] ?? 0) + 1;
+        if (roomId.contains('aaa') && counts[roomId] == 1) {
+          throw Exception('HTTP 429: M_LIMIT_EXCEEDED: slow down');
+        }
+        if (uri.queryParameters['max_depth'] == '1') {
+          return {
+            'rooms': [
+              {'room_id': roomId, 'name': roomId},
+            ],
+          };
+        }
+        return {
+          'rooms': [
+            {
+              'room_id': '!parent:matrix.org',
+              'name': 'Parent Space',
+              'room_type': 'm.space',
+              'children_state': [
+                for (final id in [
+                  '!aaa:matrix.org',
+                  '!bbb:matrix.org',
+                  '!ccc:matrix.org',
+                ])
+                  {
+                    'type': 'm.space.child',
+                    'state_key': id,
+                    'content': {
+                      'via': ['matrix.org'],
+                    },
+                  },
+              ],
+            },
+            {'room_id': '!aaa:matrix.org', 'name': 'Aaa Room'},
+            {'room_id': '!bbb:matrix.org', 'name': 'Bbb Room'},
+            {'room_id': '!ccc:matrix.org', 'name': 'Ccc Room'},
+          ],
+        };
+      },
+    );
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(counts['!aaa:matrix.org'], 1);
+    expect(counts['!bbb:matrix.org'], isNull);
+    expect(counts['!ccc:matrix.org'], isNull);
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    expect(counts['!aaa:matrix.org'], 2);
+    expect(counts['!bbb:matrix.org'], 1);
+    expect(counts['!ccc:matrix.org'], 1);
   });
 }
 

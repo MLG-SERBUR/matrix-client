@@ -534,6 +534,20 @@ class MatrixClient {
 
   /// Null = Home (all rooms). Set = room list filtered to this space.
   String? selectedSpaceId;
+
+  /// Direct-child subspace probes already run or in flight, by
+  /// child room id. A completed probe is a cached verdict (space
+  /// or ordinary), so reopening a space does not re-probe rooms
+  /// it already classified; joining a probed room evicts it.
+  final _childProbes = <String, Future<void>>{};
+
+  /// Unclassified direct children probed per hierarchy load.
+  /// Ordinary rooms are indistinguishable from an untyped
+  /// subspace before probing, so the cap bounds the request
+  /// burst on opening a large space; the cache keeps progress,
+  /// and the next load probes the next batch.
+  static const childProbeCap = 20;
+
   final changes = StreamController<void>.broadcast();
   String? lastError;
 
@@ -954,6 +968,7 @@ class MatrixClient {
     }
     session = null;
     _mediaCache.clear();
+    _childProbes.clear();
     rooms.clear();
     selectedRoomId = null;
     selectedSpaceId = null;
@@ -1042,8 +1057,15 @@ class MatrixClient {
     final rawRooms = (j['rooms'] as Map?) ?? {};
     rawRooms.forEach((id, raw) {
       if (raw is! Map) return;
-      final r = rooms.putIfAbsent(id as String, () => MxRoom(id))
-        ..joined = true;
+      final roomId = id as String;
+      final r = rooms.putIfAbsent(roomId, () => MxRoom(roomId));
+      if (!r.joined) {
+        // Joining can expose state a cached probe verdict could
+        // not see (e.g. a forbidden unjoined subspace); re-probe
+        // it on the next parent load.
+        _childProbes.remove(roomId);
+        r.joined = true;
+      }
       final m = raw.cast<String, dynamic>();
       if (m['name'] is String) r.name = m['name'];
       if (m['avatar'] is String) r.avatarMxc = m['avatar'];
@@ -1159,15 +1181,33 @@ class MatrixClient {
   /// populates name/avatar/topic/type and every space's direct
   /// children (children_state). Unjoined rooms found here show
   /// inside their space, not Home.
+  ///
+  /// Then probes unclassified direct children (see
+  /// [_probeUnclassifiedChildren]): the server only recurses
+  /// into rooms typed `m.space`, so an untyped subspace's entry
+  /// here carries neither `room_type` nor `children_state` and
+  /// looks like an ordinary room until probed as hierarchy root.
   Future<bool> loadSpaceHierarchy(String spaceId) async {
+    final any = await _fetchHierarchy(spaceId, limit: 100, pages: 10);
+    if (any) changes.add(null);
+    await _probeUnclassifiedChildren(spaceId);
+    return any;
+  }
+
+  /// One hierarchy walk rooted at [spaceId], up to [pages] pages
+  /// of [limit] rooms. [maxDepth] 1 = root plus its direct
+  /// children, root still carrying its `children_state`.
+  Future<bool> _fetchHierarchy(String spaceId,
+      {required int limit, required int pages, int? maxDepth}) async {
     final s = session!;
     String? from;
     var any = false;
-    for (var page = 0; page < 10; page++) {
+    for (var page = 0; page < pages; page++) {
       final uri = Uri.parse(
               '${s.baseUrl}/_matrix/client/v1/rooms/${Uri.encodeComponent(spaceId)}/hierarchy')
           .replace(queryParameters: {
-        'limit': '100',
+        'limit': '$limit',
+        if (maxDepth != null) 'max_depth': '$maxDepth',
         if (from != null) 'from': from,
       });
       final j = await _req('GET', uri) as Map<String, dynamic>;
@@ -1205,8 +1245,76 @@ class MatrixClient {
       from = j['next_batch'] as String?;
       if (from == null || from.isEmpty) break;
     }
-    if (any) changes.add(null);
     return any;
+  }
+
+  /// Classify direct children of [spaceId] that neither sync nor
+  /// the parent hierarchy proved are spaces: probe each as
+  /// hierarchy root (`max_depth=1`, one page), where its own
+  /// `children_state` / `room_type` classifies an untyped
+  /// subspace and populates its direct children for drill-in.
+  /// An ordinary room's probe returns just itself.
+  ///
+  /// Capped at [childProbeCap] new probes per load, in child
+  /// order; verdicts are cached in [_childProbes], so the next
+  /// load resumes with the next batch instead of re-probing.
+  /// A failed probe never fails the load: 403 (unjoined, not
+  /// peekable) is a cached ordinary verdict, other failures
+  /// retry next load, and rate-limiting stops the batch.
+  Future<void> _probeUnclassifiedChildren(String spaceId) async {
+    final parent = rooms[spaceId];
+    if (parent == null) return;
+    final children = parent.spaceChildren.values
+        .where(
+            (ch) => ch.id != spaceId && !(rooms[ch.id]?.isSpaceRoom ?? false))
+        .toList()
+      ..sort((a, b) {
+        final byOrder = (a.order ?? '~').compareTo(b.order ?? '~');
+        if (byOrder != 0) return byOrder;
+        return (rooms[a.id]?.displayName ?? a.id)
+            .toLowerCase()
+            .compareTo((rooms[b.id]?.displayName ?? b.id).toLowerCase());
+      });
+    var probed = 0;
+    for (final child in children) {
+      // An earlier probe in this batch may have classified it
+      // (shared child of two subspaces).
+      if (rooms[child.id]?.isSpaceRoom ?? false) continue;
+      final cached = _childProbes[child.id];
+      if (cached != null) {
+        // Verdict cached, or a concurrent load is probing it:
+        // wait for that instead of issuing a duplicate request.
+        try {
+          await cached;
+        } catch (_) {/* verdict handling is the owner's */}
+        continue;
+      }
+      if (probed >= childProbeCap) break;
+      probed++;
+      final probe = _fetchHierarchy(child.id, limit: 100, pages: 1, maxDepth: 1)
+          .then((_) {});
+      _childProbes[child.id] = probe;
+      try {
+        await probe;
+      } catch (e) {
+        final msg = '$e';
+        if (msg.contains('429') || msg.contains('M_LIMIT_EXCEEDED')) {
+          // Rate limited: remaining probes would fail too. Keep
+          // cached progress; the next load resumes the batch.
+          _childProbes.remove(child.id);
+          break;
+        }
+        if (!msg.contains('403') && !msg.contains('M_FORBIDDEN')) {
+          _childProbes.remove(child.id); // transient: retry later
+        }
+        continue;
+      }
+      if (rooms[child.id]?.isSpaceRoom ?? false) {
+        // Subspace row / rail entry appears as soon as its probe
+        // lands, not after the whole batch.
+        changes.add(null);
+      }
+    }
   }
 
   Future<void> syncOnce({int timeoutMs = 0}) async {
