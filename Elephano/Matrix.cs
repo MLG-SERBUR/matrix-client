@@ -78,7 +78,15 @@ public sealed class MatrixRoom
 {
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
     public int NotificationCount, HighlightCount;
-    public bool Encrypted, IsSpace;
+    public bool Encrypted;
+    // Sticky: room type is immutable, and some subspaces
+    // (JuiceMC) carry no `type: m.space` in m.room.create —
+    // they are only recognizable from hierarchy room_type /
+    // children_state, from carrying m.space.child state, or
+    // from fetching the child's own hierarchy/state. Once any
+    // of those says space, a later untyped sync/hierarchy
+    // payload must not demote it to an ordinary room.
+    public bool IsSpace;
     // Seen in sliding sync (joined). Hierarchy/search may add
     // unjoined rooms; those show inside their space, not Home.
     public bool Joined;
@@ -109,6 +117,23 @@ public sealed class MatrixClient
     private string? _pos;
     private string? _subscribed;
     private string? _subscribedSpace;
+    // Bounded child-classification cache: room id -> (isSpace,
+    // when checked), FIFO-evicted at ClassifyCacheCap so a huge
+    // space cannot grow it without bound or refetch per sync.
+    // Positive results are sticky on the room itself; negative
+    // results expire (ClassifyNegativeTtl) so a transient fetch
+    // failure or a later state change can still classify.
+    private const int ClassifyCacheCap = 256;
+    private static readonly TimeSpan ClassifyNegativeTtl =
+        TimeSpan.FromMinutes(5);
+    private readonly Dictionary<string, (bool IsSpace, DateTime At)>
+        _classifyCache = new();
+    private readonly Queue<string> _classifyOrder = new();
+    private readonly Dictionary<string, Task<bool>> _classifyInFlight =
+        new();
+    // At most 4 classification fetches at once, however many
+    // unknown children a space has.
+    private readonly SemaphoreSlim _classifyGate = new(4);
 
     private static string B64Url(byte[] b) =>
         Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
@@ -316,6 +341,8 @@ public sealed class MatrixClient
         catch { }
         TokenStore.Clear();
         Session = new(); Rooms.Clear(); _pos = null;
+        _classifyCache.Clear(); _classifyOrder.Clear();
+        _classifyInFlight.Clear();
     }
 
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path,
@@ -487,7 +514,10 @@ public sealed class MatrixClient
                 room.Topic = Str("topic") ?? "";
                 break;
             case "m.room.create":
-                room.IsSpace = Str("type") == "m.space";
+                // Sticky (see MatrixRoom.IsSpace): an untyped
+                // create must not demote a subspace hierarchy or
+                // child classification already proved.
+                if (Str("type") == "m.space") room.IsSpace = true;
                 break;
             case "m.room.encryption":
                 room.Encrypted = Str("algorithm") != null;
@@ -519,14 +549,22 @@ public sealed class MatrixClient
                 }
                 break;
             case "m.space.child":
+                // Only spaces carry m.space.child state, so its
+                // presence (sync required_state/timeline, hierarchy
+                // children_state, or fetched child state) classifies
+                // the room as a space even when m.room.create has
+                // no type and every child was removed.
+                room.IsSpace = true;
                 if (ev.TryGetProperty("state_key", out var sk)
                     && sk.GetString() is { Length: > 0 } childId)
                 {
-                    // Empty content (no via) = child removed.
+                    // Empty content = child removed. A child with
+                    // no `via` (suggested/order only) still counts:
+                    // the state event proved the parent-child link,
+                    // and dropping it hid JuiceMC's rooms/subspaces
+                    // from the filter.
                     if (content.ValueKind == JsonValueKind.Object
-                        && content.TryGetProperty("via", out var via)
-                        && via.ValueKind == JsonValueKind.Array
-                        && via.GetArrayLength() > 0)
+                        && content.EnumerateObject().Any())
                         room.Children[childId] = Str("order") ?? "";
                     else room.Children.Remove(childId);
                 }
@@ -600,72 +638,241 @@ public sealed class MatrixClient
     // into subspaces. Populates name/avatar/topic/type for every
     // room in the hierarchy and every space's direct children
     // (children_state) with their order hints, so the client can
-    // walk the tree recursively.
+    // walk the tree recursively. Then classifies direct children
+    // the payload left ambiguous (see ClassifyChildrenAsync), so
+    // a nested subspace drills even when the parent hierarchy
+    // omitted its room_type/children_state or its summary.
     public async Task<bool> LoadSpaceHierarchyAsync(MatrixRoom space,
         CancellationToken ct = default)
     {
-        string? from = null;
         bool any = false;
-        for (int page = 0; page < 10; page++)
+        try
         {
-            var path = $"/_matrix/client/v1/rooms/{Uri.EscapeDataString(space.Id)}/hierarchy"
-                + "?limit=100"
-                + (from == null ? "" : $"&from={Uri.EscapeDataString(from)}");
-            var resp = await SendAsync(HttpMethod.Get, path, null, ct);
-            if (!resp.IsSuccessStatusCode) return any;
-            var root = JsonDocument.Parse(
-                await resp.Content.ReadAsStringAsync(ct)).RootElement;
-            if (root.TryGetProperty("rooms", out var arr))
-                foreach (var item in arr.EnumerateArray())
-                {
-                    var id = item.TryGetProperty("room_id", out var rid)
-                        ? rid.GetString() : null;
-                    if (id == null) continue;
-                    if (!Rooms.TryGetValue(id, out var room))
-                        Rooms[id] = room = new MatrixRoom { Id = id };
-                    if (item.TryGetProperty("name", out var nm)
-                        && nm.GetString() is { Length: > 0 } name) room.Name = name;
-                    if (item.TryGetProperty("avatar_url", out var av)
-                        && av.GetString() is { Length: > 0 } avatar) room.AvatarMxc = avatar;
-                    if (item.TryGetProperty("topic", out var tp)
-                        && tp.GetString() is { Length: > 0 } topic) room.Topic = topic;
-                    if (item.TryGetProperty("canonical_alias", out var al)
-                        && al.GetString() is { Length: > 0 } alias) room.Alias = alias;
-                    // Never clear a known space: room_type may be
-                    // absent/null in hierarchy for a space already
-                    // classified via sync, and a leaf subspace with
-                    // no children would then vanish from Subspaces.
-                    if (item.TryGetProperty("room_type", out var rt)
-                        && rt.ValueKind == JsonValueKind.String
-                        && rt.GetString() == "m.space")
-                        room.IsSpace = true;
-                    if (string.IsNullOrEmpty(room.Name)) room.Name = id;
-                    if (item.TryGetProperty("children_state", out var children))
-                        foreach (var child in children.EnumerateArray())
-                        {
-                            if (child.TryGetProperty("type", out var ctype)
-                                && ctype.GetString() != "m.space.child") continue;
-                            var childId = child.TryGetProperty("state_key", out var sk)
-                                ? sk.GetString() : null;
-                            var content = child.TryGetProperty("content", out var cc)
-                                ? cc : default;
-                            if (childId == null) continue;
-                            if (content.ValueKind == JsonValueKind.Object
-                                && content.TryGetProperty("via", out var via)
-                                && via.ValueKind == JsonValueKind.Array
-                                && via.GetArrayLength() > 0)
-                                room.Children[childId] =
-                                    content.TryGetProperty("order", out var ord)
-                                        ? ord.GetString() ?? "" : "";
-                            else room.Children.Remove(childId);
-                        }
-                    any = true;
-                }
-            from = root.TryGetProperty("next_batch", out var nb)
-                && nb.ValueKind == JsonValueKind.String ? nb.GetString() : null;
-            if (string.IsNullOrEmpty(from)) break;
+            string? from = null;
+            for (int page = 0; page < 10; page++)
+            {
+                var path = $"/_matrix/client/v1/rooms/{Uri.EscapeDataString(space.Id)}/hierarchy"
+                    + "?limit=100"
+                    + (from == null ? "" : $"&from={Uri.EscapeDataString(from)}");
+                var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+                if (!resp.IsSuccessStatusCode) break;
+                var root = JsonDocument.Parse(
+                    await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                if (root.TryGetProperty("rooms", out var arr))
+                    foreach (var item in arr.EnumerateArray())
+                        any |= ApplyHierarchyRoom(item) != null;
+                from = root.TryGetProperty("next_batch", out var nb)
+                    && nb.ValueKind == JsonValueKind.String ? nb.GetString() : null;
+                if (string.IsNullOrEmpty(from)) break;
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { /* classify from sync-known children below */ }
+        any |= await ClassifyChildrenAsync(space, ct);
+        return any;
+    }
+
+    // One /hierarchy rooms[] entry: summary fields plus sticky
+    // classification — room_type m.space, or a children_state
+    // carrying m.space.child entries (via ApplyState, which also
+    // records the child links, via or no via). Neither demotes a
+    // known space when absent: a nested subspace entry may omit
+    // both. Returns the room, or null for a malformed entry.
+    private MatrixRoom? ApplyHierarchyRoom(JsonElement item)
+    {
+        var id = item.TryGetProperty("room_id", out var rid)
+            ? rid.GetString() : null;
+        if (string.IsNullOrEmpty(id)) return null;
+        if (!Rooms.TryGetValue(id, out var room))
+            Rooms[id] = room = new MatrixRoom { Id = id };
+        if (item.TryGetProperty("name", out var nm)
+            && nm.GetString() is { Length: > 0 } name) room.Name = name;
+        if (item.TryGetProperty("avatar_url", out var av)
+            && av.GetString() is { Length: > 0 } avatar) room.AvatarMxc = avatar;
+        if (item.TryGetProperty("topic", out var tp)
+            && tp.GetString() is { Length: > 0 } topic) room.Topic = topic;
+        if (item.TryGetProperty("canonical_alias", out var al)
+            && al.GetString() is { Length: > 0 } alias) room.Alias = alias;
+        if (item.TryGetProperty("room_type", out var rt)
+            && rt.ValueKind == JsonValueKind.String
+            && rt.GetString() == "m.space")
+            room.IsSpace = true;
+        if (string.IsNullOrEmpty(room.Name)) room.Name = id;
+        if (item.TryGetProperty("children_state", out var children)
+            && children.ValueKind == JsonValueKind.Array)
+            foreach (var child in children.EnumerateArray())
+                if (child.TryGetProperty("type", out var ctype)
+                    && ctype.GetString() == "m.space.child")
+                    ApplyState(room, child);
+        return room;
+    }
+
+    // Classify a space's direct children that sync + parent
+    // hierarchy left ambiguous: not yet known spaces, including
+    // children with no local room object at all (summary omitted
+    // from the parent payload). Each candidate gets its own
+    // hierarchy/state fetched (ClassifyChildAsync) through the
+    // bounded cache, so re-selecting a space or syncing again
+    // does not refetch. At most ClassifyCacheCap candidates per
+    // load, order hint then name; cached candidates are skipped,
+    // so a larger space classifies the rest on later selections.
+    // Returns true when any child is (now) a space or gained a
+    // summary, i.e. the room list may need a rebuild.
+    private async Task<bool> ClassifyChildrenAsync(MatrixRoom space,
+        CancellationToken ct)
+    {
+        var candidates = space.Children
+            .OrderBy(kv => kv.Value.Length > 0 ? kv.Value : "~",
+                StringComparer.Ordinal)
+            .ThenBy(kv => Rooms.TryGetValue(kv.Key, out var r)
+                ? r.Name : kv.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(kv => kv.Key)
+            .Where(id => id != space.Id
+                && !(Rooms.TryGetValue(id, out var r) && r.IsSpaceRoom)
+                && !ClassifyCacheFresh(id))
+            .Take(ClassifyCacheCap)
+            .ToList();
+        if (candidates.Count == 0) return false;
+        var placeholders = new HashSet<string>();
+        foreach (var id in candidates)
+            if (!Rooms.ContainsKey(id))
+            {
+                Rooms[id] = new MatrixRoom { Id = id, Name = id };
+                placeholders.Add(id);
+            }
+        var results = await Task.WhenAll(candidates.Select(
+            id => ClassifyChildAsync(Rooms[id], ct)));
+        bool any = false;
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (!Rooms.TryGetValue(candidates[i], out var room)) continue;
+            any |= results[i] || room.Name != room.Id;
+            // A placeholder that stayed nameless and unclassified
+            // (fetch refused, no summary anywhere) goes back to
+            // hidden instead of showing a raw room id row; the
+            // cache entry keeps it from refetching every load.
+            // Never remove one sync claimed as joined meanwhile.
+            if (placeholders.Contains(room.Id) && !room.IsSpaceRoom
+                && !room.Joined && room.Name == room.Id)
+                Rooms.Remove(room.Id);
         }
         return any;
+    }
+
+    private bool ClassifyCacheFresh(string id) =>
+        _classifyCache.TryGetValue(id, out var hit)
+        && (hit.IsSpace
+            || DateTime.UtcNow - hit.At < ClassifyNegativeTtl);
+
+    private void ClassifyCacheStore(string id, bool isSpace)
+    {
+        if (!_classifyCache.ContainsKey(id)) _classifyOrder.Enqueue(id);
+        _classifyCache[id] = (isSpace, DateTime.UtcNow);
+        while (_classifyCache.Count > ClassifyCacheCap
+            && _classifyOrder.Count > 0)
+            _classifyCache.Remove(_classifyOrder.Dequeue());
+    }
+
+    // Is this child a space? Fetch the child's own hierarchy
+    // first (depth 1: room_type + children_state + direct child
+    // summaries, works for world-readable unjoined subspaces);
+    // if that is refused or inconclusive, fetch its state and
+    // look for
+    // m.room.create type m.space or any m.space.child event
+    // (joined rooms; tombstones count). Best-effort: failures
+    // classify as not-a-space for now and negative-cache briefly.
+    // In-flight calls for the same room share one fetch.
+    private Task<bool> ClassifyChildAsync(MatrixRoom room,
+        CancellationToken ct)
+    {
+        if (room.IsSpaceRoom) return Task.FromResult(true);
+        if (_classifyInFlight.TryGetValue(room.Id, out var running))
+            return running;
+        var task = ClassifyChildCoreAsync(room, ct);
+        _classifyInFlight[room.Id] = task;
+        _ = task.ContinueWith(_ => _classifyInFlight.Remove(room.Id),
+            TaskScheduler.Default);
+        return task;
+    }
+
+    private async Task<bool> ClassifyChildCoreAsync(MatrixRoom room,
+        CancellationToken ct)
+    {
+        await _classifyGate.WaitAsync(ct);
+        try
+        {
+            bool conclusive = false;
+            try
+            {
+                var path = $"/_matrix/client/v1/rooms/{Uri.EscapeDataString(room.Id)}/hierarchy"
+                    + "?limit=100&max_depth=1";
+                var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    var root = JsonDocument.Parse(
+                        await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                    if (root.TryGetProperty("rooms", out var arr))
+                        foreach (var item in arr.EnumerateArray())
+                            if (ApplyHierarchyRoom(item)?.Id == room.Id)
+                                conclusive = true;
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { /* state fallback below */ }
+            if (!room.IsSpaceRoom)
+            {
+                // Cheap targeted check: m.room.create content
+                // alone, in case hierarchy omitted room_type for
+                // a typed space.
+                try
+                {
+                    var path = $"/_matrix/client/v3/rooms/{Uri.EscapeDataString(room.Id)}/state/m.room.create/";
+                    var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        var content = JsonDocument.Parse(
+                            await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                        if (content.TryGetProperty("type", out var rt)
+                            && rt.GetString() == "m.space")
+                            room.IsSpace = true;
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* full-state fallback below */ }
+            }
+            if (!room.IsSpaceRoom && !conclusive)
+            {
+                try
+                {
+                    var path = $"/_matrix/client/v3/rooms/{Uri.EscapeDataString(room.Id)}/state";
+                    var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        var root = JsonDocument.Parse(
+                            await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                        if (root.ValueKind == JsonValueKind.Array)
+                            foreach (var ev in root.EnumerateArray())
+                            {
+                                // Only classification/summary state;
+                                // member events would flood avatars.
+                                var type = ev.TryGetProperty("type", out var tp)
+                                    ? tp.GetString() : null;
+                                if (type is "m.room.create" or "m.space.child"
+                                    or "m.room.name" or "m.room.avatar"
+                                    or "m.room.topic"
+                                    or "m.room.canonical_alias")
+                                    ApplyState(room, ev);
+                            }
+                    }
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* not-a-space for now; negative cache */ }
+            }
+            if (string.IsNullOrEmpty(room.Name)) room.Name = room.Id;
+            ClassifyCacheStore(room.Id, room.IsSpaceRoom);
+            return room.IsSpaceRoom;
+        }
+        finally { _classifyGate.Release(); }
     }
 
     // Older history via /messages from the sliding-sync prev_batch.

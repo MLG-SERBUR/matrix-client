@@ -9,13 +9,26 @@ Compared against Eleflant (Flutter branch) `lib/shell.dart` +
 - [x] Rail avatar: authenticated mxc crop thumbnail, circular
       (Ellipse+ImageBrush, no square corners/distortion), initial
       fallback, tooltip full name, selected ring, scroll + offset kept
-- [x] Header: space avatar + name + topic (2 lines); Home = "Home"
+- [x] Header: back arrow (drill trail, else hierarchy parent,
+      else Home; tooltip names target) + space avatar + name +
+      topic (2 lines) + Home button; Home = "Home"
 - [x] Filter: Subspaces section (direct child spaces, `order` then
       name, chevron) + Rooms = recursive joined non-space
-      descendants, recency order; unjoined/unknown children skipped
+      descendants, recency order; unjoined children show,
+      nameless unclassified placeholders stay hidden
 - [x] Home resets to all joined rooms; picking space/Home clears
       search and opens first room if current is outside it
-- [x] Nested spaces navigable from rail tree and Subspaces section
+- [x] Nested spaces navigable from rail tree and Subspaces
+      section; subspace row drills (trail kept for back arrow),
+      drilled unjoined subspace rides the rail highlighted
+- [x] Robust classification (JuiceMC): sticky space flag —
+      untyped m.room.create never demotes; m.space.child
+      presence classifies even with all children removed;
+      no-via child links count, empty content removes;
+      ambiguous direct children classified by fetching their
+      own hierarchy (depth 1) then state (m.room.create /
+      m.space.child), bounded cache (256 FIFO, 4 concurrent,
+      negative results expire in 5 min, in-flight deduped)
 - [x] Sync: `m.space.child "*"` required_state, selected space
       subscribed, timeline state events applied, space-with-children
       counts as space, hierarchy fetch for out-of-window children

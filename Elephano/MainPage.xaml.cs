@@ -121,6 +121,11 @@ public sealed partial class MainPage : Page
     private readonly Dictionary<string, RoomVm> _roomVmById = new();
     private string _spacesSignature = "";
     private string? _selectedSpaceId; // null = Home (all rooms)
+    // Spaces drilled through to reach _selectedSpaceId (null
+    // entry = Home), for the header back arrow. Rail/Home picks
+    // reset it; back falls back to the hierarchy parent when
+    // it is empty (Eleflant parity).
+    private List<string?> _spaceStack = new();
     // Decoded space avatars by mxc: rail rebuilds (selection/unread)
     // must not flash initials while the cache file re-decodes.
     private readonly Dictionary<string, BitmapImage> _spaceAvatars = new();
@@ -388,12 +393,38 @@ public sealed partial class MainPage : Page
             StringComparer.OrdinalIgnoreCase)
         .Select(kv => _client.Rooms[kv.Key]).ToList();
 
+    // Parent space from known m.space.child state, for the back
+    // arrow when the subspace was picked from the rail rather
+    // than drilled into. Joined parents win; name breaks ties.
+    private MatrixRoom? ParentSpaceOf(string spaceId) => _client.Rooms.Values
+        .Where(r => r.Id != spaceId && r.IsSpaceRoom
+            && r.Children.ContainsKey(spaceId))
+        .OrderByDescending(r => r.Joined)
+        .ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase)
+        .FirstOrDefault();
+
     private string _spaceHeaderMxc = "\0";
     private void UpdateSpaceHeader(MatrixRoom? space)
     {
         var vis = space != null ? Visibility.Visible : Visibility.Collapsed;
         if (SpaceHeaderAvatar.Visibility != vis)
             SpaceHeaderAvatar.Visibility = vis;
+        // Back arrow + Home ride the space header (Eleflant
+        // parity); Home itself needs neither.
+        if (SpaceBackButton.Visibility != vis)
+            SpaceBackButton.Visibility = vis;
+        if (SpaceHomeButton.Visibility != vis)
+            SpaceHomeButton.Visibility = vis;
+        if (space != null)
+        {
+            var backName = _spaceStack.Count > 0
+                ? _spaceStack[^1] is { } parentId
+                    && _client.Rooms.TryGetValue(parentId, out var parent)
+                    ? parent.Name : "Home"
+                : ParentSpaceOf(space.Id)?.Name ?? "Home";
+            ToolTipService.SetToolTip(SpaceBackButton,
+                $"Back to {backName}");
+        }
         SpaceHeaderInitial.Text = space == null ? "" : InitialOf(space.Name);
         var topic = space?.Topic ?? "";
         if (SpaceTopic.Text != topic) SpaceTopic.Text = topic;
@@ -527,6 +558,14 @@ public sealed partial class MainPage : Page
     private void RebuildSpacesIfChanged()
     {
         var tree = SpaceTree();
+        // A drilled-into unjoined subspace is not in the joined
+        // tree; ride it along so the rail highlight still shows
+        // where we are (Eleflant parity).
+        if (_selectedSpaceId != null
+            && tree.All(t => t.Space.Id != _selectedSpaceId)
+            && _client.Rooms.TryGetValue(_selectedSpaceId, out var drilled)
+            && drilled.IsSpaceRoom)
+            tree.Add((drilled, 0));
         var sig = (_selectedSpaceId ?? "home") + "#" + string.Join("|",
             tree.Select(t => $"{t.Space.Id};{t.Depth};{t.Space.Name};{t.Space.AvatarMxc}"));
         if (sig == _spacesSignature) return;
@@ -657,7 +696,7 @@ public sealed partial class MainPage : Page
                 v => v.Room.Id == _current?.Id);
             _suppressSelection = false;
         }
-        else if (vm.Room.IsSpaceRoom) SelectSpace(vm.Room.Id); // nested
+        else if (vm.Room.IsSpaceRoom) DrillSpace(vm.Room.Id); // nested
         else if (vm.Room.Id != _current?.Id)
             SelectRoom(vm.Room, scrollBottom: true);
     }
@@ -1011,6 +1050,7 @@ public sealed partial class MainPage : Page
         if (_selectedSpaceId != entry.SpaceId)
         {
             _selectedSpaceId = entry.SpaceId;
+            _spaceStack = new List<string?>();
             _client.SubscribeSpace(entry.SpaceId);
             _spacesSignature = "";
         }
@@ -1059,12 +1099,38 @@ public sealed partial class MainPage : Page
     private void Space_Click(object sender, RoutedEventArgs e) =>
         SelectSpace((sender as Button)?.Tag as string);
 
+    // Drill into a subspace row: filter/title/rail highlight move
+    // to the subspace, current space goes on the back trail.
+    private void DrillSpace(string id) =>
+        SelectSpace(id, new List<string?>(_spaceStack)
+            { _selectedSpaceId });
+
+    // Header back arrow: the space we drilled from, else the
+    // hierarchy parent (rail pick), else Home.
+    private void SpaceBack_Click(object sender, RoutedEventArgs e)
+    {
+        if (_spaceStack.Count > 0)
+            SelectSpace(_spaceStack[^1],
+                _spaceStack.Take(_spaceStack.Count - 1).ToList());
+        else if (_selectedSpaceId != null)
+            SelectSpace(ParentSpaceOf(_selectedSpaceId)?.Id);
+    }
+
+    private void SpaceHome_Click(object sender, RoutedEventArgs e) =>
+        SelectSpace(null);
+
     // Home = all joined rooms. A space filters the room list to its
     // recursive descendants; hierarchy fetch so children outside
-    // the sliding-sync window (and nested subspaces) still appear.
-    private async void SelectSpace(string? id)
+    // the sliding-sync window (and nested subspaces) still appear,
+    // and ambiguous direct children get classified from their own
+    // hierarchy/state (bounded cache in MatrixClient).
+    // [stack] is the back-arrow trail; rail/Home picks pass none
+    // and reset it.
+    private async void SelectSpace(string? id,
+        List<string?>? stack = null)
     {
         _selectedSpaceId = id;
+        _spaceStack = stack ?? new List<string?>();
         _client.SubscribeSpace(id);
         if (RoomSearch.Text.Length > 0) RoomSearch.Text = "";
         _spacesSignature = "";
@@ -1729,7 +1795,8 @@ public sealed partial class MainPage : Page
             _pinsSeq++; PinsButton.Content = "📌";
             _inboxOnlyHighlight = false; _inboxCurrentRoomOnly = false;
             _inboxSeq++;
-            _selectedSpaceId = null; HomeTitle.Text = "Home";
+            _selectedSpaceId = null; _spaceStack.Clear();
+            HomeTitle.Text = "Home";
             _client.SubscribeSpace(null); _spaceAvatars.Clear();
             _spaceHeaderMxc = "\0";
             Panel.Visibility = Visibility.Collapsed;

@@ -48,15 +48,17 @@
     </Grid>
     <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Background="#1E1729">
       <StackPanel Grid.Row="0" Padding="16,14,16,8" Spacing="8">
-        <Grid ColumnDefinitions="Auto,*,Auto">
-          <Grid x:Name="SpaceHeaderAvatar" Width="32" Height="32" Margin="0,0,8,0" VerticalAlignment="Center" Visibility="Collapsed">
+        <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto">
+          <Button x:Name="SpaceBackButton" Grid.Column="0" Content="←" Click="SpaceBack_Click" ToolTipService.ToolTip="Back" Visibility="Collapsed" Margin="0,0,8,0" VerticalAlignment="Center"/>
+          <Grid Grid.Column="1" x:Name="SpaceHeaderAvatar" Width="32" Height="32" Margin="0,0,8,0" VerticalAlignment="Center" Visibility="Collapsed">
             <Border CornerRadius="16" Background="#6D4C9F">
               <TextBlock x:Name="SpaceHeaderInitial" Text="" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <Ellipse Width="32" Height="32"><Ellipse.Fill><ImageBrush x:Name="SpaceHeaderBrush" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
           </Grid>
-          <TextBlock Grid.Column="1" x:Name="HomeTitle" Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
-          <Button Grid.Column="2" Content="🔍" Click="Search_Click" ToolTipService.ToolTip="Search messages (server)"/>
+          <TextBlock Grid.Column="2" x:Name="HomeTitle" Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+          <Button x:Name="SpaceHomeButton" Grid.Column="3" Content="⌂" Click="SpaceHome_Click" ToolTipService.ToolTip="Home" Visibility="Collapsed" Margin="0,0,8,0" VerticalAlignment="Center"/>
+          <Button Grid.Column="4" Content="🔍" Click="Search_Click" ToolTipService.ToolTip="Search messages (server)"/>
         </Grid>
         <TextBlock x:Name="SpaceTopic" Text="" Foreground="#B9A8CC" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
         <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms and messages" TextChanged="RoomSearch_TextChanged"/>
