@@ -168,7 +168,10 @@ public sealed partial class MainPage : Page
     // Jump history: where Back returns to (room, scroll offset,
     // pinned-to-bottom, space filter) captured before each
     // successful jump (pins/inbox/search).
-    private sealed record NavEntry(string RoomId, double Offset,
+    // FromBottom, not raw offset: a jump merges context events
+    // above the old viewport, so the same offset lands on earlier
+    // messages; distance from the bottom keeps the same content.
+    private sealed record NavEntry(string RoomId, double FromBottom,
         bool PinnedBottom, string? SpaceId);
     private readonly List<NavEntry> _backStack = new();
     private DateTime _restoringUntil = DateTime.MinValue;
@@ -933,8 +936,10 @@ public sealed partial class MainPage : Page
     private async void JumpToEvent(MatrixRoom room, MatrixEvent ev,
         Action<string>? onFailure = null)
     {
+        var sv = TimelineScroller();
         var origin = _current == null ? null : new NavEntry(
-            _current.Id, TimelineScroller()?.VerticalOffset ?? 0,
+            _current.Id,
+            sv == null ? 0 : sv.ScrollableHeight - sv.VerticalOffset,
             _pinnedBottom, _selectedSpaceId);
         Panel.Visibility = Visibility.Collapsed;
         _panelKind = "";
@@ -1024,13 +1029,14 @@ public sealed partial class MainPage : Page
         _forceBottomUntil = DateTime.MinValue;
         _restoringUntil = DateTime.UtcNow.AddSeconds(2);
         if (entry.PinnedBottom) QueueScrollToBottom();
-        else QueueScrollToOffset(entry.Offset);
+        else QueueScrollToOffset(entry.FromBottom);
         Status.Text = $"back to {room.Name}";
     }
 
-    // Restore a scroll offset across layout passes (rows/media
-    // settle after the room switch), clamped to what exists now.
-    private void QueueScrollToOffset(double offset)
+    // Restore a scroll position (distance from bottom) across
+    // layout passes (rows/media settle after the room switch),
+    // clamped to what exists now.
+    private void QueueScrollToOffset(double fromBottom)
     {
         void Pass(int left) => DispatcherQueue.TryEnqueue(
             Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
@@ -1040,8 +1046,8 @@ public sealed partial class MainPage : Page
             if (sv == null) return;
             HookScroller(sv);
             sv.UpdateLayout();
-            sv.ChangeView(null,
-                Math.Min(offset, sv.ScrollableHeight), null, true);
+            sv.ChangeView(null, Math.Max(0,
+                sv.ScrollableHeight - fromBottom), null, true);
             if (left > 0) Pass(left - 1);
         });
         Pass(3);
@@ -1529,8 +1535,9 @@ public sealed partial class MainPage : Page
             && _client.Rooms.TryGetValue(_pinsRoomId, out var r) ? r : _current;
         var body = new List<UIElement>();
         int count = room?.PinnedEventIds.Count ?? 0;
-        var header = new StackPanel
-        { Orientation = Orientation.Horizontal, Spacing = 8 };
+        // Vertical: subtitle + Refresh side by side overflowed
+        // the 340px panel and clipped the button (PC screenshot).
+        var header = new StackPanel { Spacing = 6 };
         header.Children.Add(Text(room == null
             ? "Select a room to see its pinned messages."
             : count == 0 ? $"No pinned messages in {room.Name}."
@@ -1539,6 +1546,7 @@ public sealed partial class MainPage : Page
         {
             Content = _pinsLoading ? "Loading…" : "↻ Refresh",
             IsEnabled = !_pinsLoading && room != null,
+            HorizontalAlignment = HorizontalAlignment.Left,
         };
         ToolTipService.SetToolTip(refresh, "Refresh pinned messages");
         refresh.Click += (_, _) => _ = LoadPinsAsync();
