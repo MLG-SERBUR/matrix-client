@@ -162,7 +162,15 @@ public sealed partial class MatrixClient
     // Dropped for the session if the server rejects the
     // to_device/e2ee sliding-sync extensions (sync must not pin).
     private bool _cryptoExt = true;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(40) };
+    private readonly HttpClient _http;
+    // Handler seam is for the fixture tests (hanging search);
+    // production passes nothing.
+    public MatrixClient(HttpMessageHandler? handler = null)
+    {
+        _http = handler == null ? new HttpClient()
+            : new HttpClient(handler);
+        _http.Timeout = TimeSpan.FromSeconds(40);
+    }
     public MatrixSession Session { get; private set; } = new();
     public Dictionary<string, MatrixRoom> Rooms { get; } = new();
     // Sender avatar mxc by user id, from m.room.member state
@@ -2038,14 +2046,63 @@ public sealed partial class MatrixClient
             .OrderBy(e => e.Ts).ToList();
     }
 
+    // Server search gets this long before the UI settles on the
+    // local hits it already showed; an unscoped (Home) search
+    // on a big account ran past 30s behind a blank panel. Same
+    // bound as Eleflant. The 40s HttpClient timeout stays for
+    // sync/media.
+    public static readonly TimeSpan SearchTimeout =
+        TimeSpan.FromSeconds(8);
+
+    // Loaded-timeline hits, synchronously: the panel shows
+    // these (under "Searching…") the moment it opens or the
+    // term changes, instead of blank until the server answers.
+    // Scoped like the server search; edited bodies count
+    // (mapped to the original), deduped, newest first.
+    public List<(MatrixRoom Room, MatrixEvent Event)> LocalSearch(
+        string term, IReadOnlyCollection<string>? roomIds = null) =>
+        Rooms.Values
+            .Where(r => roomIds == null || roomIds.Contains(r.Id))
+            .SelectMany(r => r.Timeline.Where(ev =>
+                    ev.Type == "m.room.message"
+                    && ev.Body.Contains(term,
+                        StringComparison.OrdinalIgnoreCase))
+                .Select(ev => (Room: r, Event: ev)))
+            .GroupBy(h => h.Room.Id + "\n" + CanonicalEventId(h.Event))
+            .Select(g => g.OrderByDescending(h => h.Event.Ts).First())
+            .OrderByDescending(h => h.Event.Ts).Take(30).ToList();
+
+    // Server hits plus any local hit the server did not return
+    // (search disabled, timed out, or blind inside encrypted
+    // rooms where decrypted local timelines can see), one row
+    // per message, newest first.
+    public static List<(MatrixRoom Room, MatrixEvent Event)>
+        MergeSearchHits(
+            List<(MatrixRoom Room, MatrixEvent Event)> server,
+            List<(MatrixRoom Room, MatrixEvent Event)> local)
+    {
+        var seen = server.Select(h => h.Room.Id + "\n"
+            + CanonicalEventId(h.Event)).ToHashSet();
+        return server.Concat(local.Where(h => seen.Add(
+                h.Room.Id + "\n" + CanonicalEventId(h.Event))))
+            .OrderByDescending(h => h.Event.Ts).Take(60).ToList();
+    }
+
     // Server-side search; loaded-only was too narrow. Scoped to
     // the selected space's rooms when given: an unscoped recent
     // 30 lets hits elsewhere crowd out the space's own match
-    // ("lamp" in a space showed no message results).
+    // ("lamp" in a space showed no message results). Bounded by
+    // SearchTimeout (timeout override is for tests): expiry
+    // throws TimeoutException, caller cancellation still throws
+    // OperationCanceledException.
     public async Task<List<(MatrixRoom Room, MatrixEvent Event)>> SearchAsync(
         string term, IReadOnlyCollection<string>? roomIds = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, TimeSpan? timeout = null)
     {
+        var bound = timeout ?? SearchTimeout;
+        using var limit = CancellationTokenSource
+            .CreateLinkedTokenSource(ct);
+        limit.CancelAfter(bound);
         var hits = new List<(MatrixRoom Room, MatrixEvent Event)>();
         var filter = new Dictionary<string, object> { ["limit"] = 30 };
         if (roomIds is { Count: > 0 })
@@ -2062,21 +2119,34 @@ public sealed partial class MatrixClient
                 },
             },
         });
-        var resp = await SendAsync(HttpMethod.Post, "/_matrix/client/v3/search", body, ct);
+        HttpResponseMessage resp;
+        string payload;
+        try
+        {
+            resp = await SendAsync(HttpMethod.Post,
+                "/_matrix/client/v3/search", body, limit.Token);
+            payload = await resp.Content
+                .ReadAsStringAsync(limit.Token);
+        }
+        catch (OperationCanceledException)
+            when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"server search timed out after {bound.TotalSeconds:0.#}s");
+        }
         if (!resp.IsSuccessStatusCode)
         {
-            var text = await resp.Content.ReadAsStringAsync(ct);
-            string detail = text;
+            string detail = payload;
             try
             {
-                var err = JsonDocument.Parse(text).RootElement;
-                detail = PropStr(err, "error") ?? text;
+                var err = JsonDocument.Parse(payload).RootElement;
+                detail = PropStr(err, "error") ?? payload;
             }
             catch { }
             throw new InvalidOperationException(
                 $"search {resp.StatusCode}: {detail}");
         }
-        var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
+        var root = JsonDocument.Parse(payload).RootElement;
         if (!TryProp(root, "search_categories", out var cats)
             || !TryProp(cats, "room_events", out var re)
             || !TryProp(re, "results", out var results)

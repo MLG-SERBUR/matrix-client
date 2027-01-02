@@ -3195,57 +3195,53 @@ public sealed partial class MainPage : Page
             Text = initialTerm,
         };
         var results = new StackPanel { Spacing = 6 };
-        box.TextChanged += async (_, _) =>
+        CancellationTokenSource? searchCts = null;
+        // Explicit trigger, called on open (initial term) and on
+        // every TextChanged. The old open path relied on a
+        // programmatic Text nudge raising TextChanged; when it
+        // did not, Home search sat blank with no "Searching…"
+        // until the term was retyped. The synchronous head of
+        // this method renders the indicator + local loaded hits
+        // before any await, so neither open nor typing can show
+        // a blank panel; the server leg is debounced, cancels
+        // the previous term's request, and is bounded by
+        // MatrixClient.SearchTimeout.
+        async Task RunSearch(string raw)
         {
             int seq = ++_searchSeq;
-            var term = box.Text.Trim();
+            searchCts?.Cancel();
+            var cts = searchCts = new CancellationTokenSource();
+            var term = raw.Trim();
             results.Children.Clear();
             if (term.Length == 0) return;
+            var local = _client.LocalSearch(term, scopeIds);
             results.Children.Add(Text("Searching…"));
+            foreach (var h in local)
+                results.Children.Add(SearchRow(h.Room, h.Event, term));
             await Task.Delay(350);
             if (seq != _searchSeq) return;
-            List<(MatrixRoom Room, MatrixEvent Event)> hits;
+            List<(MatrixRoom Room, MatrixEvent Event)> server;
             string? error = null;
-            try { hits = await _client.SearchAsync(term, scopeIds); }
+            try
+            {
+                server = await _client.SearchAsync(
+                    term, scopeIds, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return; // superseded by a newer term
+            }
             catch (Exception ex)
             {
-                hits = new();
-                error = "Server search failed: " + HumanError(ex);
-            }
-            bool fallback = false;
-            {
-                // Local loaded hits always merge: server search
-                // cannot see inside encrypted rooms, decrypted
-                // local timelines can. Scoped like the server
-                // search; edited bodies count (mapped to the
-                // original), deduped against server hits.
-                var localHits = _client.Rooms.Values
-                    .Where(r => scopeIds == null
-                        || scopeIds.Contains(r.Id))
-                    .SelectMany(r => r.Timeline.Where(ev =>
-                            ev.Type == "m.room.message"
-                            && ev.Body.Contains(term,
-                                StringComparison.OrdinalIgnoreCase))
-                        .Select(ev => (Room: r, Event: ev)))
-                    .GroupBy(h => h.Room.Id + "\n"
-                        + MatrixClient.CanonicalEventId(h.Event))
-                    .Select(g => g.OrderByDescending(
-                        h => h.Event.Ts).First())
-                    .OrderByDescending(h => h.Event.Ts).Take(30).ToList();
-                var seen = hits.Select(h => h.Room.Id + "\n"
-                    + MatrixClient.CanonicalEventId(h.Event)).ToHashSet();
-                var added = localHits.Where(h => seen.Add(h.Room.Id
-                    + "\n" + MatrixClient.CanonicalEventId(h.Event)))
-                    .ToList();
-                if (added.Count > 0)
-                {
-                    fallback = hits.Count == 0;
-                    hits = hits.Concat(added)
-                        .OrderByDescending(h => h.Event.Ts)
-                        .Take(60).ToList();
-                }
+                server = new();
+                error = ex is TimeoutException
+                    ? "Server search timed out after "
+                        + $"{MatrixClient.SearchTimeout.TotalSeconds:0}s"
+                    : "Server search failed: " + HumanError(ex);
             }
             if (seq != _searchSeq) return;
+            var hits = MatrixClient.MergeSearchHits(server, local);
+            bool fallback = server.Count == 0 && local.Count > 0;
             results.Children.Clear();
             if (error != null)
                 results.Children.Add(new Border
@@ -3265,20 +3261,18 @@ public sealed partial class MainPage : Page
                 results.Children.Add(Text("No results."));
             foreach (var h in hits)
                 results.Children.Add(SearchRow(h.Room, h.Event, term));
-        };
+        }
+        box.TextChanged += (_, _) => _ = RunSearch(box.Text);
         ShowPanel(space == null ? "Search" : $"Search in {space.Name}",
             new UIElement[] { box, results }, "search");
+        // Open trigger: searching indicator + local hits render
+        // synchronously inside RunSearch, before focus settles.
+        if (initialTerm.Trim().Length > 0)
+            _ = RunSearch(initialTerm);
         DispatcherQueue.TryEnqueue(() =>
         {
             box.Focus(FocusState.Programmatic);
-            if (initialTerm.Length > 0)
-            {
-                // Text set before the handler existed: nudge it
-                // so the initial term actually searches.
-                box.Text = "";
-                box.Text = initialTerm;
-                box.SelectionStart = initialTerm.Length;
-            }
+            box.SelectionStart = box.Text.Length;
         });
     }
 

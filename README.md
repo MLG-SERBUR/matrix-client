@@ -14,7 +14,9 @@ back arrow (robust sticky classification: hierarchy
 room_type/children_state, m.space.child state, fetched child
 hierarchy/state through a bounded cache), server search
 (space-scoped when a space is selected; Enter in the room
-filter searches messages), logout. Threads view (🧵 header panel via /threads,
+filter searches messages; "Searching…" + loaded-message hits
+show immediately on open/typing, server leg bounded at 8s
+then local hits stand), logout. Threads view (🧵 header panel via /threads,
 root-row reply counts, thread panel via /relations; thread
 replies hidden from the main timeline unless fallback), polls
 render read-only (MSC3381 both namespaces, latest-vote-per-user

@@ -483,9 +483,98 @@ Check(html.Contains("Screenshare audio")
     }
 }
 
+// ---- Search: unscoped Home "lamp" (blank panel, no
+// "Searching…" until retype, then >30s server leg) ----
+// Local hits are synchronous, so the panel can show them with
+// the indicator on open/type before the server answers.
+var localLamp = client.LocalSearch("lamp");
+Check(localLamp.Count == 1
+        && MatrixClient.CanonicalEventId(localLamp[0].Event)
+            == "$markdown",
+    "unscoped local search finds lamp once (edit deduped)");
+Check(client.LocalSearch("LAMP",
+        new[] { "!room:example.org" }).Count == 1
+        && client.LocalSearch("lamp",
+            new[] { "!elsewhere:example.org" }).Count == 0,
+    "local search scoped + case-insensitive");
+Check(MatrixClient.MergeSearchHits(localLamp, localLamp).Count == 1,
+    "server+local merge dedupes the same message");
+Check(MatrixClient.SearchTimeout == TimeSpan.FromSeconds(8),
+    "server search bounded at 8s (was the 40s HTTP timeout)");
+
+// Hanging homeserver search: bounded, surfaces as
+// TimeoutException (UI keeps the local hits), not a >30s wait.
+var hang = new MatrixClient(new StubHandler(async (_, ct) =>
+{
+    await Task.Delay(Timeout.Infinite, ct);
+    throw new InvalidOperationException("unreachable");
+}));
+hang.Session.Homeserver = "https://example.org";
+hang.Session.AccessToken = "tok";
+var sw = System.Diagnostics.Stopwatch.StartNew();
+string? timeoutError = null;
+try
+{
+    await hang.SearchAsync("lamp",
+        timeout: TimeSpan.FromMilliseconds(150));
+}
+catch (TimeoutException ex) { timeoutError = ex.Message; }
+Check(timeoutError != null && sw.Elapsed < TimeSpan.FromSeconds(5),
+    "hanging server search times out at the bound");
+
+// Caller cancellation (newer term typed) stays cancellation,
+// never misreported as a timeout.
+using var callerCts = new CancellationTokenSource(
+    TimeSpan.FromMilliseconds(100));
+bool callerCancelled = false;
+try
+{
+    await hang.SearchAsync("lamp", ct: callerCts.Token,
+        timeout: TimeSpan.FromSeconds(30));
+}
+catch (OperationCanceledException) { callerCancelled = true; }
+catch (TimeoutException) { }
+Check(callerCancelled,
+    "superseded search cancels as cancellation, not timeout");
+
+// Unscoped request carries no rooms filter; scoped does.
+// Response hits parse into the known room.
+string? sentBody = null;
+var searcher = new MatrixClient(new StubHandler(async (req, ct) =>
+{
+    sentBody = await req.Content!.ReadAsStringAsync(ct);
+    return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+    {
+        Content = new StringContent(
+            """{"search_categories":{"room_events":{"results":[{"result":{"type":"m.room.message","event_id":"$srv","sender":"@alice:example.org","room_id":"!room:example.org","origin_server_ts":5000,"content":{"msgtype":"m.text","body":"server lamp"}}}]}}}"""),
+    };
+}));
+searcher.Session.Homeserver = "https://example.org";
+searcher.Session.AccessToken = "tok";
+searcher.Rooms["!room:example.org"] = room;
+var serverLamp = await searcher.SearchAsync("lamp");
+Check(serverLamp.Count == 1 && serverLamp[0].Event.Id == "$srv"
+        && sentBody != null && sentBody.Contains("\"lamp\"")
+        && !sentBody.Contains("\"rooms\""),
+    "unscoped Home search: no rooms filter, hit parsed");
+await searcher.SearchAsync("lamp", new[] { "!room:example.org" });
+Check(sentBody != null && sentBody.Contains("\"rooms\"")
+        && sentBody.Contains("!room:example.org"),
+    "scoped search still sends the rooms filter");
+
 Console.WriteLine(failures == 0 ? "all fixture checks passed"
     : $"{failures} fixture check(s) failed");
 return failures == 0 ? 0 : 1;
+
+// Search fixture transport: hanging or canned homeserver.
+sealed class StubHandler(
+    Func<HttpRequestMessage, CancellationToken,
+        Task<HttpResponseMessage>> respond) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(
+        HttpRequestMessage request, CancellationToken ct) =>
+        respond(request, ct);
+}
 
 namespace Windows.System
 {
