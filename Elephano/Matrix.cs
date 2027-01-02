@@ -2180,8 +2180,16 @@ public sealed partial class MatrixClient
         if (ext.Length is 0 or > 6) ext = ".mp4";
         var dir = Path.Combine(Path.GetTempPath(), "elephano-media");
         Directory.CreateDirectory(dir);
+        // Keep the original filename (sanitized) so a file tile
+        // opened in the OS app shows its real name, not the
+        // media id; media id prefix keeps cache entries unique.
+        var safe = string.Concat(hintName.Select(ch =>
+            char.IsLetterOrDigit(ch) || ch is '.' or '-' or '_'
+                ? ch : '_'));
+        if (safe.Length == 0 || safe == ext)
+            safe = parts[1] + ext.ToLowerInvariant();
         var file = Path.Combine(dir, parts[1]
-            + (fileJson == null ? "" : "-enc") + ext.ToLowerInvariant());
+            + (fileJson == null ? "-" : "-enc-") + safe);
         if (File.Exists(file) && new FileInfo(file).Length > 0) return file;
         foreach (var path in new[]
         {
