@@ -292,3 +292,11 @@ done (extends rows 41, 75, 107, 108).
 | 148 | Encrypted media live | Open encrypted image/video/file, thumbnail + full + save | Decrypts and renders/plays, hash failure shows honest error, no plaintext/key sent to scanners | M | both |
 | 149 | Encrypted search/inbox live | Search decrypted term; mention in encrypted room from another client | Local search finds it, inbox entry appears once and jumps highlighted; coverage limits honest | M | both |
 | 150 | E2EE failure isolation | Break network during restore; corrupt local crypto store copy; open unencrypted room | Plain-words error + guided retry, unencrypted rooms stay usable, no silent logout or identity reset | M | both |
+
+## Elephano deferred parity (2027-01-01)
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 151 | Room-list search message hits | Type term in room-list search box in Home and inside a space; click a message hit; clear | Filtered rooms plus inline Messages hits (local immediately, server merged/deduped, space-scoped), Searching/no-results/failure honest, click jumps + highlights, clear restores rooms (extends rows 125, 131) | A+M | uno (flutter already) |
+| 152 | File tile download/open | Tap m.file tile incl. small and encrypted files; double-tap; fail download | Busy/disabled once, authenticated download (encrypted hash-verified decrypt), opens in OS app, status names file, failure retries; no Play button on file tiles (extends row 120) | A+M | uno (flutter already) |
+| 153 | Narrow layout proof | Resize ~520px; rooms → room → ‹ Rooms; open panel; jump from search hit; widen | Single pane, panel fits without overflow, header/composer/login unclipped, jump lands on timeline, widening restores multi-pane same room/scroll (extends row 128) | M | uno |
