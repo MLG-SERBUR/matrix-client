@@ -11,11 +11,13 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'call_page.dart';
 import 'matrix.dart';
 import 'smooth_scroll.dart';
 
 // Element X-inspired shell over real sliding-sync data.
-// Sending disabled for now (composer inert).
+// Sending disabled (composer inert); calls are listen-only and
+// join only from the explicit button on the Call tab.
 
 /// Inbox filter, Cinny-style: unified all notifications, highlights
 /// only (only=highlight server-side), or just the current room
@@ -94,6 +96,10 @@ class _ShellPageState extends State<ShellPage> {
   // spoilers are not downloaded at all until revealed.
   final _revealedSpoilers = <String>{};
 
+  /// Listen-only call, owned here so switching tabs does not
+  /// drop it; disposed (leaving the call) with the shell.
+  late final _callController = CallController(c);
+
   bool get _onlyHighlight => _inboxFilter == InboxFilter.highlights;
 
   MatrixClient get c => widget.client;
@@ -148,6 +154,7 @@ class _ShellPageState extends State<ShellPage> {
     _highlightTimer?.cancel();
     _searchDebounce?.cancel();
     _searchController.dispose();
+    _callController.dispose();
     for (final t in _timelines.values) {
       t.dispose();
     }
@@ -1977,16 +1984,21 @@ class _ShellPageState extends State<ShellPage> {
     );
   }
 
-  Widget _call() => Scaffold(
-        appBar: AppBar(title: const Text('Call')),
-        body: Center(
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Icon(Icons.call_outlined, size: 44, color: Colors.grey),
-          const SizedBox(height: 12),
-          Text(_room == null
-              ? 'No active call'
-              : 'No active call — ${_room!.displayName}'),
-        ])),
+  Widget _call() => CallPage(
+        controller: _callController,
+        room: _room,
+        nameFor: (userId) =>
+            _room?.memberNames[userId] ??
+            (userId.startsWith('@')
+                ? userId.substring(1).split(':').first
+                : userId),
+        avatarFor: (userId, radius) => _MxAvatar(
+          client: c,
+          name: _room?.memberNames[userId] ?? userId,
+          mxc: _room?.memberAvatars[userId],
+          radius: radius,
+          presence: _presenceFor(userId),
+        ),
       );
 
   Widget _settings() => Scaffold(
@@ -2021,7 +2033,8 @@ class _ShellPageState extends State<ShellPage> {
           const ListTile(
               leading: Icon(Icons.lock),
               title: Text('Sending'),
-              subtitle: Text('Sending disabled')),
+              subtitle: Text(
+                  'Chat/media sending disabled; calls listen-only')),
           ListTile(
               leading: const Icon(Icons.logout),
               title: const Text('Log out'),

@@ -9,12 +9,17 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'rtc.dart';
+
 // Real Matrix core, Dart HTTP implementation of MSC4186 simplified
 // sliding sync (deployed unstable endpoint). Chosen over Rust FFI for
 // this slice: no native build matrix, same code Windows/Android, and
 // sliding-sync is a plain POST long-poll. Rust SDK remains the path
-// when E2EE lands (Dart SDK has no sliding sync). Read-only: this
-// client never sends events; composer is disabled in the UI.
+// when E2EE lands (Dart SDK has no sliding sync). Read-only: the
+// composer is disabled and no chat/media is ever sent. The one
+// write is MatrixRTC call membership, only from the explicit
+// "Join listen-only" button (see rtc.dart / call_page.dart): no
+// mic, camera, screen, or chat is published, ever.
 
 class MxEvent {
   MxEvent(this.id, this.type, this.sender, this.ts, this.content,
@@ -673,6 +678,38 @@ class MxRoom {
 
   final events = <MxEvent>[];
   final _ids = <String>{};
+
+  /// Raw MatrixRTC membership events by dedupe key (state:
+  /// type|state_key; sticky: sender|sticky_key), latest delivery
+  /// wins. Raw maps because sticky expiry fields live outside
+  /// content (msc4354_sticky, unsigned TTL).
+  final rtcRawEvents = <String, Map<String, dynamic>>{};
+
+  void noteRtcEvent(Map<String, dynamic> raw) {
+    final type = raw['type'] as String? ?? '';
+    final content = (raw['content'] as Map?)?.cast<String, dynamic>();
+    final String key;
+    if (rtcCallMemberTypes.contains(type)) {
+      key = 'state:$type|${raw['state_key'] ?? ''}';
+    } else if (rtcStickyMemberTypes.contains(type)) {
+      final stickyKey = content?['msc4354_sticky_key'] ??
+          content?['sticky_key'] ??
+          (content?['member'] as Map?)?['id'] ??
+          raw['event_id'];
+      key = 'sticky:${raw['sender']}|$stickyKey';
+    } else {
+      return;
+    }
+    final ts = (raw['origin_server_ts'] as num?)?.toInt() ?? 0;
+    final prev = rtcRawEvents[key];
+    final prevTs = (prev?['origin_server_ts'] as num?)?.toInt() ?? -1;
+    if (ts >= prevTs) rtcRawEvents[key] = raw;
+  }
+
+  /// Active call participants (legacy + sticky), expired dropped.
+  List<RtcMember> callMembers({int? nowMs}) => parseRtcMembers(
+      rtcRawEvents.values,
+      nowMs: nowMs ?? DateTime.now().millisecondsSinceEpoch);
   String get displayName => name.isNotEmpty ? name : (alias ?? id);
   int get lastTs => events.isEmpty ? 0 : events.last.ts;
   String get preview {
@@ -1057,6 +1094,11 @@ class MatrixClient {
 
   final changes = StreamController<void>.broadcast();
   String? lastError;
+  bool _stickyExtension = true;
+
+  /// Discovered MatrixRTC transports (own homeserver), cached.
+  List<RtcTransport>? rtcTransports;
+  String? rtcDiscoveryNote;
 
   /// m.presence by user id, from sync payloads when present and
   /// GET /presence/{userId}/status otherwise (sliding sync has
@@ -1508,6 +1550,8 @@ class MatrixClient {
     userEmoticons.clear();
     userStickers.clear();
     _childProbes.clear();
+    rtcTransports = null;
+    rtcDiscoveryNote = null;
     rooms.clear();
     selectedRoomId = null;
     selectedSpaceId = null;
@@ -1535,6 +1579,9 @@ class MatrixClient {
     // Every space child, so the hierarchy can filter the room list.
     // '*' = all state keys (each child room id is a state key).
     ['m.space.child', '*'],
+    // MatrixRTC legacy call membership, every device state key.
+    ['org.matrix.msc3401.call.member', '*'],
+    ['m.call.member', '*'],
   ];
 
   Map<String, dynamic> syncRequest() {
@@ -1568,6 +1615,14 @@ class MatrixClient {
       if (subscriptions.isNotEmpty) 'room_subscriptions': subscriptions,
       'extensions': {
         'receipts': {'enabled': true},
+        // MSC4480 sticky events (MatrixRTC sticky memberships).
+        // Dropped after a sync failure in case a server rejects
+        // the unknown extension instead of ignoring it.
+        if (_stickyExtension)
+          'org.matrix.msc4354.sticky_events': {
+            'enabled': true,
+            'limit': 100,
+          },
         // m.direct (DM peers for presence) + my image pack.
         'account_data': {'enabled': true},
       },
@@ -1594,6 +1649,8 @@ class MatrixClient {
         r.previewUrlsDisabled,
         for (final m in r.readReceipts.entries) '${m.key}@${m.value.eventId}',
         for (final m in r.emoticons.entries) ':${m.key}:=${m.value}',
+        for (final m in r.rtcRawEvents.entries)
+          'rtc:${m.key}@${m.value['origin_server_ts']}',
       ].join('|');
 
   String get _clientSignature => [
@@ -1642,10 +1699,26 @@ class MatrixClient {
         if (s is Map && s['state_key'] != null) {
           _applyState(r, s.cast<String, dynamic>());
         }
+        if (s is Map) r.noteRtcEvent(s.cast<String, dynamic>());
       }
       r.addEvents(timeline);
     });
     final extensions = (j['extensions'] as Map?) ?? {};
+    // MSC4480 sticky extension (unstable + stable spellings).
+    for (final extName in [
+      'org.matrix.msc4354.sticky_events',
+      'sticky_events',
+    ]) {
+      final stickyRooms =
+          ((extensions[extName] as Map?)?['rooms'] as Map?) ?? const {};
+      stickyRooms.forEach((id, raw) {
+        final room = rooms[id];
+        if (room == null || raw is! Map) return;
+        for (final e in (raw['events'] as List?) ?? []) {
+          if (e is Map) room.noteRtcEvent(e.cast<String, dynamic>());
+        }
+      });
+    }
     final receipts = (extensions['receipts'] as Map?)?['rooms'] as Map?;
     receipts?.forEach((id, raw) {
       final room = rooms[id];
@@ -1714,6 +1787,7 @@ class MatrixClient {
   }
 
   void _applyState(MxRoom r, Map<String, dynamic> s) {
+    r.noteRtcEvent(s);
     final c = (s['content'] as Map?)?.cast<String, dynamic>() ?? {};
     switch (s['type']) {
       case 'm.room.name':
@@ -2029,8 +2103,18 @@ class MatrixClient {
       if (_pos != null) 'pos': _pos!,
       'timeout': '$timeoutMs',
     });
-    final j =
-        await _req('POST', uri, json: syncRequest()) as Map<String, dynamic>;
+    Map<String, dynamic> j;
+    try {
+      j = await _req('POST', uri, json: syncRequest())
+          as Map<String, dynamic>;
+    } catch (e) {
+      if (!_stickyExtension) rethrow;
+      // A server that rejects the sticky extension must not take
+      // sync down with it; retry once without it, stay off.
+      _stickyExtension = false;
+      j = await _req('POST', uri, json: syncRequest())
+          as Map<String, dynamic>;
+    }
     applySync(j);
     lastSyncAt = DateTime.now();
     lastError = null;
@@ -2389,6 +2473,292 @@ class MatrixClient {
       throw Exception('media HTTP ${res.statusCode} $uri');
     }
     return bytes.takeBytes();
+  }
+
+  // ---- MatrixRTC listen-only (MSC4143/MSC4195) ----
+  // The only writes in this client: legacy call membership state
+  // (join/leave) and its MSC4140 delayed leave, both only from
+  // the explicit Join listen-only button. No chat, mic, camera,
+  // or screen is ever published.
+
+  String get _serverName {
+    final uid = session?.userId ?? '';
+    final at = uid.indexOf(':');
+    return at >= 0 ? uid.substring(at + 1) : '';
+  }
+
+  /// Discover own homeserver's RTC transports: stable
+  /// /v1/rtc/transports, unstable MSC4143 path, then well-known
+  /// org.matrix.msc4143.rtc_foci (dropped from current Element
+  /// Call, still published by some servers). Cached; [force]
+  /// re-runs. Empty list + [rtcDiscoveryNote] when none found.
+  Future<List<RtcTransport>> discoverRtcTransports({bool force = false}) async {
+    if (!force && rtcTransports != null) return rtcTransports!;
+    final s = session!;
+    final notes = <String>[];
+    Future<List<RtcTransport>> attempt(
+        String label, Future<dynamic> Function() run) async {
+      try {
+        final j = await run();
+        if (j is Map) {
+          final list = RtcTransport.parseList(
+              j['transports'] ?? j['rtc_transports'],
+              allowLoopback: true);
+          if (list.isNotEmpty) return list;
+          notes.add('$label: no livekit transport');
+        } else {
+          notes.add('$label: unexpected response');
+        }
+      } catch (e) {
+        notes.add('$label: $e');
+      }
+      return const [];
+    }
+
+    var found = await attempt(
+        'GET /_matrix/client/v1/rtc/transports',
+        () => _req(
+            'GET', Uri.parse('${s.baseUrl}/_matrix/client/v1/rtc/transports')));
+    if (found.isEmpty) {
+      found = await attempt(
+          'GET unstable rtc/transports',
+          () => _req(
+              'GET',
+              Uri.parse(
+                  '${s.baseUrl}/_matrix/client/unstable/org.matrix.msc4143/rtc/transports')));
+    }
+    if (found.isEmpty) {
+      // Well-known lives on the server name, not necessarily the
+      // client API host (matrix.org vs matrix-client.matrix.org).
+      final hosts = <String>{
+        if (_serverName.isNotEmpty) 'https://$_serverName',
+        s.baseUrl,
+      };
+      for (final host in hosts) {
+        try {
+          final j = await _req(
+              'GET', Uri.parse('$host/.well-known/matrix/client'),
+              auth: false) as Map<String, dynamic>;
+          found = RtcTransport.parseList(j['org.matrix.msc4143.rtc_foci'],
+              allowLoopback: true);
+          if (found.isNotEmpty) break;
+          notes.add('well-known $host: no rtc_foci');
+        } catch (e) {
+          notes.add('well-known $host: $e');
+        }
+      }
+    }
+    rtcTransports = found;
+    rtcDiscoveryNote = found.isEmpty ? notes.join('; ') : null;
+    return found;
+  }
+
+  String get _callStateKey => '_${session!.userId}_${session!.deviceId}_m.call';
+  String get _membershipId => '${session!.userId}:${session!.deviceId}';
+
+  /// Legacy membership content (Element Call compatibility form).
+  /// intent audio: we publish nothing, we only listen/watch.
+  Map<String, dynamic> callMembershipContent(
+          String roomId, RtcTransport transport, int createdTs) =>
+      {
+        'application': 'm.call',
+        'call_id': '',
+        'scope': 'm.room',
+        'device_id': session!.deviceId,
+        'membershipID': _membershipId,
+        'created_ts': createdTs,
+        'expires': 14400000, // 4h backstop; delayed leave is primary
+        'm.call.intent': 'audio',
+        'focus_active': {
+          'type': 'livekit',
+          'focus_selection': 'multi_sfu',
+        },
+        'foci_preferred': [transport.toFocusJson(roomId)],
+      };
+
+  Uri _callStateUri(String roomId, {Map<String, String>? query}) => Uri.parse(
+          '${session!.baseUrl}/_matrix/client/v3/rooms/${Uri.encodeComponent(roomId)}/state/org.matrix.msc3401.call.member/${Uri.encodeComponent(_callStateKey)}')
+      .replace(queryParameters: query);
+
+  /// Schedule the MSC4140 delayed leave (empty membership after
+  /// [delayMs] unless restarted/cancelled). Returns delay_id, or
+  /// null when the server does not support delayed events — join
+  /// still proceeds, expiry is then the only cleanup.
+  Future<String?> scheduleDelayedCallLeave(String roomId,
+      {int delayMs = 18000}) async {
+    try {
+      final j = await _req(
+          'PUT',
+          _callStateUri(roomId, query: {
+            'org.matrix.msc4140.delay': '$delayMs',
+          }),
+          json: const <String, dynamic>{}) as Map<String, dynamic>;
+      return j['delay_id'] as String?;
+    } catch (_) {
+      try {
+        final j = await _req(
+            'PUT',
+            Uri.parse(
+                    '${session!.baseUrl}/_matrix/client/v1/rooms/${Uri.encodeComponent(roomId)}/state/org.matrix.msc3401.call.member/${Uri.encodeComponent(_callStateKey)}')
+                .replace(queryParameters: {'delay': '$delayMs'}),
+            json: const <String, dynamic>{}) as Map<String, dynamic>;
+        return j['delay_id'] as String?;
+      } catch (_) {
+        return null;
+      }
+    }
+  }
+
+  Future<bool> restartDelayedCallLeave(String delayId) async {
+    for (final path in [
+      '/_matrix/client/unstable/org.matrix.msc4140/delayed_events/$delayId',
+      '/_matrix/client/v1/delayed_events/$delayId',
+    ]) {
+      try {
+        await _req('POST', Uri.parse('${session!.baseUrl}$path'),
+            json: {'action': 'restart'});
+        return true;
+      } catch (_) {/* try next spelling */}
+    }
+    return false;
+  }
+
+  Future<void> cancelDelayedCallLeave(String delayId) async {
+    for (final path in [
+      '/_matrix/client/unstable/org.matrix.msc4140/delayed_events/$delayId',
+      '/_matrix/client/v1/delayed_events/$delayId',
+    ]) {
+      try {
+        await _req('POST', Uri.parse('${session!.baseUrl}$path'),
+            json: {'action': 'cancel'});
+        return;
+      } catch (_) {/* best effort */}
+    }
+  }
+
+  /// Publish our listen-only membership. THE write; callers must
+  /// only invoke from the explicit Join button.
+  Future<void> publishCallMembership(
+      String roomId, RtcTransport transport, int createdTs) async {
+    await _req('PUT', _callStateUri(roomId),
+        json: callMembershipContent(roomId, transport, createdTs));
+    rooms[roomId]?.noteRtcEvent({
+      'type': 'org.matrix.msc3401.call.member',
+      'sender': session!.userId,
+      'state_key': _callStateKey,
+      'origin_server_ts': DateTime.now().millisecondsSinceEpoch,
+      'content': callMembershipContent(roomId, transport, createdTs),
+    });
+    changes.add(null);
+  }
+
+  Future<void> leaveCallMembership(String roomId) async {
+    await _req('PUT', _callStateUri(roomId), json: const <String, dynamic>{});
+    rooms[roomId]?.noteRtcEvent({
+      'type': 'org.matrix.msc3401.call.member',
+      'sender': session!.userId,
+      'state_key': _callStateKey,
+      'origin_server_ts': DateTime.now().millisecondsSinceEpoch,
+      'content': const <String, dynamic>{},
+    });
+    changes.add(null);
+  }
+
+  /// LiveKit SFU credentials for [transport]: (wss url, jwt).
+  /// - livekit_service_url: OpenID token -> POST {service}/get_token
+  ///   (MSC4195 shape), falling back to legacy /sfu/get.
+  /// - url only (m.livekit): homeserver MSC4195 get_token.
+  /// The homeserver access token never goes to the JWT service;
+  /// only the short-lived OpenID token does.
+  Future<(String, String)> liveKitCredentials(
+      String roomId, RtcTransport transport) async {
+    final s = session!;
+    if (transport.livekitServiceUrl != null) {
+      final openId = await _req(
+          'POST',
+          Uri.parse(
+              '${s.baseUrl}/_matrix/client/v3/user/${Uri.encodeComponent(s.userId)}/openid/request_token'),
+          json: const <String, dynamic>{}) as Map<String, dynamic>;
+      final service = transport.livekitServiceUrl!;
+      Object? lastError;
+      // New shape first; member.id = membershipID so other
+      // clients can map the hashed identity back to us.
+      try {
+        final j = await _req('POST', Uri.parse('$service/get_token'),
+            auth: false,
+            json: {
+              'room_id': roomId,
+              'slot_id': 'm.call#room',
+              'openid_token': {
+                'access_token': openId['access_token'],
+                'token_type': openId['token_type'] ?? 'Bearer',
+                'matrix_server_name':
+                    openId['matrix_server_name'] ?? _serverName,
+                'expires_in': openId['expires_in'] ?? 3600,
+              },
+              'member': {
+                'id': _membershipId,
+                'claimed_user_id': s.userId,
+                'claimed_device_id': s.deviceId,
+              },
+            }) as Map<String, dynamic>;
+        return _sfuPair(j, transport);
+      } catch (e) {
+        lastError = e;
+      }
+      try {
+        final j = await _req('POST', Uri.parse('$service/sfu/get'),
+            auth: false,
+            json: {
+              'room': roomId,
+              'openid_token': openId,
+              'device_id': s.deviceId,
+            }) as Map<String, dynamic>;
+        return _sfuPair(j, transport);
+      } catch (e) {
+        throw Exception(
+            'LiveKit token failed (get_token: $lastError; sfu/get: $e)');
+      }
+    }
+    // m.livekit: homeserver mints for the SFU at transport.url.
+    Object? lastError;
+    for (final path in [
+      '/_matrix/client/v1/rtc/livekit/get_token',
+      '/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token',
+    ]) {
+      try {
+        final j = await _req('POST', Uri.parse('${s.baseUrl}$path'), json: {
+          'url': transport.url,
+          'room_id': roomId,
+          'slot_id': 'm.call#room',
+          'member_id': _membershipId,
+          if (transport.serverName != null) 'server_name': transport.serverName,
+        }) as Map<String, dynamic>;
+        final jwt = j['jwt'] as String?;
+        if (jwt == null || jwt.isEmpty) {
+          throw Exception('get_token returned no jwt');
+        }
+        return (transport.url!, jwt);
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw Exception('LiveKit token failed (homeserver get_token: $lastError)');
+  }
+
+  (String, String) _sfuPair(Map<String, dynamic> j, RtcTransport t) {
+    final url = (j['url'] as String?) ?? t.url;
+    final jwt = j['jwt'] as String?;
+    if (url == null || jwt == null || jwt.isEmpty) {
+      throw Exception('LiveKit token response missing url/jwt');
+    }
+    final uri = Uri.tryParse(url);
+    final loopback = uri?.host == 'localhost' || uri?.host == '127.0.0.1';
+    if (uri == null ||
+        !(uri.scheme == 'wss' || (loopback && uri.scheme == 'ws'))) {
+      throw Exception('LiveKit token response has non-wss SFU url: $url');
+    }
+    return (url, jwt);
   }
 
   /// Authenticated thumbnail, then authenticated download (remote-media

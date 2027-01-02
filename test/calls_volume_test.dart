@@ -44,4 +44,9 @@ void main() {
     await setMediaTrackVolume(FakeAudioTrack('track-a'), -1);
     expect(calls.last.arguments['volume'], 0.0);
   });
+
+  test('volume above 200% clamps to 2.0', () async {
+    await setMediaTrackVolume(FakeAudioTrack('track-a'), 3.5);
+    expect(calls.last.arguments['volume'], 2.0);
+  });
 }
