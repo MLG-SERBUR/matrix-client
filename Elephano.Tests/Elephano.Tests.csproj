@@ -14,6 +14,10 @@
     <!-- The real sync parser, linked, not copied. -->
     <Compile Include="..\Elephano\Matrix.cs" Link="Matrix.cs" />
     <Compile Include="..\Elephano\Call.cs" Link="Call.cs" />
+    <Compile Include="..\Elephano\Crypto.cs" Link="Crypto.cs" />
+    <Compile Include="..\Elephano\E2ee.cs" Link="E2ee.cs" />
+    <Compile Include="..\Elephano\E2eeBackup.cs" Link="E2eeBackup.cs" />
+    <Compile Include="..\Elephano\E2eeVerification.cs" Link="E2eeVerification.cs" />
     <None Include="sync-fixture.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -57,7 +57,7 @@ public sealed partial class MainPage : Page
         // One-line preview: never a bare filename / raw type.
         public static string PreviewText(MatrixEvent e) =>
             e.Redacted ? "🗑 Message deleted"
-            : e.Type == "m.room.encrypted" ? "🔒 Encrypted message"
+            : e.Type == "m.room.encrypted" ? "🔒 " + (e.DecryptError ?? "Encrypted message")
             : e.SystemLabel ?? (e.MsgType switch
             {
                 "m.image" when IsFilename(e.Body) => "📷 Photo",
@@ -132,6 +132,13 @@ public sealed partial class MainPage : Page
         public BitmapImage? Thumb { get => _thumb; set { _thumb = value; Raise(); Raise(nameof(ThumbVisibility)); Raise(nameof(ThumbBoxVisibility)); } }
         public bool ThumbRequested;
         public string? MediaMxc; public string MediaName = "";
+        // E2EE: encrypted-media file objects + request-keys action
+        // for undecryptable rows.
+        public string? FileJson; public string? ThumbFileJson;
+        public string? EncryptedSessionId; public string? EncryptedSenderKey;
+        public bool Undecryptable;
+        public Visibility RequestKeysVisibility => Undecryptable
+            ? Visibility.Visible : Visibility.Collapsed;
         private string? _videoPath;
         public string? VideoPath { get => _videoPath; set { _videoPath = value; Raise(); Raise(nameof(VideoVisibility)); Raise(nameof(PlayVisibility)); Raise(nameof(VideoSource)); } }
         public bool IsVideo => MediaMxc != null;
@@ -480,10 +487,32 @@ public sealed partial class MainPage : Page
     private string SyncedLine() =>
         $"signed in {_client.Session.UserId} · synced {DateTime.Now:HH:mm}";
 
+    private bool _cryptoWired;
     private void StartSync()
     {
         SetStatus($"signed in {_client.Session.UserId} · syncing…",
             transient: false);
+        // Crypto identity loads synchronously before the first
+        // sync so to-device events queue durably; key upload +
+        // queue processing + missing-key requests run async and
+        // never block unencrypted rooms.
+        _client.Crypto.Init();
+        if (!_cryptoWired)
+        {
+            _cryptoWired = true;
+            _client.Crypto.Changed += () => DispatcherQueue.TryEnqueue(() =>
+            {
+                Refresh(_client.Rooms.Keys.ToList());
+                // Update the settings status line in place;
+                // re-rendering would clobber a typed recovery key.
+                if (_e2eeStatusText != null)
+                    _e2eeStatusText.Text = E2eeStatusLine();
+            });
+            _client.Crypto.VerificationChanged += state =>
+                DispatcherQueue.TryEnqueue(() =>
+                    RenderVerification(state));
+        }
+        _ = _client.Crypto.StartAsync();
         _syncCts?.Cancel(); _syncCts = new CancellationTokenSource();
         _ = SyncLoop(_syncCts.Token);
     }
@@ -794,9 +823,9 @@ public sealed partial class MainPage : Page
     }
 
     private async Task<BitmapImage?> LoadBitmapAsync(string mxc, int width,
-        bool crop = false)
+        bool crop = false, string? fileJson = null)
     {
-        var file = await _client.ThumbnailAsync(mxc, width, crop);
+        var file = await _client.ThumbnailAsync(mxc, width, crop, fileJson);
         if (file == null) return null;
         // Both axes for crop: width-only decode of a non-square
         // source kept its aspect and the avatar stretched it.
@@ -1430,8 +1459,22 @@ public sealed partial class MainPage : Page
             {
                 row.MediaMxc = e.MediaMxc;
                 row.MediaName = e.Filename ?? e.Body;
+                row.FileJson = e.FileJson;
                 row.Refresh();
             }
+            if (row.Undecryptable != (e.DecryptError != null)
+                || row.EncryptedSessionId != e.EncryptedSessionId)
+            {
+                row.Undecryptable = e.DecryptError != null;
+                row.EncryptedSessionId = e.EncryptedSessionId;
+                row.EncryptedSenderKey = e.EncryptedSenderKey;
+                row.Refresh();
+            }
+            // Encrypted image/sticker without thumbnail_file: the
+            // file itself decrypts locally as its own thumbnail.
+            row.ThumbFileJson = e.ThumbFileJson
+                ?? (e.MsgType is "m.image" or "m.sticker"
+                    ? e.FileJson : null);
             if (e.Mxc != null && !row.ThumbRequested)
             { row.ThumbRequested = true; row.ThumbMxc = e.Mxc;
               _ = LoadThumbAsync(e.Mxc, row); }
@@ -1630,7 +1673,7 @@ public sealed partial class MainPage : Page
             // Hidden spoiler: 24px decode upscaled = blurred;
             // reveal reloads at full size.
             var bmp = await LoadBitmapAsync(mxc,
-                row.SpoilerHidden ? 24 : 440);
+                row.SpoilerHidden ? 24 : 440, fileJson: row.ThumbFileJson);
             if (bmp != null) DispatcherQueue.TryEnqueue(() =>
                 { row.Thumb = bmp; row.ThumbFailed = false;
                   if (_pinnedBottom) QueueScrollToBottom(); });
@@ -1832,7 +1875,7 @@ public sealed partial class MainPage : Page
                 Windows.UI.Color.FromArgb(255, 0xC9, 0xA7, 0xEB)),
             TextWrapping = TextWrapping.Wrap,
         });
-        var text = ev.Type == "m.room.encrypted" ? "🔒 Encrypted message"
+        var text = ev.Type == "m.room.encrypted" ? "🔒 " + (ev.DecryptError ?? "Encrypted message")
             : ev.MsgType == "m.sticker" ? "🏷 Sticker: " + ev.Body
             : ev.PollQuestion != null ? "📊 " + ev.PollQuestion
             : ev.Spoiler ? "🫣 Spoiler message (open in timeline to reveal)"
@@ -1951,7 +1994,8 @@ public sealed partial class MainPage : Page
                 grid.Children.Add(btn);
                 var mxc = ev.Mxc!;
                 int width = ev.Spoiler ? 24 : 220;
-                _ = LoadBitmapAsync(mxc, width).ContinueWith(t =>
+                _ = LoadBitmapAsync(mxc, width, fileJson:
+                    ev.ThumbFileJson ?? ev.FileJson).ContinueWith(t =>
                 {
                     if (t.Status == TaskStatus.RanToCompletion
                         && t.Result != null)
@@ -1991,7 +2035,7 @@ public sealed partial class MainPage : Page
         SetStatus(row.IsAudio ? "downloading audio…" : "downloading video…");
         try
         {
-            var file = await _client.DownloadAsync(row.MediaMxc, row.MediaName);
+            var file = await _client.DownloadAsync(row.MediaMxc, row.MediaName, row.FileJson);
             if (file == null)
             {
                 SetStatus((row.IsAudio ? "audio" : "video")
@@ -3039,7 +3083,7 @@ public sealed partial class MainPage : Page
         var sender = ev == null ? "Unavailable" : RoomVm.NameOf(room, ev.Sender);
         var text = ev == null
             ? "Message deleted or not loadable from server"
-            : ev.Type == "m.room.encrypted" ? "🔒 Encrypted message"
+            : ev.Type == "m.room.encrypted" ? "🔒 " + (ev.DecryptError ?? "Encrypted message")
             : ev.MsgType == "m.image" && RoomVm.IsFilename(ev.Body)
                 ? "🖼 " + ev.Body
             : ev.MsgType == "m.video" ? "🎬 " + ev.Body
@@ -3169,11 +3213,13 @@ public sealed partial class MainPage : Page
                 error = "Server search failed: " + HumanError(ex);
             }
             bool fallback = false;
-            if (hits.Count == 0) // loaded fallback (search disabled…)
             {
-                // Scoped like the server search; edited bodies
-                // count (mapped to the original), deduped.
-                hits = _client.Rooms.Values
+                // Local loaded hits always merge: server search
+                // cannot see inside encrypted rooms, decrypted
+                // local timelines can. Scoped like the server
+                // search; edited bodies count (mapped to the
+                // original), deduped against server hits.
+                var localHits = _client.Rooms.Values
                     .Where(r => scopeIds == null
                         || scopeIds.Contains(r.Id))
                     .SelectMany(r => r.Timeline.Where(ev =>
@@ -3186,7 +3232,18 @@ public sealed partial class MainPage : Page
                     .Select(g => g.OrderByDescending(
                         h => h.Event.Ts).First())
                     .OrderByDescending(h => h.Event.Ts).Take(30).ToList();
-                fallback = hits.Count > 0;
+                var seen = hits.Select(h => h.Room.Id + "\n"
+                    + MatrixClient.CanonicalEventId(h.Event)).ToHashSet();
+                var added = localHits.Where(h => seen.Add(h.Room.Id
+                    + "\n" + MatrixClient.CanonicalEventId(h.Event)))
+                    .ToList();
+                if (added.Count > 0)
+                {
+                    fallback = hits.Count == 0;
+                    hits = hits.Concat(added)
+                        .OrderByDescending(h => h.Event.Ts)
+                        .Take(60).ToList();
+                }
             }
             if (seq != _searchSeq) return;
             results.Children.Clear();
@@ -3458,12 +3515,14 @@ public sealed partial class MainPage : Page
                     myName.Text = display;
             });
         }, TaskScheduler.Default);
-        ShowPanel("Settings", new UIElement[]
+        var settingsBody = new List<UIElement>
         {
             profile,
             Row("☁", "Sliding sync", "MSC4186 (simplified)"),
             Row("🔒", "Sending", "Chat sending disabled; call membership only from Join listen"),
-            logout,
-        }, "settings");
+        };
+        settingsBody.AddRange(E2eeSettingsElements());
+        settingsBody.Add(logout);
+        ShowPanel("Settings", settingsBody, "settings");
     }
 }

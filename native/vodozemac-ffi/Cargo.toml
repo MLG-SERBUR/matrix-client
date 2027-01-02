@@ -1,0 +1,25 @@
+[package]
+name = "elephano-crypto"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Thin C ABI over vodozemac (Olm/Megolm/SAS/PkEncryption) for Elephano. JSON in, JSON out; stateless pickles except short-lived SAS."
+
+[lib]
+name = "elephano_crypto"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Pinned: audited Matrix Olm/Megolm implementation. insecure-pk-encryption
+# is the legacy m.megolm_backup.v1.curve25519-aes-sha2 backup scheme;
+# required to restore existing key backups, hence enabled knowingly.
+vodozemac = { version = "=0.12.0", features = ["insecure-pk-encryption"] }
+serde_json = "=1.0.157"
+base64 = "=0.23.1"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

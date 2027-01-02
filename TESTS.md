@@ -53,3 +53,9 @@
 | Call leave | Leave call / log out / kill the app | Leave: membership clears at once. Kill: delayed leave clears it within ~30s (else 4h legacy / 1h sticky expiry) |
 | Call encrypted | Open 📞 in an encrypted room with a call | Warning shown before joining; media may be black/silent (no E2EE keys yet) |
 | Call fixture | `dotnet run --project Elephano.Tests` | Transport/membership/identity/builder/page-guard checks pass (capture denied, no publish calls in page) |
+| E2EE decrypt | Open an encrypted room after another session shares keys / after backup restore | Messages decrypt in timeline, load-older, threads, pins, inbox, search; room preview shows plaintext |
+| E2EE undecryptable | Open an encrypted room this device has no key for | Rows show "Unable to decrypt — key not shared…" + Request keys button; approving on another device decrypts in place |
+| E2EE media | Encrypted image/video/audio/file | Thumbnail/gallery decrypt locally; video plays after download; tampered ciphertext fails SHA-256, never renders |
+| E2EE backup | Settings → recovery key (and passphrase variant) | Secrets recovered, device cross-signed, backup sessions imported with counts, history decrypts; wrong key errors without blocking unencrypted rooms |
+| E2EE verify | Verify with another session (both directions) | SAS emoji/decimals match, MAC verifies, done; secrets arrive from verified own device; mismatch cancels |
+| E2EE fixture | `cargo test` in native/vodozemac-ffi; `dotnet run --project Elephano.Tests` with ELEPHANO_CRYPTO_LIB set | Rust Olm/Megolm/Pk/SAS round-trips; C# canonical JSON, SSSS, recovery key, AES-CTR NIST vector, backup Pk round-trip, to-device m.room_key dispatch re-decrypts timeline |

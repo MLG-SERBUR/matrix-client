@@ -47,4 +47,39 @@
     <EmbeddedResource Include="Assets\Call\livekit-client.umd.js"
                       LogicalName="Elephano.livekit-client.umd.js" />
   </ItemGroup>
+
+  <!-- elephano_crypto: Rust vodozemac FFI (native/vodozemac-ffi),
+       built per-RID in CI into native/dist/<rid>/. Absent locally
+       is fine: the app degrades to unencrypted rooms with an
+       honest Settings note. CI verifies the native library is
+       inside the Windows publish output and the Android APK. -->
+  <ItemGroup>
+    <None Include="..\native\dist\win-x64\elephano_crypto.dll"
+          Condition="Exists('..\native\dist\win-x64\elephano_crypto.dll')">
+      <Link>elephano_crypto.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Include="..\native\dist\linux-x64\libelephano_crypto.so"
+          Condition="Exists('..\native\dist\linux-x64\libelephano_crypto.so')">
+      <Link>libelephano_crypto.so</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <AndroidNativeLibrary
+        Include="..\native\dist\android-arm64\libelephano_crypto.so"
+        Condition="Exists('..\native\dist\android-arm64\libelephano_crypto.so')">
+      <Abi>arm64-v8a</Abi>
+    </AndroidNativeLibrary>
+    <AndroidNativeLibrary
+        Include="..\native\dist\android-arm\libelephano_crypto.so"
+        Condition="Exists('..\native\dist\android-arm\libelephano_crypto.so')">
+      <Abi>armeabi-v7a</Abi>
+    </AndroidNativeLibrary>
+    <AndroidNativeLibrary
+        Include="..\native\dist\android-x64\libelephano_crypto.so"
+        Condition="Exists('..\native\dist\android-x64\libelephano_crypto.so')">
+      <Abi>x86_64</Abi>
+    </AndroidNativeLibrary>
+  </ItemGroup>
 </Project>

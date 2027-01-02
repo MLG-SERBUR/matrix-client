@@ -97,7 +97,15 @@ public sealed record MatrixEvent(string Id, string Sender, string Type, string B
     string? SystemLabel = null, bool Edited = false,
     bool Redacted = false, int MediaW = 0, int MediaH = 0,
     long DurationMs = 0, long SizeBytes = 0,
-    string? Filename = null);
+    string? Filename = null,
+    // E2EE: decrypted events keep WasEncrypted + session id;
+    // undecryptable ones keep ciphertext + honest reason so a
+    // later key arrival can re-decrypt in place. FileJson /
+    // ThumbFileJson are the encrypted-media file objects.
+    bool WasEncrypted = false, string? EncryptedSessionId = null,
+    string? EncryptedSenderKey = null,
+    string? EncryptedCiphertext = null, string? DecryptError = null,
+    string? FileJson = null, string? ThumbFileJson = null);
 public sealed class MatrixRoom
 {
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
@@ -149,6 +157,11 @@ public sealed class MatrixRoom
 
 public sealed partial class MatrixClient
 {
+    private E2ee? _crypto;
+    public E2ee Crypto => _crypto ??= new E2ee(this);
+    // Dropped for the session if the server rejects the
+    // to_device/e2ee sliding-sync extensions (sync must not pin).
+    private bool _cryptoExt = true;
     private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(40) };
     public MatrixSession Session { get; private set; } = new();
     public Dictionary<string, MatrixRoom> Rooms { get; } = new();
@@ -492,6 +505,7 @@ public sealed partial class MatrixClient
         try { await SendAsync(HttpMethod.Post, "/_matrix/client/v3/logout", null, default); }
         catch { }
         TokenStore.Clear();
+        _crypto?.Reset();
         Session = new(); Rooms.Clear(); _pos = null;
         Presence.Clear(); _presenceAt.Clear(); _previewCache.Clear();
         UserAvatars.Clear(); UserNames.Clear();
@@ -500,7 +514,7 @@ public sealed partial class MatrixClient
         _classifyInFlight.Clear();
     }
 
-    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path,
+    internal async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path,
         string? json, CancellationToken ct, bool retry = true)
     {
         using var req = new HttpRequestMessage(method, Session.Homeserver + path);
@@ -522,6 +536,30 @@ public sealed partial class MatrixClient
             return await SendAsync(method, path, json, ct, retry: false);
         }
         return resp;
+    }
+
+    // JSON request/response for E2EE plumbing; throws with the
+    // server's error text so Settings can show the exact failure.
+    internal async Task<JsonElement> SendJsonAsync(HttpMethod method,
+        string path, string? json, CancellationToken ct)
+    {
+        var resp = await SendAsync(method, path, json, ct);
+        var text = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+        {
+            string detail = text;
+            try
+            {
+                var err = JsonDocument.Parse(text).RootElement;
+                detail = PropStr(err, "error") ?? text;
+            }
+            catch { }
+            throw new InvalidOperationException(
+                $"{method} {path.Split('?')[0]} {resp.StatusCode}: {detail}");
+        }
+        return text.Length == 0
+            ? JsonDocument.Parse("{}").RootElement.Clone()
+            : JsonDocument.Parse(text).RootElement.Clone();
     }
 
     public async Task WhoAmIAsync(CancellationToken ct)
@@ -589,6 +627,15 @@ public sealed partial class MatrixClient
                 ext["org.matrix.msc4354.sticky_events"] =
                     new Dictionary<string, object>
                     { ["enabled"] = true, ["limit"] = 100 };
+            // E2EE plumbing: to-device events (room keys, secret
+            // sharing, verification) + one-time-key counts.
+            if (_cryptoExt)
+            {
+                ext["to_device"] = new Dictionary<string, object>
+                    { ["enabled"] = true };
+                ext["e2ee"] = new Dictionary<string, object>
+                    { ["enabled"] = true };
+            }
             return ext;
         }
         var subs = new Dictionary<string, object>();
@@ -623,6 +670,14 @@ public sealed partial class MatrixClient
                 _stickyExt = false;
                 return await SyncOnceAsync(ct);
             }
+            if (_cryptoExt && (text.Contains("to_device",
+                    StringComparison.OrdinalIgnoreCase)
+                || text.Contains("e2ee",
+                    StringComparison.OrdinalIgnoreCase)))
+            {
+                _cryptoExt = false;
+                return await SyncOnceAsync(ct);
+            }
             // Full server text, never truncated: the banner is
             // the only diagnostic the user can report back.
             throw new InvalidOperationException($"sync {resp.StatusCode}: {text}");
@@ -651,6 +706,33 @@ public sealed partial class MatrixClient
                 catch { continue; }
                 changed.Add(rp.Name);
             }
+        // To-device events are deleted server-side once pos
+        // advances: queue them durably (E2ee store) right here,
+        // process async. Key counts feed OTK replenishment.
+        if (TryProp(root, "extensions", out var extTd)
+            && TryProp(extTd, "to_device", out var td)
+            && TryProp(td, "events", out var tdEvents)
+            && tdEvents.ValueKind == JsonValueKind.Array
+            && tdEvents.GetArrayLength() > 0)
+            Crypto.QueueToDevice(tdEvents.EnumerateArray()
+                .Select(e => e.GetRawText()));
+        if (TryProp(root, "extensions", out var extE2ee)
+            && TryProp(extE2ee, "e2ee", out var e2eeExt))
+        {
+            int? otkCount = null;
+            bool? fallbackUnused = null;
+            if (TryProp(e2eeExt, "device_one_time_keys_count", out var counts)
+                && TryProp(counts, "signed_curve25519", out var n)
+                && n.ValueKind == JsonValueKind.Number)
+                otkCount = n.GetInt32();
+            if (TryProp(e2eeExt, "device_unused_fallback_key_types",
+                    out var unused)
+                && unused.ValueKind == JsonValueKind.Array)
+                fallbackUnused = unused.EnumerateArray()
+                    .Any(x => JsonStr(x) == "signed_curve25519");
+            if (otkCount != null || fallbackUnused != null)
+                Crypto.NoteSyncKeyCounts(otkCount, fallbackUnused);
+        }
         if (TryProp(root, "extensions", out var ext)
             && TryProp(ext, "receipts", out var rec)
             && TryProp(rec, "rooms", out var recRooms)
@@ -787,7 +869,7 @@ public sealed partial class MatrixClient
             }
             var initial = TryProp(r, "initial", out var ini)
                 && ini.ValueKind == JsonValueKind.True;
-            var events = timeline.EnumerateArray().Select(ParseEvent)
+            var events = timeline.EnumerateArray().Select(ev => ParseEvent(ev, id))
                 .Where(e => e != null).Cast<MatrixEvent>().ToList();
             if (initial) room.Timeline = events;
             else foreach (var e in events)
@@ -923,13 +1005,13 @@ public sealed partial class MatrixClient
     // One malformed event (string content, object sender, ...)
     // skips instead of killing the sync/history/inbox round it
     // arrived in.
-    private MatrixEvent? ParseEvent(JsonElement ev)
+    private MatrixEvent? ParseEvent(JsonElement ev, string? roomId = null)
     {
-        try { return ParseEventCore(ev); }
+        try { return ParseEventCore(ev, roomId); }
         catch { return null; }
     }
 
-    private MatrixEvent? ParseEventCore(JsonElement ev)
+    private MatrixEvent? ParseEventCore(JsonElement ev, string? roomId = null)
     {
         var type = PropStr(ev, "type");
         var eventId = PropStr(ev, "event_id");
@@ -956,6 +1038,7 @@ public sealed partial class MatrixClient
         int mediaW = 0, mediaH = 0;
         long durationMs = 0, sizeBytes = 0;
         string? filename = null;
+        string? fileJson = null, thumbFileJson = null;
         string ShortId(string mxid) => mxid.StartsWith('@')
             && mxid.Contains(':') ? mxid[1..mxid.IndexOf(':')] : mxid;
         string? Str(JsonElement o, string key) =>
@@ -1050,11 +1133,28 @@ public sealed partial class MatrixClient
             if (redacted) body = "🗑 Message deleted";
             msgtype = type == "m.sticker" ? "m.sticker" : Str(content, "msgtype");
             if (!redacted && Str(content, "url") is { } u) { mxc = u; mediaMxc = u; }
+            // Encrypted media: content.file / info.thumbnail_file
+            // carry the AES-CTR key+IV+hash; url is the ciphertext.
+            if (!redacted && TryProp(content, "file", out var fileObj)
+                && fileObj.ValueKind == JsonValueKind.Object
+                && Str(fileObj, "url") is { } fileUrl)
+            {
+                fileJson = fileObj.GetRawText();
+                mxc = fileUrl; mediaMxc = fileUrl;
+            }
             // Videos/files: render info.thumbnail_url, not the media itself.
             if (!redacted && msgtype != "m.image" && msgtype != "m.sticker"
                 && TryProp(content, "info", out var info)
                 && Str(info, "thumbnail_url") is { } tu)
                 mxc = tu;
+            if (!redacted && TryProp(content, "info", out var info2)
+                && TryProp(info2, "thumbnail_file", out var thumbObj)
+                && thumbObj.ValueKind == JsonValueKind.Object
+                && Str(thumbObj, "url") is { } thumbUrl)
+            {
+                thumbFileJson = thumbObj.GetRawText();
+                mxc = thumbUrl;
+            }
             if (TryProp(content, "m.mentions", out var men)
                 && TryProp(men, "user_ids", out var uids)
                 && uids.ValueKind == JsonValueKind.Array)
@@ -1156,8 +1256,11 @@ public sealed partial class MatrixClient
             // relatesTo/reactionKey parsed above.
         }
         else if (type == "m.room.encrypted")
-            body = redacted ? "🗑 Message deleted"
-                : "🔒 Encrypted message (decryption not yet supported)";
+        {
+            if (redacted) body = "🗑 Message deleted";
+            else return DecryptEncryptedEvent(ev, content,
+                roomId ?? PropStr(ev, "room_id"));
+        }
         else if (type == "m.room.member")
         {
             // Human member line; profile churn with no visible
@@ -1242,7 +1345,121 @@ public sealed partial class MatrixClient
             pollQuestion, pollAnswers, pollMax, pollUndisclosed,
             pollSelections, emoticons, spoiler, spoilerReason, firstUrl,
             systemLabel, edited, redacted, mediaW, mediaH,
-            durationMs, sizeBytes, filename);
+            durationMs, sizeBytes, filename,
+            FileJson: fileJson, ThumbFileJson: thumbFileJson);
+    }
+
+    // m.room.encrypted -> decrypted inner event (same event id /
+    // sender / timestamp, inner type+content), or an honest
+    // undecryptable placeholder carrying session id + ciphertext
+    // so a later key arrival re-decrypts it in place.
+    private MatrixEvent? DecryptEncryptedEvent(JsonElement ev,
+        JsonElement content, string? roomId)
+    {
+        var eventId = PropStr(ev, "event_id")!;
+        var sender = PropStr(ev, "sender")!;
+        long ts = TryProp(ev, "origin_server_ts", out var tsEl)
+            && tsEl.ValueKind == JsonValueKind.Number
+            && tsEl.TryGetInt64(out var tsMs) ? tsMs : 0;
+        string? Str(string key) => content.ValueKind == JsonValueKind.Object
+            && content.TryGetProperty(key, out var v)
+            && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+        var sessionId = Str("session_id");
+        var senderKey = Str("sender_key");
+        var ciphertext = Str("ciphertext");
+        var (plaintext, error) = Crypto.TryDecryptMegolm(
+            sessionId, ciphertext, Str("algorithm"));
+        if (plaintext != null)
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(plaintext);
+                var inner = doc.RootElement;
+                var innerType = PropStr(inner, "type");
+                var innerRoom = PropStr(inner, "room_id");
+                if (innerType != null && innerType != "m.room.encrypted"
+                    && (innerRoom == null || roomId == null
+                        || innerRoom == roomId)
+                    && TryProp(inner, "content", out var innerContent))
+                {
+                    var synthetic = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["event_id"] = eventId,
+                        ["sender"] = sender,
+                        ["type"] = innerType,
+                        ["content"] = System.Text.Json.Nodes.JsonNode
+                            .Parse(innerContent.GetRawText()),
+                        ["origin_server_ts"] = ts,
+                        ["room_id"] = roomId,
+                    };
+                    if (TryProp(ev, "unsigned", out var unsigned))
+                        synthetic["unsigned"] =
+                            System.Text.Json.Nodes.JsonNode.Parse(
+                                unsigned.GetRawText());
+                    using var syntheticDoc = JsonDocument.Parse(
+                        synthetic.ToJsonString());
+                    if (ParseEventCore(syntheticDoc.RootElement, roomId)
+                        is { } decrypted)
+                        return decrypted with
+                        {
+                            WasEncrypted = true,
+                            EncryptedSessionId = sessionId,
+                            EncryptedSenderKey = senderKey,
+                        };
+                }
+                error = innerRoom != null && roomId != null
+                    && innerRoom != roomId
+                    ? "decrypted payload is for a different room"
+                    : "decrypted payload malformed";
+            }
+            catch { error = "decrypted payload malformed"; }
+        }
+        return new MatrixEvent(eventId, sender, "m.room.encrypted",
+            $"🔒 Unable to decrypt — {error}", null, ts,
+            null, null, null, null, null, roomId,
+            EncryptedSessionId: sessionId,
+            EncryptedSenderKey: senderKey,
+            EncryptedCiphertext: ciphertext,
+            DecryptError: error);
+    }
+
+    // Re-run decryption over loaded timelines after new keys land
+    // (to-device room key, backup restore, secret sharing).
+    // Returns how many events changed; UI refreshes on E2ee.Changed.
+    public int RedecryptAll()
+    {
+        int changed = 0;
+        foreach (var room in Rooms.Values)
+            for (int i = 0; i < room.Timeline.Count; i++)
+            {
+                var e = room.Timeline[i];
+                if (e.WasEncrypted || e.EncryptedCiphertext == null)
+                    continue;
+                var synthetic = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["event_id"] = e.Id,
+                    ["sender"] = e.Sender,
+                    ["type"] = "m.room.encrypted",
+                    ["origin_server_ts"] = e.Ts,
+                    ["room_id"] = room.Id,
+                    ["content"] = new System.Text.Json.Nodes.JsonObject
+                    {
+                        ["algorithm"] = "m.megolm.v1.aes-sha2",
+                        ["session_id"] = e.EncryptedSessionId,
+                        ["sender_key"] = e.EncryptedSenderKey,
+                        ["ciphertext"] = e.EncryptedCiphertext,
+                    },
+                };
+                using var doc = JsonDocument.Parse(synthetic.ToJsonString());
+                if (ParseEvent(doc.RootElement, room.Id) is { } parsed
+                    && (parsed.WasEncrypted
+                        || parsed.DecryptError != e.DecryptError))
+                {
+                    room.Timeline[i] = parsed;
+                    changed++;
+                }
+            }
+        return changed;
     }
 
     private void MergeEvents(MatrixRoom room, IEnumerable<MatrixEvent> events)
@@ -1499,7 +1716,7 @@ public sealed partial class MatrixClient
         var before = room.Timeline.Count;
         if (TryProp(root, "chunk", out var chunk)
             && chunk.ValueKind == JsonValueKind.Array)
-            MergeEvents(room, chunk.EnumerateArray().Select(ParseEvent)
+            MergeEvents(room, chunk.EnumerateArray().Select(ev => ParseEvent(ev, room.Id))
                 .Where(e => e != null).Cast<MatrixEvent>());
         room.PrevBatch = PropStr(root, "end");
         if (room.Timeline.Count == before) room.PrevBatch = null;
@@ -1520,10 +1737,10 @@ public sealed partial class MatrixClient
         foreach (var key in new[] { "events_before", "events_after" })
             if (TryProp(root, key, out var arr)
                 && arr.ValueKind == JsonValueKind.Array)
-                events.AddRange(arr.EnumerateArray().Select(ParseEvent)
+                events.AddRange(arr.EnumerateArray().Select(ev => ParseEvent(ev, room.Id))
                     .Where(e => e != null).Cast<MatrixEvent>());
         if (TryProp(root, "event", out var ev)
-            && (ParseEvent(ev) ?? PlaceholderEvent(ev)) is { } one)
+            && (ParseEvent(ev, room.Id) ?? PlaceholderEvent(ev)) is { } one)
             events.Add(one);
         MergeEvents(room, events);
         return room.Timeline.Any(e => e.Id == eventId);
@@ -1544,7 +1761,7 @@ public sealed partial class MatrixClient
         if (!resp.IsSuccessStatusCode) return null;
         var ev = JsonDocument.Parse(
             await resp.Content.ReadAsStringAsync(ct)).RootElement;
-        return ParseEvent(ev) ?? PlaceholderEvent(ev);
+        return ParseEvent(ev, room.Id) ?? PlaceholderEvent(ev);
     }
 
     // Pinned state/non-message event: placeholder row so the pins
@@ -1636,7 +1853,7 @@ public sealed partial class MatrixClient
                     continue;
                 if (!Rooms.TryGetValue(roomId, out var room))
                     Rooms[roomId] = room = new MatrixRoom { Id = roomId, Name = roomId };
-                if (ParseEvent(ev) is not { } parsed) continue;
+                if (ParseEvent(ev, roomId) is not { } parsed) continue;
                 bool read = TryProp(n, "read", out var rd)
                     && rd.ValueKind == JsonValueKind.True;
                 long ts = TryProp(n, "ts", out var t)
@@ -1763,7 +1980,7 @@ public sealed partial class MatrixClient
                     var roots = new List<MatrixEvent>();
                     foreach (var ev in chunk.EnumerateArray())
                     {
-                        if (ParseEvent(ev) is not { } parsed) continue;
+                        if (ParseEvent(ev, room.Id) is not { } parsed) continue;
                         roots.Add(parsed);
                         if (TryProp(ev, "unsigned", out var un)
                             && TryProp(un, "m.relations", out var rels)
@@ -1811,7 +2028,7 @@ public sealed partial class MatrixClient
                 if (TryProp(root, "chunk", out var chunk)
                     && chunk.ValueKind == JsonValueKind.Array)
                     MergeEvents(room, chunk.EnumerateArray()
-                        .Select(ParseEvent).Where(e => e != null)
+                        .Select(ev => ParseEvent(ev, room.Id)).Where(e => e != null)
                         .Cast<MatrixEvent>());
             }
         }
@@ -1881,7 +2098,10 @@ public sealed partial class MatrixClient
     }
 
     // Authenticated full media download -> cache file (video playback).
-    public async Task<string?> DownloadAsync(string mxc, string hintName)
+    // fileJson: encrypted-media file object; ciphertext is
+    // SHA-256 verified + AES-256-CTR decrypted before caching.
+    public async Task<string?> DownloadAsync(string mxc, string hintName,
+        string? fileJson = null)
     {
         if (!mxc.StartsWith("mxc://")) return null;
         var parts = mxc[6..].Split('/', 2);
@@ -1890,7 +2110,8 @@ public sealed partial class MatrixClient
         if (ext.Length is 0 or > 6) ext = ".mp4";
         var dir = Path.Combine(Path.GetTempPath(), "elephano-media");
         Directory.CreateDirectory(dir);
-        var file = Path.Combine(dir, parts[1] + ext.ToLowerInvariant());
+        var file = Path.Combine(dir, parts[1]
+            + (fileJson == null ? "" : "-enc") + ext.ToLowerInvariant());
         if (File.Exists(file) && new FileInfo(file).Length > 0) return file;
         foreach (var path in new[]
         {
@@ -1904,6 +2125,9 @@ public sealed partial class MatrixClient
                 if (!resp.IsSuccessStatusCode) continue;
                 var bytes = await resp.Content.ReadAsByteArrayAsync();
                 if (bytes.Length < 1024) continue;
+                if (fileJson != null)
+                    bytes = MatrixCrypto.DecryptMedia(bytes,
+                        JsonDocument.Parse(fileJson).RootElement);
                 await File.WriteAllBytesAsync(file, bytes);
                 return file;
             }
@@ -1917,7 +2141,7 @@ public sealed partial class MatrixClient
     // Uno/WinUI will not decode an extensionless path, which left
     // every image blank (filename text only).
     public async Task<string?> ThumbnailAsync(string mxc, int width = 440,
-        bool crop = false)
+        bool crop = false, string? fileJson = null)
     {
         if (!mxc.StartsWith("mxc://")) return null;
         var parts = mxc[6..].Split('/', 2);
@@ -1926,7 +2150,8 @@ public sealed partial class MatrixClient
         Directory.CreateDirectory(dir);
         // v2: pre-fix crop cache could hold the full-size download
         // fallback (non-square), which then stretched in avatars.
-        var stem = Path.Combine(dir, parts[1] + "-" + width + (crop ? "c2" : ""));
+        var stem = Path.Combine(dir, parts[1] + "-" + width
+            + (crop ? "c2" : "") + (fileJson == null ? "" : "-enc"));
         foreach (var ext in new[] { ".png", ".jpg", ".gif", ".webp" })
             if (File.Exists(stem + ext) && new FileInfo(stem + ext).Length > 0)
                 return stem + ext;
@@ -1934,7 +2159,14 @@ public sealed partial class MatrixClient
         // to the full download caches a non-square original under
         // the crop name and avatars render it stretched (bot oval,
         // Robrix squished). No crop -> initial fallback instead.
-        var paths = crop ? new[]
+        // Encrypted media has no server thumbnail: download the
+        // ciphertext (thumbnail_file or the file itself) and
+        // decrypt locally.
+        var paths = fileJson != null ? new[]
+        {
+            $"/_matrix/client/v1/media/download/{parts[0]}/{parts[1]}",
+            $"/_matrix/media/v3/download/{parts[0]}/{parts[1]}",
+        } : crop ? new[]
         {
             $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
                 + $"?width={width}&height={width}&method=crop",
@@ -1957,6 +2189,9 @@ public sealed partial class MatrixClient
                 if (!resp.IsSuccessStatusCode) continue;
                 var bytes = await resp.Content.ReadAsByteArrayAsync();
                 if (bytes.Length < 16) continue;
+                if (fileJson != null)
+                    bytes = MatrixCrypto.DecryptMedia(bytes,
+                        JsonDocument.Parse(fileJson).RootElement);
                 var ext = resp.Content.Headers.ContentType?.MediaType switch
                 {
                     "image/png" => ".png", "image/gif" => ".gif",

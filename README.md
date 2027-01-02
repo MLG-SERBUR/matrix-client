@@ -51,10 +51,19 @@ well-known, legacy + sticky membership only from the explicit
 Join listen button, subscribe-only LiveKit in a WebView with
 bundled livekit-client JS, multiview tiles, per-track volume,
 stereo screenshare receive; no mic/camera/screen publishing;
-encrypted-room media undecryptable until E2EE). See
+encrypted-room call media keys not yet handled). See
 docs/calls.md. Token storage: Windows Credential Locker;
 app-private file elsewhere. Media soak mode retained.
-Encrypted rooms show placeholders (no E2EE yet).
+E2EE: vodozemac 0.12.0 via own Rust FFI (`native/vodozemac-ffi`,
+win-x64 + android arm64/arm32/x64 natives bundled and
+CI-verified inside the artifacts): device/one-time key upload,
+to-device room-key/secret sharing, Megolm timeline/inbox/
+search decrypt with honest undecryptable reasons + key
+requests, encrypted media (AES-256-CTR + SHA-256), key
+backup/SSSS restore (recovery key or passphrase),
+cross-signing own-device signing, SAS emoji verification.
+See docs/e2ee.md for scope and honest limits.
 
-CI: `.github/workflows/elephano.yml` — Windows self-contained
-publish, Android APK + arm32 APK.
+CI: `.github/workflows/elephano.yml` — Rust FFI + C# fixture
+tests on Linux, Windows self-contained publish, Android APK +
+arm32 APK, native-library presence verified in every artifact.

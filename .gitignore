@@ -1,3 +1,5 @@
 bin/
 obj/
 arm32-out/
+native/dist/
+native/vodozemac-ffi/target/
