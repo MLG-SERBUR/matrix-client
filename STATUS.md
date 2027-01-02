@@ -6,7 +6,7 @@ only after live verification on a real account/build (see
 REQUIREMENTS.md, "No-compromises acceptance"). Newer audits
 replace older ones.
 
-Last audit: 2027-01-01 (read-only batch below implemented 2027-01-02).
+Last audit: 2027-01-01 (read-only batch 2027-01-02; E2EE decrypt-side implemented 2027-01-01, live PC verification still owed).
 
 ## Done (live-verified at least on Windows)
 
@@ -47,6 +47,31 @@ it counts as done under the rule above (TESTS.md rows 135–143).
 | Spoiler media | MSC4193 stable + unstable keys, covered/blurred until explicit reveal, reason shown; Eleflant does not download until revealed, Elephano decodes only a tiny pixelated preview while hidden | Re-hide and jump/search/gallery non-leak still to verify per row 105 |
 | Link previews | Homeserver `preview_url` OpenGraph card (title/description/image), honest no-card fallback, tap opens | Skipped in encrypted rooms and where `org.matrix.room.preview_urls` disables them (Eleflant); no silent content scanning (row 106) |
 
+## Implemented — E2EE decrypt-side (2027-01-01)
+
+Eleflant `039536e` (flutter_vodozemac; CI `53232238108` test/
+windows/android/release green), Elephano `b869285` (own Rust
+vodozemac =0.12.0 C-ABI FFI, natives bundled win-x64 +
+android-arm64/armeabi/x64, artifact contents verified; CI
+`53230569801` all jobs green). Automated evidence: Eleflant
+crypto unit + fake-homeserver 3-device e2e tests (upload, SSSS
+unlock, Olm key share, decrypt, backup, SAS, secret sharing);
+Elephano Rust round-trips + C# fixture suite against real native
+lib. **Live decrypt on the real account is not yet PC-verified
+either branch** (install scripts ready; bridge filing pending),
+so this does not count as Done under the rule above
+(TESTS.md rows 144–150).
+
+| Area | Implemented (both) | Limits |
+|---|---|---|
+| Identity + key upload | Per-device Olm account, pickle encrypted at rest bound user+device, signed device keys + 50 OTKs + fallback, replenishment, no rotation on restart | Elephano Android Keystore wrap CI-checked, not device-proven |
+| To-device + Megolm decrypt | Sliding-sync to_device/e2ee extensions, Olm decrypt, room/forwarded keys, withheld, key requests (own verified only), decrypt timeline/load-older/threads/pins/inbox/search in place, honest undecryptable reason + request-keys | Key forwarding/secret sharing own-verified only |
+| Encrypted media | AES-256-CTR + SHA-256 verify, thumbnail/download/video | Encrypted sending still disabled |
+| Key backup + SSSS | Recovery key/passphrase unlock, wrong input changes nothing, /room_keys restore + upload new sessions, progress/errors | No creating SSSS/backup/cross-signing from scratch (UIA bootstrap owed); Eleflant default SSSS key id only, backup uploads is_verified:false; Elephano backup auth_data signatures unverified vs master key |
+| Verification | Fingerprint + device list, SAS incoming/outgoing emoji+decimal MAC, cross-sign own/SAS-verified device from imported secrets | Elephano SAS to-device only, v1 MAC, no QR/in-room/other-user signing UI; no dehydration either |
+| Encrypted search/inbox | Decrypted events feed local search + inbox mention evaluation | Local/loaded only; server cannot search encrypted rooms; full local index owed |
+
+
 ## Remaining (not done, do not claim done)
 
 | Gap | Eleflant | Elephano | Notes (TESTS.md rows) |
@@ -58,11 +83,11 @@ it counts as done under the rule above (TESTS.md rows 135–143).
 | Composer: paste/drag-drop/picker | disabled | disabled | Desktop behaviour, multi-select (110) |
 | Composer: upload/download reliability | disabled | disabled | Progress, local echo, cancel/retry, background across room switch, size limit before upload, original quality/filename/dimensions/alt text (111) |
 | Composer: markdown, mentions, ping-on-reply | disabled | disabled | Markdown fidelity + preview, mention autocomplete, sender-controlled ping with correct encoding (114) |
-| E2EE: decrypt encrypted rooms/history | placeholder | placeholder | v1 gate; encrypted rooms unreadable today (41, 75) |
-| E2EE: verification + key backup/recovery | placeholder | placeholder | First-try guided flow; failure never hard-blocks unencrypted rooms; recovery UX criteria still open (75, 107) |
-| E2EE: encrypted send + encrypted media | no | no | Blocked on sending lift + decrypt; no keys/plaintext to server scanners (108) |
-| E2EE: encrypted search + inbox local evaluation | no | no | Server cannot evaluate encrypted mentions; local decrypted evaluation owed (79, 83, 95, 108) |
-| E2EE: device/session list, session integrity | no | no | Accurate list; local data loss never silently logs out (107) |
+| E2EE: live decrypt verification | implemented, PC-unverified | implemented, PC-unverified | Install latest on PC, open encrypted room, restore/verify, confirm history decrypts; until then not Done (41, 75, 144) |
+| E2EE: verification + key backup/recovery | implemented, PC-unverified | implemented, PC-unverified | Live first-try flow owed; creating SSSS/backup/cross-signing from scratch (UIA bootstrap), QR/in-room verification, dehydration still owed (75, 107, 145–147) |
+| E2EE: encrypted send | disabled | disabled | Outbound Megolm/rotation blocked on sending lift; encrypted media decrypt implemented, encrypt-on-send owed with composer (108) |
+| E2EE: encrypted search index | local/loaded only | local/loaded only | Decrypted local search/inbox implemented; full local encrypted index + coverage owed (79, 83, 95, 108, 149) |
+| E2EE: device/session integrity | device list implemented | device list implemented | Live accuracy + local-data-loss behaviour PC-unverified; other-user device tracking on-demand only (Elephano) (107, 150) |
 | Calls: MatrixRTC/Element Call interop + media keys | listen-only implemented, live join unproven | listen-only implemented, live join + PC install unproven | Both: rtc/transports+well-known discovery, legacy/sticky membership read, explicit Join-listen membership + delayed leave, LiveKit subscribe-only multi-SFU. Eleflant `54b6680` PC screenshot real roster/transport; Elephano `e497224` WebView livekit-client. Media E2EE keys not implemented either — encrypted calls may be silent/black (50) |
 | Calls: multiview grid, pin/focus/pop-out, dock/mini-player | tiles implemented | tiles implemented | Camera+screen tiles both; pin/focus/pop-out/dock still owed; all cameras/shares at once, stable layout, never modal, chat usable (76, 109) |
 | Calls: per-track volume/mute + meters | 0–200% implemented | 0–100% implemented, no boost | Separate voice/screenshare sliders both, persisted; acoustic proof owed, meters owed (47) |

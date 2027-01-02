@@ -191,8 +191,14 @@ composer requirement below is therefore remaining, not waived.
 1. Sign-in: SSO/OIDC and regular username/password both offered,
    homeserver discovery, secure token storage, refresh handling,
    logout revokes; login failures explained in plain words.
-2. Verification and key backup work first try, guided recovery,
-   never hard-block non-E2EE use behind verification.
+2. E2EE decrypts encrypted rooms/history and media; device keys
+   upload/replenish without identity rotation; to-device key
+   sharing, key requests, and honest undecryptable states.
+   Verification (SAS + recovery key) and key backup/SSSS restore
+   work first try, guided recovery, never hard-block non-E2EE use
+   behind verification. Creating cross-signing/backup/SSSS from
+   scratch, encrypted sending, encrypted search index, and call
+   media keys are part of the gate, not optional extras.
 3. Session integrity: local data loss never silently logs out;
    accurate device/session list; login failures explained.
 4. Presence with invisible mode and multi-account are candidates;

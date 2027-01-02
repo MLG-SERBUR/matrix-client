@@ -276,3 +276,19 @@ bar (write halves, opt-out, invisible, search, re-hide).
 | 141 | Spoiler reveal | Open MSC4193 stable + unstable spoiler media/text via timeline, gallery, and jump; reveal | Covered/blurred with reason until explicit reveal, no recognisable preview or full download before reveal (tiny pixelated decode only, Elephano), renders/plays after; re-hide still owed (row 105) | A+M | both |
 | 142 | Link previews | Messages with previewable, dead, and spoofed/mismatched links; encrypted room; preview-disabled room | OpenGraph card sharp/uncropped with real destination, tap opens; dead/no-preview falls back to plain link with no broken box or refetch loop; skipped in encrypted/preview-disabled rooms (extends row 106) | A+M | both |
 | 143 | Batch sync-shape tolerance | Sync rounds carrying string- vs object-form receipts/presence/threads entries, one malformed entry | No recurring sync error banner or empty-room state; valid entries still show, malformed entry skipped without stalling sync (Elephano fixture tests in CI; extends row 134) | A+M | both |
+
+## E2EE decrypt-side (2027-01-01: Eleflant `039536e`, Elephano `b869285`)
+
+Implemented + automated-tested both branches; rows 144–150 owe
+live PC verification on the real account before E2EE counts as
+done (extends rows 41, 75, 107, 108).
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 144 | Live encrypted decrypt | Install latest, sign in, open encrypted room with history, load older | Messages decrypt in place (no placeholder), undecryptable ones name the reason with request-keys action; unencrypted rooms unaffected | M | both |
+| 145 | Recovery unlock + backup restore | Settings → Encryption; enter wrong recovery key/passphrase, then correct one | Wrong input changes nothing and explains; correct unlock restores backup sessions with progress/counts and history decrypts | M | both |
+| 146 | SAS verification | Verify this session from another client (incoming), and start verification to an own device (outgoing); cancel once | Emoji/decimal match both sides, confirm marks verified and secrets/keys flow; cancel leaves unverified, no stuck dialog | M | both |
+| 147 | Identity persistence | Note fingerprint, restart app, update build, restart | Same fingerprint/device, no re-verification demanded, keys not rotated, session preserved | M | both |
+| 148 | Encrypted media live | Open encrypted image/video/file, thumbnail + full + save | Decrypts and renders/plays, hash failure shows honest error, no plaintext/key sent to scanners | M | both |
+| 149 | Encrypted search/inbox live | Search decrypted term; mention in encrypted room from another client | Local search finds it, inbox entry appears once and jumps highlighted; coverage limits honest | M | both |
+| 150 | E2EE failure isolation | Break network during restore; corrupt local crypto store copy; open unencrypted room | Plain-words error + guided retry, unencrypted rooms stay usable, no silent logout or identity reset | M | both |
