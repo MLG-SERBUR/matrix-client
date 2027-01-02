@@ -850,4 +850,170 @@ void hierarchyTests() {
     expect(root.memberNames['@mina:matrix.org'], 'Mina');
     expect(root.spaceChildren['!secret:matrix.org']!.suggested, isTrue);
   });
+
+  test('JuiceMC subspace: hierarchy children_state/room_type classify, '
+      'sticky against untyped sync', () async {
+    Map<String, dynamic> syncRoom(
+      String name,
+      int ts, {
+      bool space = false,
+      List<String> children = const [],
+    }) => {
+      'name': name,
+      'required_state': [
+        {
+          'type': 'm.room.create',
+          'state_key': '',
+          // JuiceMC's subspace create carries no type at all.
+          'content': {if (space) 'type': 'm.space'},
+        },
+        for (final id in children)
+          {
+            'type': 'm.space.child',
+            'state_key': id,
+            'content': {
+              'via': ['matrix.org'],
+            },
+          },
+      ],
+      'timeline': [
+        {
+          'event_id': '\$m$ts',
+          'type': 'm.room.message',
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': ts,
+          'content': {'msgtype': 'm.text', 'body': 'hi $name'},
+        },
+      ],
+    };
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        expect(uri.path, contains('/hierarchy'));
+        return {
+          'rooms': [
+            {
+              'room_id': '!parent:matrix.org',
+              'name': 'Parent Space',
+              'room_type': 'm.space',
+              'children_state': [
+                for (final id in [
+                  '!juice:matrix.org',
+                  '!alpha:matrix.org',
+                  '!empty:matrix.org',
+                ])
+                  {
+                    'type': 'm.space.child',
+                    'state_key': id,
+                    'content': {
+                      'via': ['matrix.org'],
+                    },
+                  },
+              ],
+            },
+            {
+              // No room_type: children_state alone must classify it,
+              // and its Beta child has no `via`.
+              'room_id': '!juice:matrix.org',
+              'name': 'JuiceMC',
+              'children_state': [
+                {
+                  'type': 'm.space.child',
+                  'state_key': '!beta:matrix.org',
+                  'content': {'suggested': true},
+                },
+                {
+                  'type': 'm.space.child',
+                  'state_key': '!typed:matrix.org',
+                  'content': {
+                    'via': ['matrix.org'],
+                  },
+                },
+              ],
+            },
+            {
+              // room_type alone, no children_state.
+              'room_id': '!typed:matrix.org',
+              'name': 'Typed Space',
+              'room_type': 'm.space',
+            },
+            {
+              // children_state with only a removed child still
+              // proves it is a space.
+              'room_id': '!empty:matrix.org',
+              'name': 'Empty Space',
+              'children_state': [
+                {
+                  'type': 'm.space.child',
+                  'state_key': '!gone:matrix.org',
+                  'content': <String, dynamic>{},
+                },
+              ],
+            },
+            {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+            {'room_id': '!beta:matrix.org', 'name': 'Beta Room'},
+          ],
+        };
+      },
+    );
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    c.applySync({
+      'rooms': {
+        '!parent:matrix.org': syncRoom(
+          'Parent Space',
+          1500,
+          space: true,
+          children: ['!juice:matrix.org', '!alpha:matrix.org'],
+        ),
+        '!juice:matrix.org': syncRoom('JuiceMC', 2500),
+        '!alpha:matrix.org': syncRoom('Alpha Room', 2000),
+        '!beta:matrix.org': syncRoom('Beta Room', 3000),
+        '!outside:matrix.org': syncRoom('Outside Room', 4000),
+      },
+    });
+    // Bug repro: before hierarchy, JuiceMC is an ordinary room row.
+    expect(c.rooms['!juice:matrix.org']!.isSpaceRoom, isFalse);
+    expect(c.childSpacesOf('!parent:matrix.org'), isEmpty);
+
+    expect(await c.loadSpaceHierarchy('!parent:matrix.org'), isTrue);
+    final juice = c.rooms['!juice:matrix.org']!;
+    expect(juice.isSpaceRoom, isTrue);
+    expect(c.rooms['!typed:matrix.org']!.isSpaceRoom, isTrue);
+    expect(c.rooms['!empty:matrix.org']!.isSpaceRoom, isTrue);
+    expect(c.childSpacesOf('!parent:matrix.org').map((r) => r.displayName), [
+      'JuiceMC',
+      'Empty Space',
+    ]);
+    expect(
+      c.childSpacesOf('!juice:matrix.org').single.displayName,
+      'Typed Space',
+    );
+    // Filter recurses through the subspace; subspace itself is
+    // not a room row in parent, Home, or its own list.
+    expect(c.roomsForSpace('!parent:matrix.org').map((r) => r.displayName), [
+      'Beta Room',
+      'Alpha Room',
+    ]);
+    expect(c.roomsForSpace('!juice:matrix.org').map((r) => r.displayName), [
+      'Beta Room',
+    ]);
+    expect(c.roomsForSpace(null).map((r) => r.displayName), [
+      'Outside Room',
+      'Beta Room',
+      'Alpha Room',
+    ]);
+    expect(c.parentSpaceOf('!juice:matrix.org')!.displayName, 'Parent Space');
+    expect(c.parentSpaceOf('!parent:matrix.org'), isNull);
+
+    // Later untyped sync create must not demote it again.
+    c.applySync({
+      'rooms': {'!juice:matrix.org': syncRoom('JuiceMC', 2500)},
+    });
+    expect(juice.isSpaceRoom, isTrue);
+    expect(c.childSpacesOf('!parent:matrix.org').first.displayName, 'JuiceMC');
+  });
 }

@@ -180,6 +180,13 @@ class MxRoom {
   String? avatarMxc;
   String? topic;
   String? alias;
+
+  /// Sticky: room type is immutable, and some subspaces (JuiceMC)
+  /// carry no `type: m.space` in `m.room.create` — they are only
+  /// recognizable from hierarchy `room_type` / `children_state` or
+  /// from carrying `m.space.child` state. Once any of those says
+  /// space, a later sync/hierarchy payload without the marker must
+  /// not demote it back to an ordinary room.
   bool isSpace = false;
 
   /// Seen in sliding sync. Hierarchy may add unjoined rooms; those
@@ -420,6 +427,26 @@ class MatrixClient {
   /// Unread total under a space, for the rail badge.
   int spaceUnread(String spaceId) => descendantRoomIds(spaceId).fold(
       0, (sum, id) => sum + (rooms[id]?.notificationCount ?? 0));
+
+  /// Parent space of [spaceId] from known `m.space.child` state,
+  /// for back-to-parent when the subspace was picked from the rail
+  /// rather than drilled into. Joined parents win; name breaks ties
+  /// so the target is stable. Null = no known parent (back = Home).
+  MxRoom? parentSpaceOf(String spaceId) {
+    final parents = rooms.values
+        .where((r) =>
+            r.id != spaceId &&
+            r.isSpaceRoom &&
+            r.spaceChildren.containsKey(spaceId))
+        .toList()
+      ..sort((a, b) {
+        if (a.joined != b.joined) return a.joined ? -1 : 1;
+        return a.displayName
+            .toLowerCase()
+            .compareTo(b.displayName.toLowerCase());
+      });
+    return parents.isEmpty ? null : parents.first;
+  }
 
   /// Direct child spaces of [spaceId], in space order then name.
   List<MxRoom> childSpacesOf(String spaceId) {
@@ -870,7 +897,9 @@ class MatrixClient {
       case 'm.room.topic':
         r.topic = c['topic'] as String?;
       case 'm.room.create':
-        r.isSpace = c['type'] == 'm.space';
+        // Sticky (see MxRoom.isSpace): an untyped create must not
+        // demote a subspace hierarchy already classified.
+        if (c['type'] == 'm.space') r.isSpace = true;
       case 'm.room.encryption':
         r.encrypted = c['algorithm'] != null;
       case 'm.room.canonical_alias':
@@ -891,14 +920,21 @@ class MatrixClient {
           r.memberNames[userId] = display;
         }
       case 'm.space.child':
+        // Only spaces carry m.space.child state, so its presence
+        // (sync required_state/timeline, or hierarchy
+        // children_state) classifies the room as a space even when
+        // m.room.create has no type and every child was removed.
+        r.isSpace = true;
         final childId = s['state_key'] as String?;
         if (childId == null || childId.isEmpty) return;
         final via = ((c['via'] as List?) ?? [])
             .whereType<String>()
             .where((v) => v.isNotEmpty)
             .toList();
-        if (c.isEmpty || via.isEmpty) {
-          // Removed child (empty content) or unusable entry.
+        if (c.isEmpty) {
+          // Removed child. A child with no `via` still counts:
+          // hierarchy/sync proved the parent-child link, and
+          // dropping it hid JuiceMC's rooms from the filter.
           r.spaceChildren.remove(childId);
         } else {
           r.spaceChildren[childId] = MxSpaceChild(
@@ -948,9 +984,11 @@ class MatrixClient {
         if (m['canonical_alias'] is String) {
           room.alias = m['canonical_alias'] as String;
         }
-        if (m['room_type'] is String) {
-          room.isSpace = m['room_type'] == 'm.space';
-        }
+        // Classify from hierarchy alone: room_type m.space, or a
+        // children_state carrying m.space.child entries (via
+        // _applyState). Neither demotes a known space when absent
+        // — a nested subspace entry may omit both on later pages.
+        if (m['room_type'] == 'm.space') room.isSpace = true;
         for (final child in (m['children_state'] as List?) ?? []) {
           if (child is Map && child['type'] == 'm.space.child') {
             _applyState(room, child.cast<String, dynamic>());

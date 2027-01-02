@@ -35,6 +35,11 @@ class _ShellPageState extends State<ShellPage> {
   /// Null = Home (all rooms); otherwise the selected space id.
   String? _spaceId;
 
+  /// Spaces drilled through to reach [_spaceId] (null entry =
+  /// Home), for back-to-parent. Rail/Home picks reset it; back
+  /// falls back to the hierarchy parent when it is empty.
+  List<String?> _spaceStack = [];
+
   /// Narrow layout: room list takes the main pane after picking a
   /// space/Home in the rail, until a room is picked.
   bool _showRoomList = false;
@@ -141,10 +146,13 @@ class _ShellPageState extends State<ShellPage> {
   /// Pick a space (null = Home, all rooms). The room list filters
   /// to the space's rooms including nested subspaces; the open
   /// room stays open even when filtered out (Elephano parity).
-  void _selectSpace(String? spaceId) {
+  /// [stack] is the back-to-parent trail; rail/Home picks pass
+  /// none and reset it.
+  void _selectSpace(String? spaceId, {List<String?> stack = const []}) {
     final narrow = MediaQuery.sizeOf(context).width <= 760;
     setState(() {
       _spaceId = spaceId;
+      _spaceStack = stack;
       _tab = 0;
       _query = '';
       _searchHits = null;
@@ -163,6 +171,23 @@ class _ShellPageState extends State<ShellPage> {
     c.syncOnce().catchError((_) {});
     if (spaceId != null) {
       c.loadSpaceHierarchy(spaceId).catchError((_) => false);
+    }
+  }
+
+  /// Drill into a subspace row: filter/title/rail highlight move
+  /// to the subspace, current space goes on the back trail.
+  void _drillSpace(String spaceId) =>
+      _selectSpace(spaceId, stack: [..._spaceStack, _spaceId]);
+
+  /// Back to the space we drilled from, else the hierarchy parent
+  /// (subspace picked from the rail), else Home.
+  void _backToParent() {
+    if (_spaceStack.isNotEmpty) {
+      _selectSpace(_spaceStack.last,
+          stack: _spaceStack.sublist(0, _spaceStack.length - 1));
+    } else {
+      _selectSpace(
+          _spaceId == null ? null : c.parentSpaceOf(_spaceId!)?.id);
     }
   }
 
@@ -390,11 +415,16 @@ class _ShellPageState extends State<ShellPage> {
             child: Divider(height: 1),
           ),
           // Every joined space flat, recency order, nested included.
+          // A drilled-into unjoined subspace rides along so the
+          // rail highlight still shows where we are.
           Expanded(
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                for (final space in c.spaces)
+                for (final space in [
+                  ...c.spaces,
+                  if (_space != null && !c.spaces.contains(_space)) _space!,
+                ])
                   _railButton(
                     key: ValueKey('space-${space.id}'),
                     tooltip: space.displayName,
@@ -483,6 +513,14 @@ class _ShellPageState extends State<ShellPage> {
           child: Column(children: [
             Row(children: [
               if (space != null) ...[
+                IconButton(
+                  key: const ValueKey('space-back'),
+                  icon: const Icon(Icons.arrow_back),
+                  tooltip: _spaceStack.isNotEmpty
+                      ? 'Back to ${c.rooms[_spaceStack.last]?.displayName ?? 'Home'}'
+                      : 'Back to ${c.parentSpaceOf(space.id)?.displayName ?? 'Home'}',
+                  onPressed: _backToParent,
+                ),
                 _avatar(space, radius: 16),
                 const SizedBox(width: 8),
               ],
@@ -493,6 +531,13 @@ class _ShellPageState extends State<ShellPage> {
                     style: const TextStyle(
                         fontSize: 20, fontWeight: FontWeight.w700)),
               ),
+              if (space != null)
+                IconButton(
+                  key: const ValueKey('space-home-header'),
+                  icon: const Icon(Icons.home),
+                  tooltip: 'Home',
+                  onPressed: () => _selectSpace(null),
+                ),
               if (c.lastError != null)
                 Tooltip(
                     message: c.lastError!,
@@ -550,7 +595,8 @@ class _ShellPageState extends State<ShellPage> {
                                   : 'Space · ${sub.topic}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis),
-                          onTap: () => _selectSpace(sub.id),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => _drillSpace(sub.id),
                         ),
                       for (final r in rooms)
                         ListTile(

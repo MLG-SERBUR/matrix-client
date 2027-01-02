@@ -588,4 +588,196 @@ void main() {
     final composer = t.widget<TextField>(find.byType(TextField).last);
     expect(composer.enabled, isFalse);
   });
+
+  testWidgets('JuiceMC subspace: drill filter/title/highlight, '
+      'back-to-parent, Home', (t) async {
+    t.view.physicalSize = const Size(1400, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final c = MatrixClient(
+      request: (method, uri, {json, form, auth = true}) async {
+        expect(uri.path, contains('/hierarchy'));
+        return {
+          'rooms': [
+            {
+              'room_id': '!parent:matrix.org',
+              'name': 'Parent Space',
+              'room_type': 'm.space',
+              'children_state': [
+                for (final id in ['!juice:matrix.org', '!alpha:matrix.org'])
+                  {
+                    'type': 'm.space.child',
+                    'state_key': id,
+                    'content': {
+                      'via': ['matrix.org'],
+                    },
+                  },
+              ],
+            },
+            {
+              // Untyped subspace: no room_type, child with no via.
+              'room_id': '!juice:matrix.org',
+              'name': 'JuiceMC',
+              'children_state': [
+                {
+                  'type': 'm.space.child',
+                  'state_key': '!beta:matrix.org',
+                  'content': {'suggested': true},
+                },
+              ],
+            },
+            {'room_id': '!alpha:matrix.org', 'name': 'Alpha Room'},
+            {'room_id': '!beta:matrix.org', 'name': 'Beta Room'},
+          ],
+        };
+      },
+    )..autoSync = false;
+    c.session = Session(
+      baseUrl: 'https://matrix-client.matrix.org',
+      accessToken: 'x',
+      deviceId: 'D',
+      userId: '@me:matrix.org',
+    );
+    Map<String, dynamic> room(
+      String name,
+      int ts, {
+      bool space = false,
+      List<String> children = const [],
+    }) => {
+      'name': name,
+      'required_state': [
+        {
+          'type': 'm.room.create',
+          'state_key': '',
+          'content': {if (space) 'type': 'm.space'},
+        },
+        for (final id in children)
+          {
+            'type': 'm.space.child',
+            'state_key': id,
+            'content': {
+              'via': ['matrix.org'],
+            },
+          },
+      ],
+      'timeline': [
+        {
+          'event_id': '\$m$ts',
+          'type': 'm.room.message',
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': ts,
+          'content': {'msgtype': 'm.text', 'body': 'hello $name'},
+        },
+      ],
+    };
+    c.applySync({
+      'rooms': {
+        '!parent:matrix.org': room(
+          'Parent Space',
+          1500,
+          space: true,
+          children: ['!juice:matrix.org', '!alpha:matrix.org'],
+        ),
+        '!juice:matrix.org': room('JuiceMC', 2500),
+        '!alpha:matrix.org': room('Alpha Room', 2000),
+        '!beta:matrix.org': room('Beta Room', 3000),
+        '!outside:matrix.org': room('Outside Room', 4000),
+      },
+    });
+    await c.loadSpaceHierarchy('!parent:matrix.org');
+    await t.pumpWidget(
+      MaterialApp(
+        home: ShellPage(client: c, onLogout: () {}),
+      ),
+    );
+    await t.pump();
+    await t.pump();
+
+    bool railSelected(String key) {
+      final container = t.widget<Container>(
+        find
+            .descendant(
+              of: find.byKey(ValueKey(key)),
+              matching: find.byType(Container),
+            )
+            .first,
+      );
+      final border = (container.decoration as BoxDecoration).border as Border;
+      return border.top.color == Colors.white;
+    }
+
+    // Home: JuiceMC is a space (rail), not an ordinary room row.
+    expect(find.text('Home'), findsOneWidget);
+    expect(find.text('JuiceMC'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('space-!juice:matrix.org')),
+      findsOneWidget,
+    );
+
+    // Parent: JuiceMC is a subspace row, rooms filter recursively.
+    await t.tap(find.byKey(const ValueKey('space-!parent:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Parent Space'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('subspace-!juice:matrix.org')),
+      findsOneWidget,
+    );
+    expect(find.text('Space'), findsOneWidget);
+    expect(find.text('Alpha Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsOneWidget);
+    expect(railSelected('space-!parent:matrix.org'), isTrue);
+
+    // Drill: title/filter/highlight move to JuiceMC.
+    await t.tap(find.byKey(const ValueKey('subspace-!juice:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('JuiceMC'), findsOneWidget);
+    expect(find.text('Beta Room'), findsOneWidget);
+    expect(find.text('Alpha Room'), findsNothing);
+    expect(railSelected('space-!juice:matrix.org'), isTrue);
+    expect(railSelected('space-!parent:matrix.org'), isFalse);
+    expect(c.selectedSpaceId, '!juice:matrix.org');
+    expect(find.byTooltip('Back to Parent Space'), findsOneWidget);
+
+    // Back to parent restores its title/filter/highlight.
+    await t.tap(find.byKey(const ValueKey('space-back')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Parent Space'), findsOneWidget);
+    expect(find.text('Alpha Room'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('subspace-!juice:matrix.org')),
+      findsOneWidget,
+    );
+    expect(railSelected('space-!parent:matrix.org'), isTrue);
+    expect(c.selectedSpaceId, '!parent:matrix.org');
+
+    // Drill again, then header Home resets to all rooms.
+    await t.tap(find.byKey(const ValueKey('subspace-!juice:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('JuiceMC'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('space-home-header')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Home'), findsOneWidget);
+    expect(find.text('Alpha Room'), findsOneWidget);
+    expect(find.text('Beta Room'), findsOneWidget);
+    expect(find.text('Outside Room'), findsWidgets);
+    expect(railSelected('space-home'), isTrue);
+    expect(c.selectedSpaceId, isNull);
+
+    // Rail-picked subspace: back uses the hierarchy parent.
+    await t.tap(find.byKey(const ValueKey('space-!juice:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('JuiceMC'), findsOneWidget);
+    expect(find.byTooltip('Back to Parent Space'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('space-back')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('Parent Space'), findsOneWidget);
+    expect(c.selectedSpaceId, '!parent:matrix.org');
+  });
 }
