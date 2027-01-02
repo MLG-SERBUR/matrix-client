@@ -1606,6 +1606,90 @@ void main() {
     expect(find.byKey(const ValueKey('pins-back')), findsOneWidget);
   });
 
+
+  testWidgets('gallery audio/file cells, unloaded audio jump via context',
+      (t) async {
+    t.view.physicalSize = const Size(1400, 1000);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final seen = <String>[];
+    Map<String, dynamic> ev(String id, int ts, Map<String, dynamic> content) =>
+        {
+          'event_id': id,
+          'type': 'm.room.message',
+          'sender': '@mina:matrix.org',
+          'origin_server_ts': ts,
+          'content': content,
+        };
+    final audio = ev(r'$aud', 2000, {
+      'msgtype': 'm.audio',
+      'body': 'voice.ogg',
+      'filename': 'voice.ogg',
+      'url': 'mxc://matrix.org/aud',
+      'info': {'duration': 5000, 'mimetype': 'audio/ogg'},
+    });
+    final c = MatrixClient(request: (method, uri, {json, form, auth = true}) async {
+      seen.add('$method $uri');
+      if (uri.path.contains('/context/')) {
+        return {
+          'start': 's1',
+          'events_before': [
+            ev(r'$before', 1500, {'msgtype': 'm.text', 'body': 'before audio'})
+          ],
+          'event': audio,
+          'events_after': [
+            ev(r'$after', 2500, {'msgtype': 'm.text', 'body': 'after audio'})
+          ],
+        };
+      }
+      throw Exception('unexpected $method $uri');
+    })
+      ..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'rooms': {
+        '!a:matrix.org': {
+          'name': 'General',
+          'timeline': [
+            ev(r'$t1', 1000, {'msgtype': 'm.text', 'body': 'hello'}),
+            audio,
+            ev(r'$file', 3000, {
+              'msgtype': 'm.file',
+              'body': 'notes.pdf',
+              'filename': 'notes.pdf',
+              'url': 'mxc://matrix.org/file',
+              'info': {'size': 1234},
+            }),
+          ],
+        },
+      },
+    });
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('gallery-button')));
+    await t.pumpAndSettle();
+    // Audio/file cells exist with label tiles (no image fetch).
+    expect(find.byKey(const ValueKey(r'gallery-$aud')), findsOneWidget);
+    expect(find.byKey(const ValueKey(r'gallery-$file')), findsOneWidget);
+    expect(find.text('voice.ogg'), findsWidgets);
+    // Message leaves loaded history (sync replace) while the
+    // gallery cell is on screen: tap must /context-fetch it back.
+    c.rooms['!a:matrix.org']!.events.removeWhere((e) => e.id == r'$aud');
+    await t.tap(find.byKey(const ValueKey(r'gallery-$aud')));
+    await t.pumpAndSettle();
+    expect(seen.any((u) => u.contains('/context/%24aud')), isTrue);
+    expect(find.text('Media — General'), findsNothing);
+    expect(find.text('before audio'), findsOneWidget);
+    expect(find.text('after audio'), findsOneWidget);
+    expect(find.textContaining('jumped to message in'), findsOneWidget);
+    expect(find.byKey(const ValueKey('pins-back')), findsOneWidget);
+  });
+
   // PC polish retest (ba2f7aa): search hang, header topic clip,
   // preview crop, double (edited), space title truncation, own
   // Offline presence, '1 rooms', Home rail from Call tab.

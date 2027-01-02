@@ -1034,13 +1034,11 @@ class MxRoom {
     return out;
   }
 
-  /// Gallery items: loaded images/videos/stickers, newest first.
+  /// Gallery items: loaded media (images/videos/stickers/
+  /// audio/files, Elephano parity), newest first.
   List<MxEvent> get mediaItems => [
         for (final e in timelineEvents.reversed)
-          if (!e.redacted &&
-              e.mxc != null &&
-              (e.msgtype == 'm.image' || e.msgtype == 'm.video' || e.isSticker))
-            e,
+          if (!e.redacted && e.mxc != null && e.isMedia) e,
       ];
 
   /// Reactions aggregated by target event id: [(key, count)] in
@@ -1060,6 +1058,14 @@ class MxRoom {
 
   static String _local(String mxid) =>
       mxid.startsWith('@') ? mxid.substring(1).split(':').first : mxid;
+
+  /// Forget dedupe ids for events no longer in [events] (sync
+  /// replace / eviction), so a later /context fetch can re-add
+  /// them instead of deduping the jump target away.
+  void allowReadd(Iterable<String> ids) {
+    final present = {for (final e in events) e.id};
+    _ids.removeWhere((id) => ids.contains(id) && !present.contains(id));
+  }
 
   void addEvents(List<dynamic> raw, {bool prepend = false}) {
     final fresh = <MxEvent>[];
@@ -2533,6 +2539,13 @@ class MatrixClient {
     final j = await _req('GET', uri) as Map<String, dynamic>;
     final room = _room(roomId);
     final wasEmpty = room.events.isEmpty;
+    room.allowReadd([
+      for (final key in ['events_before', 'events_after'])
+        for (final e in (j[key] as List?) ?? [])
+          if (e is Map && e['event_id'] is String) e['event_id'] as String,
+      if (j['event'] is Map && j['event']['event_id'] is String)
+        j['event']['event_id'] as String,
+    ]);
     room.addEvents([
       ...((j['events_before'] as List?) ?? []),
       if (j['event'] is Map) j['event'],

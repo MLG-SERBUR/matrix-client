@@ -472,7 +472,7 @@ class _ShellPageState extends State<ShellPage> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         final room = c.rooms[roomId];
         if (mounted && room != null) {
-          _openThreads(room, rootId: target.threadRootId);
+          _openThreads(room, rootId: target.threadRootId, highlightId: eventId);
         }
       });
       return true;
@@ -548,7 +548,7 @@ class _ShellPageState extends State<ShellPage> {
   /// Threads panel (read-only): thread list for the open room,
   /// tap opens the thread timeline (root context + m.thread
   /// relations). No reply composer — sending stays disabled.
-  void _openThreads(MxRoom room, {String? rootId}) {
+  void _openThreads(MxRoom room, {String? rootId, String? highlightId}) {
     final offset = _timeline.hasClients ? _timeline.position.pixels : 0.0;
     final wasBottom = _pinnedBottom;
     showModalBottomSheet<void>(
@@ -562,6 +562,7 @@ class _ShellPageState extends State<ShellPage> {
           room: room,
           stamp: _stamp,
           initialRootId: rootId,
+          highlightId: highlightId,
           eventBuilder: (e) => _event(room, e,
               inThread: true,
               reactions: room.reactions[e.id] ?? const [],
@@ -2131,13 +2132,14 @@ class _ThreadsPanel extends StatefulWidget {
       required this.stamp,
       required this.eventBuilder,
       required this.onJump,
-      this.initialRootId});
+      this.initialRootId, this.highlightId});
   final MatrixClient client;
   final MxRoom room;
   final String Function(int ts) stamp;
   final Widget Function(MxEvent e) eventBuilder;
   final void Function(String eventId) onJump;
   final String? initialRootId;
+  final String? highlightId;
   @override
   State<_ThreadsPanel> createState() => _ThreadsPanelState();
 }
@@ -2355,6 +2357,17 @@ class _ThreadsPanelState extends State<_ThreadsPanel> {
     ]);
   }
 
+  Widget _threadRow(MxEvent e, Widget child) =>
+      e.id == widget.highlightId
+          ? Container(
+              key: ValueKey('thread-highlight-${e.id}'),
+              decoration: BoxDecoration(
+                  color: const Color(0xFF5B3A8C),
+                  borderRadius: BorderRadius.circular(10)),
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: child)
+          : child;
+
   Widget _threadView() {
     final thread = _openThread;
     final root = thread?.root ?? widget.room.eventById(_openRootId!);
@@ -2364,7 +2377,8 @@ class _ThreadsPanelState extends State<_ThreadsPanel> {
         child: ListView(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           children: [
-            if (root != null) widget.eventBuilder(root),
+            if (root != null)
+              _threadRow(root, widget.eventBuilder(root)),
             if (root == null && !_loadingThread)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 16),
@@ -2383,7 +2397,8 @@ class _ThreadsPanelState extends State<_ThreadsPanel> {
                 child: Text('No replies loaded',
                     style: TextStyle(color: Colors.grey)),
               ),
-            for (final reply in replies) widget.eventBuilder(reply),
+            for (final reply in replies)
+              _threadRow(reply, widget.eventBuilder(reply)),
           ],
         ),
       ),
@@ -2545,6 +2560,32 @@ class _GalleryCellState extends State<_GalleryCell> {
                     Text('Spoiler',
                         style: TextStyle(color: Colors.grey, fontSize: 12)),
                   ])
+            else if ((e.msgtype == 'm.audio' ||
+                    e.msgtype == 'm.file' ||
+                    e.msgtype == 'm.video') &&
+                e.posterMxc == null)
+              // No image thumbnail exists: fetching the audio/
+              // file mxc as an image left a broken cell.
+              Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                Icon(
+                    e.msgtype == 'm.audio'
+                        ? Icons.audiotrack
+                        : e.msgtype == 'm.video'
+                            ? Icons.movie_outlined
+                            : Icons.attach_file,
+                    size: 36,
+                    color: Colors.grey),
+                const SizedBox(height: 6),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Text(e.filename ?? e.body,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style:
+                          const TextStyle(color: Colors.grey, fontSize: 11)),
+                ),
+              ])
             else
               FutureBuilder<Uint8List>(
                 future: _load(),
