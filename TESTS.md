@@ -306,3 +306,9 @@ done (extends rows 41, 75, 107, 108).
 | # | Test | Steps | Expected | Type | Branch |
 |---|---|---|---|---|---|
 | 154 | Timeline image size/quality parity | Same room/media in both apps side by side; wide screenshot, portrait photo, small image, video poster; resize wide/narrow | Both cap display at 420x320 intrinsic aspect (no full-timeline-width stretch, no upscale past intrinsic), thumbnail source/decode at least ~2x display (800x600) so screenshot text is sharp, placeholder reserves exact box with no jump; bound size values are real bindable properties, verified visually on PC not just in code |
+
+## Gallery audio jump (2027-01-01)
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 155 | Gallery audio cell, message not loaded | Open gallery in a room with audio (and file) messages; load older until an audio cell shows; tap it after its message has left loaded history (sync replace / fresh start), and tap an audio cell that is a thread reply | Audio/file cells present with icon+label tile (no broken-image fetch of the audio mxc), spoiler audio covered until reveal; tap context-fetches (`/context`) the unloaded message and lands on it highlighted with back navigation, never "message not in loaded timeline"; thread-reply audio lands in the thread view with that reply highlighted (extends row 140) | A+M | both |
