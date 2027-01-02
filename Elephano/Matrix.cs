@@ -1733,9 +1733,13 @@ public sealed partial class MatrixClient
 
     // Make sure an event (inbox/search hit) is in the local timeline.
     public async Task<bool> EnsureEventAsync(MatrixRoom room, string eventId,
-        CancellationToken ct = default)
+        CancellationToken ct = default, bool force = false)
     {
-        if (room.Timeline.Any(e => e.Id == eventId)) return true;
+        // force: fetch /context even when a copy is loaded — the
+        // loaded copy may have no timeline row (thread reply,
+        // edit) or be a stale sync-replace remnant, and jumping
+        // needs the surrounding context merged in.
+        if (!force && room.Timeline.Any(e => e.Id == eventId)) return true;
         var path = $"/_matrix/client/v3/rooms/{Uri.EscapeDataString(room.Id)}"
             + $"/context/{Uri.EscapeDataString(eventId)}?limit=20";
         var resp = await SendAsync(HttpMethod.Get, path, null, ct);

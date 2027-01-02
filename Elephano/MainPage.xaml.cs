@@ -1881,7 +1881,8 @@ public sealed partial class MainPage : Page
         UpdateTimeline(); // counts may have landed
     }
 
-    private async Task OpenThreadAsync(MatrixRoom room, MatrixEvent root)
+    private async Task OpenThreadAsync(MatrixRoom room, MatrixEvent root,
+        string? highlightEventId = null)
     {
         ShowPanel("🧵 Thread", new UIElement[]
             { Text("Loading thread…") }, "thread");
@@ -1893,9 +1894,11 @@ public sealed partial class MainPage : Page
         var back = new Button { Content = "← All threads" };
         back.Click += (_, _) => _ = LoadThreadsAsync();
         body.Add(back);
-        body.Add(ThreadRow(room, root, isRoot: true));
+        body.Add(ThreadRow(room, root, isRoot: true,
+            highlight: root.Id == highlightEventId));
         foreach (var reply in replies)
-            body.Add(ThreadRow(room, reply, isRoot: false));
+            body.Add(ThreadRow(room, reply, isRoot: false,
+                highlight: reply.Id == highlightEventId));
         if (replies.Count == 0)
             body.Add(Text("No replies loaded for this thread."));
         body.Add(Text("Read-only: replying in threads is disabled "
@@ -1904,7 +1907,8 @@ public sealed partial class MainPage : Page
         if (_current == room) UpdateTimeline();
     }
 
-    private Border ThreadRow(MatrixRoom room, MatrixEvent ev, bool isRoot)
+    private Border ThreadRow(MatrixRoom room, MatrixEvent ev, bool isRoot,
+        bool highlight = false)
     {
         var lines = new StackPanel { Spacing = 2 };
         lines.Children.Add(new TextBlock
@@ -1912,7 +1916,8 @@ public sealed partial class MainPage : Page
             Text = $"{PresenceDot(ev.Sender)}{RoomVm.NameOf(room, ev.Sender)}  "
                 + DateTimeOffset.FromUnixTimeMilliseconds(ev.Ts)
                     .LocalDateTime.ToString("MMM d HH:mm")
-                + (isRoot ? "  · thread root" : ""),
+                + (isRoot ? "  · thread root" : "")
+                + (highlight ? "  ◀ jumped here" : ""),
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = new SolidColorBrush(
                 Windows.UI.Color.FromArgb(255, 0xC9, 0xA7, 0xEB)),
@@ -1929,7 +1934,16 @@ public sealed partial class MainPage : Page
             Foreground = new SolidColorBrush(
                 Windows.UI.Color.FromArgb(255, 0xF1, 0xEA, 0xF9)),
         });
-        if (ev.Mxc != null && !ev.Spoiler)
+        if (ev.Mxc != null && !ev.Spoiler
+            && ev.MsgType is "m.audio" or "m.file"
+            && (ev.MediaMxc == null || ev.Mxc == ev.MediaMxc))
+            lines.Children.Add(new TextBlock
+            {
+                Text = (ev.MsgType == "m.audio" ? "🎵 " : "📎 ")
+                    + (ev.Filename ?? ev.Body),
+                TextWrapping = TextWrapping.Wrap,
+            });
+        else if (ev.Mxc != null && !ev.Spoiler)
         {
             var img = new Image
             {
@@ -1951,7 +1965,9 @@ public sealed partial class MainPage : Page
         lines.Children.Add(jump);
         return new Border
         {
-            Background = new SolidColorBrush(isRoot
+            Background = new SolidColorBrush(highlight
+                ? Windows.UI.Color.FromArgb(255, 0x5B, 0x3A, 0x8C)
+                : isRoot
                 ? Windows.UI.Color.FromArgb(255, 0x3D, 0x2C, 0x55)
                 : Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30)),
             CornerRadius = new CornerRadius(10),
@@ -1974,7 +1990,7 @@ public sealed partial class MainPage : Page
             return;
         }
         var media = room.Timeline
-            .Where(e => e.Mxc != null
+            .Where(e => e.Mxc != null && !e.Redacted && !e.Edited
                 && e.MsgType is "m.image" or "m.video" or "m.file"
                     or "m.sticker" or "m.audio")
             .OrderByDescending(e => e.Ts).ToList();
@@ -2005,7 +2021,26 @@ public sealed partial class MainPage : Page
                     HorizontalAlignment = HorizontalAlignment.Center,
                     Opacity = ev.Spoiler ? 0.35 : 1.0,
                 };
-                cell.Children.Add(img);
+                // Audio/file (and posterless video) have no image
+                // thumbnail: Mxc is the media itself. Loading it
+                // as a bitmap left a blank/broken cell; show a
+                // glyph tile instead. A real thumbnail differs
+                // from MediaMxc (info.thumbnail_url/_file).
+                bool hasThumb = ev.MsgType is "m.image" or "m.sticker"
+                    || (ev.MediaMxc != null && ev.Mxc != ev.MediaMxc);
+                if (hasThumb) cell.Children.Add(img);
+                else cell.Children.Add(new TextBlock
+                {
+                    Text = ev.MsgType switch
+                    {
+                        "m.audio" => "🎵", "m.file" => "📎",
+                        "m.video" => "🎬", _ => "🖼",
+                    },
+                    FontSize = 40, Height = 84,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Opacity = ev.Spoiler ? 0.35 : 1.0,
+                });
                 cell.Children.Add(new TextBlock
                 {
                     Text = (ev.Spoiler ? "🫣 " : "")
@@ -2035,6 +2070,7 @@ public sealed partial class MainPage : Page
                     msg => RenderGallery(msg));
                 Grid.SetColumn(btn, c);
                 grid.Children.Add(btn);
+                if (!hasThumb) continue;
                 var mxc = ev.Mxc!;
                 int width = ev.Spoiler ? 24 : 220;
                 _ = LoadBitmapAsync(mxc, width, fileJson:
@@ -2146,8 +2182,11 @@ public sealed partial class MainPage : Page
         _showRooms = false; // narrow: jump lands on timeline pane
         ApplyLayout();
         SetStatus("jumping…");
+        // An edit has no row of its own; jump to its original.
+        string targetId = ev.Edited && ev.RelatesTo != null
+            ? ev.RelatesTo : ev.Id;
         bool ensured;
-        try { ensured = await _client.EnsureEventAsync(room, ev.Id); }
+        try { ensured = await _client.EnsureEventAsync(room, targetId); }
         catch (Exception ex)
         {
             SetStatus("jump failed: " + HumanError(ex));
@@ -2174,7 +2213,51 @@ public sealed partial class MainPage : Page
         }
         else UpdateTimeline();
         _pinnedBottom = false;
-        if (_rowByEvent.TryGetValue(ev.Id, out var row))
+        // Refresh from the merged timeline: /context may have
+        // supplied thread relation the gallery copy lacked.
+        var target = room.Timeline.FirstOrDefault(e => e.Id == targetId)
+            ?? ev;
+        if (target.ThreadRootId != null && !target.ThreadFallback)
+        {
+            // Thread replies have no main-timeline row, so the
+            // row lookup below always failed ("message not in
+            // loaded timeline") even though the event was
+            // loaded. Context-fetch around it, then land in
+            // the thread view with the reply highlighted.
+            try
+            {
+                await _client.EnsureEventAsync(room, targetId,
+                    force: true);
+                await _client.EnsureEventAsync(room,
+                    target.ThreadRootId);
+            }
+            catch { /* thread view still shows loaded replies */ }
+            var root = room.Timeline.FirstOrDefault(
+                e => e.Id == target.ThreadRootId);
+            if (root != null)
+            {
+                if (origin != null) _backStack.Add(origin);
+                UpdateBackButton();
+                SetStatus($"jumped to thread in {room.Name}"
+                    + " · ← Back returns");
+                await OpenThreadAsync(room, root,
+                    highlightEventId: targetId);
+                return;
+            }
+        }
+        if (!_rowByEvent.ContainsKey(targetId))
+        {
+            // Loaded copy but no row (stale sync replace, edit
+            // fold): force one /context fetch and rebuild.
+            try
+            {
+                if (await _client.EnsureEventAsync(room, targetId,
+                        force: true))
+                    UpdateTimeline();
+            }
+            catch { /* fall through to honest failure */ }
+        }
+        if (_rowByEvent.TryGetValue(targetId, out var row))
         {
             if (origin != null
                 && !(origin.RoomId == room.Id && _backStack.Count > 0
