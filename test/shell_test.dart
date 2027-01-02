@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:eleflant/main.dart';
@@ -556,10 +557,18 @@ void main() {
     final nestedPos =
         t.getTopLeft(find.byKey(const ValueKey('space-!nested:matrix.org')));
     expect(nestedPos.dx, greaterThan(rootPos.dx));
+    // Avatar itself is smaller nested (rail hit area is full
+    // width for both).
     expect(
-        t.getSize(find.byKey(const ValueKey('space-!nested:matrix.org'))).width,
+        t
+            .getSize(find.descendant(
+                of: find.byKey(const ValueKey('space-!nested:matrix.org')),
+                matching: find.byType(CircleAvatar)))
+            .width,
         lessThan(t
-            .getSize(find.byKey(const ValueKey('space-!root:matrix.org')))
+            .getSize(find.descendant(
+                of: find.byKey(const ValueKey('space-!root:matrix.org')),
+                matching: find.byType(Image)))
             .width));
     // Pick Root: header names it, Subspaces/Rooms sections, list =
     // its rooms incl. nested subspace's, outside room gone, and
@@ -1590,5 +1599,201 @@ void main() {
     expect(find.text('Media — General'), findsNothing);
     expect(find.text('first photo'), findsOneWidget);
     expect(find.byKey(const ValueKey('pins-back')), findsOneWidget);
+  });
+
+  // PC polish retest (ba2f7aa): search hang, header topic clip,
+  // preview crop, double (edited), space title truncation, own
+  // Offline presence, '1 rooms', Home rail from Call tab.
+  testWidgets('polish retest bugs', (t) async {
+    t.view.physicalSize = const Size(1280, 900);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    final png = base64Decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=');
+    const topic = 'Rules in short:\n1. Respect others.\n'
+        '2. Profanity, obscenity, vulgarity, etc. is prohibited.\n'
+        '3. Spamming and unsolicited advertising are prohibited.';
+    final c = MatrixClient(
+      mediaRequest: (uri, {required auth}) async => png,
+      request: (method, uri, {json, form, auth = true}) {
+        if (uri.path.contains('preview_url')) {
+          return Future.value({
+            'og:title': 'Migration · Discussion #2399',
+            'og:description': 'Is it possible to migrate?',
+            'og:site_name': 'GitHub',
+            'og:image': 'mxc://matrix.org/og',
+          });
+        }
+        if (uri.path.endsWith('/search')) {
+          return Completer<dynamic>().future; // server search hangs
+        }
+        throw Exception('unexpected $uri');
+      },
+    )..autoSync = false;
+    c.session = Session(
+        baseUrl: 'https://matrix-client.matrix.org',
+        accessToken: 'x',
+        deviceId: 'D',
+        userId: '@me:matrix.org');
+    c.applySync({
+      'presence': {
+        'events': [
+          {
+            'type': 'm.presence',
+            'sender': '@me:matrix.org',
+            'content': {'user_id': '@me:matrix.org', 'presence': 'offline'},
+          },
+        ],
+      },
+      'rooms': {
+        '!gp:matrix.org': {
+          'name': 'GriefPrevention',
+          'required_state': [
+            {
+              'type': 'm.room.create',
+              'state_key': '',
+              'content': {'type': 'm.space'}
+            },
+            {
+              'type': 'm.room.topic',
+              'state_key': '',
+              'content': {'topic': 'Official GriefPrevention Matrix.org space'}
+            },
+            {
+              'type': 'm.space.child',
+              'state_key': '!room:matrix.org',
+              'content': {
+                'via': ['matrix.org']
+              }
+            },
+          ],
+          'timeline': [],
+        },
+        '!room:matrix.org': {
+          'name': 'GriefPrevention',
+          'required_state': [
+            {
+              'type': 'm.room.topic',
+              'state_key': '',
+              'content': {'topic': topic}
+            },
+            {
+              'type': 'm.room.member',
+              'state_key': '@me:matrix.org',
+              'content': {'membership': 'join', 'displayname': 'Me'}
+            },
+          ],
+          'timeline': [
+            {
+              'event_id': r'$edit',
+              'type': 'm.room.message',
+              'sender': '@me:matrix.org',
+              'origin_server_ts': 1000,
+              'content': {
+                'msgtype': 'm.text',
+                'body': '* Wow a test server admin wow (edited)',
+                'm.new_content': {
+                  'msgtype': 'm.text',
+                  'body': 'Wow a test server admin wow (edited)'
+                },
+                'm.relates_to': {'rel_type': 'm.replace', 'event_id': r'$orig'},
+              }
+            },
+            {
+              'event_id': r'$link',
+              'type': 'm.room.message',
+              'sender': '@mina:matrix.org',
+              'origin_server_ts': 2000,
+              'content': {
+                'msgtype': 'm.text',
+                'body': 'posted https://github.com/example/discussions/2399'
+              }
+            },
+          ],
+        },
+      },
+    });
+    c.lastSyncAt = DateTime.now();
+    await t
+        .pumpWidget(MaterialApp(home: ShellPage(client: c, onLogout: () {})));
+    await t.pump();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 100));
+
+    // Header: room name visible, multiline topic one clipped line
+    // between name and sync status, no overlap.
+    final topicText = t.widget<Text>(find.text(topic));
+    expect(topicText.maxLines, 1);
+    final topicRect = t.getRect(find.text(topic));
+    expect(topicRect.height, lessThan(20));
+    expect(find.byTooltip(topic), findsOneWidget);
+    // (edited) once: bridge body marker stripped, shell label kept.
+    expect(find.text('Wow a test server admin wow'), findsOneWidget);
+    expect(find.text('(edited)'), findsOneWidget);
+    expect(find.textContaining('admin wow (edited)'), findsNothing);
+    // Link preview image wide + contain, inside the card.
+    final card = find.byKey(const ValueKey(
+        'link-preview-https://github.com/example/discussions/2399'));
+    expect(card, findsOneWidget);
+    final img = t
+        .widget<Image>(find.descendant(of: card, matching: find.byType(Image)));
+    expect(img.fit, BoxFit.contain);
+    expect(img.width, greaterThan(img.height!));
+    expect(
+        t
+            .getRect(find.descendant(of: card, matching: find.byType(Image)))
+            .right,
+        lessThanOrEqualTo(t.getRect(card).right));
+    // Own presence dot online while synced, not server Offline.
+    expect(find.byKey(const ValueKey('presence-online')), findsWidgets);
+    expect(find.byKey(const ValueKey('presence-offline')), findsNothing);
+
+    // Pick the space: status grammar + title fits untruncated.
+    await t.tap(find.byKey(const ValueKey('space-!gp:matrix.org')));
+    await t.pump();
+    await t.pump();
+    expect(find.text('space: GriefPrevention · 1 room'), findsOneWidget);
+    expect(find.textContaining('1 rooms'), findsNothing);
+    final title = find.byWidgetPredicate((w) =>
+        w is Text && w.data == 'GriefPrevention' && w.style?.fontSize == 19);
+    expect(title, findsOneWidget);
+    // Test font is 1em/glyph, so assert the width the title gets
+    // (was ~136px, truncating GriefPrevention; now >160px) plus
+    // the full-name tooltip for genuinely long names.
+    expect(t.getSize(title).width, greaterThan(160));
+    expect(find.byTooltip('GriefPrevention'), findsWidgets);
+
+    // Search 'lamp' with a hanging server search: room list stays
+    // while searching, then honest scoped no-results.
+    await t.enterText(find.byType(TextField).first, 'lamp');
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.text('Searching…'), findsOneWidget);
+    expect(find.text('GriefPrevention'), findsWidgets);
+    await t.pump(MatrixClient.searchTimeout + const Duration(seconds: 1));
+    await t.pump();
+    expect(find.text('Searching…'), findsNothing);
+    expect(find.text('No results in GriefPrevention.'), findsOneWidget);
+    await t.tap(find.byTooltip('Clear search'));
+    await t.pump();
+    expect(find.text('No results in GriefPrevention.'), findsNothing);
+
+    // Home rail from Call tab, tapping the rail edge beside the
+    // circle (dead area before), returns to chats/Home.
+    await t.tap(find.byTooltip('Call').first);
+    await t.pump();
+    expect(find.text('No active call — GriefPrevention'), findsOneWidget);
+    final homeRect = t.getRect(find.byKey(const ValueKey('space-home')));
+    await t.tapAt(Offset(4, homeRect.center.dy));
+    await t.pump();
+    expect(find.textContaining('No active call'), findsNothing);
+    expect(find.text('Home'), findsOneWidget);
+    expect(c.selectedSpaceId, isNull);
+
+    // Settings: own presence Online while synced.
+    await t.tap(find.byTooltip('Settings').first);
+    await t.pump();
+    expect(find.textContaining('Online'), findsOneWidget);
+    expect(find.textContaining('Offline'), findsNothing);
   });
 }

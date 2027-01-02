@@ -199,10 +199,12 @@ class _ShellPageState extends State<ShellPage> {
       _tab = 0;
       _query = '';
       _searchHits = null;
+      _searching = false;
+      _searchSeq++;
       _searchDebounce?.cancel();
       _searchController.clear();
       _showRoomList = narrow;
-      _status = spaceId == null ? null : 'space: ${_space?.displayName ?? ''}';
+      _status = spaceId == null ? null : _spaceStatus();
     });
     c.selectedSpaceId = spaceId;
     final visible = _visibleRooms;
@@ -227,14 +229,32 @@ class _ShellPageState extends State<ShellPage> {
           _select(_visibleRooms.first.id, jumpBottom: true);
           if (narrow) setState(() => _showRoomList = true);
         }
-        setState(() => _status =
-            'space: ${_space?.displayName ?? ''} · ${_visibleRooms.length} rooms');
+        setState(() => _status = _spaceStatus());
       }).catchError((Object e) {
         if (mounted && _spaceId == spaceId) {
           setState(() => _status = 'space load failed: $e');
         }
       });
     }
+  }
+
+  String _spaceStatus() {
+    final n = _visibleRooms.length;
+    return 'space: ${_space?.displayName ?? ''} · $n '
+        '${n == 1 ? 'room' : 'rooms'}';
+  }
+
+  /// Own presence: sliding sync never sets it, so the server
+  /// reports us Offline while the app is open and synced. Derive
+  /// it from sync state instead of fetching/showing that.
+  MxPresence? _presenceFor(String? userId) {
+    if (userId == null) return null;
+    if (userId == c.session?.userId) {
+      return (c.lastSyncAt != null && c.lastError == null)
+          ? const MxPresence('online')
+          : null;
+    }
+    return c.presence[userId];
   }
 
   /// Drill into a subspace row: filter/title/rail highlight move
@@ -495,7 +515,6 @@ class _ShellPageState extends State<ShellPage> {
         for (final e in room.events.reversed.take(80)) e.sender,
       for (final r in _visibleRooms)
         if (c.directPeer(r.id) != null) c.directPeer(r.id)!,
-      if (c.session!.userId.isNotEmpty) c.session!.userId,
     ]);
   }
 
@@ -741,32 +760,39 @@ class _ShellPageState extends State<ShellPage> {
         padding: const EdgeInsets.symmetric(vertical: 4),
         child: Tooltip(
           message: tooltip,
+          // Full rail width is tappable, not just the circle:
+          // clicking beside Home/space avatars did nothing.
           child: InkWell(
             key: key,
-            customBorder: const CircleBorder(),
+            borderRadius: BorderRadius.circular(12),
             onTap: onTap,
-            child: Container(
-              padding: const EdgeInsets.all(2),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: selected ? const Color(0xFF3D2C55) : Colors.transparent,
-                border: Border.all(
-                  color: selected ? Colors.white : Colors.transparent,
-                  width: 2,
-                ),
-              ),
-              child: Stack(clipBehavior: Clip.none, children: [
-                child,
-                if (unread > 0)
-                  Positioned(
-                    right: -4,
-                    bottom: -2,
-                    child: Badge(
-                      backgroundColor: const Color(0xFF8E6CC8),
-                      label: Text('$unread'),
-                    ),
+            child: SizedBox(
+              width: 68,
+              child: Center(
+                  child: Container(
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color:
+                      selected ? const Color(0xFF3D2C55) : Colors.transparent,
+                  border: Border.all(
+                    color: selected ? Colors.white : Colors.transparent,
+                    width: 2,
                   ),
-              ]),
+                ),
+                child: Stack(clipBehavior: Clip.none, children: [
+                  child,
+                  if (unread > 0)
+                    Positioned(
+                      right: -4,
+                      bottom: -2,
+                      child: Badge(
+                        backgroundColor: const Color(0xFF8E6CC8),
+                        label: Text('$unread'),
+                      ),
+                    ),
+                ]),
+              )),
             ),
           ),
         ),
@@ -778,8 +804,7 @@ class _ShellPageState extends State<ShellPage> {
       mxc: r.avatarMxc,
       radius: radius,
       // DM rooms carry the peer's presence dot.
-      presence:
-          c.directPeer(r.id) == null ? null : c.presence[c.directPeer(r.id)]);
+      presence: _presenceFor(c.directPeer(r.id)));
 
   Widget _roomList() {
     final space = _space;
@@ -796,25 +821,36 @@ class _ShellPageState extends State<ShellPage> {
               if (space != null) ...[
                 IconButton(
                   key: const ValueKey('space-back'),
+                  style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size(36, 36),
+                      padding: EdgeInsets.zero),
                   icon: const Icon(Icons.arrow_back),
                   tooltip: _spaceStack.isNotEmpty
                       ? 'Back to ${c.rooms[_spaceStack.last]?.displayName ?? 'Home'}'
                       : 'Back to ${c.parentSpaceOf(space.id)?.displayName ?? 'Home'}',
                   onPressed: _backToParent,
                 ),
-                _avatar(space, radius: 16),
-                const SizedBox(width: 8),
+                _avatar(space, radius: 14),
+                const SizedBox(width: 6),
               ],
               Expanded(
-                child: Text(space?.displayName ?? 'Home',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 20, fontWeight: FontWeight.w700)),
+                child: Tooltip(
+                  message: space?.displayName ?? 'Home',
+                  child: Text(space?.displayName ?? 'Home',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 19, fontWeight: FontWeight.w700)),
+                ),
               ),
               if (space != null)
                 IconButton(
                   key: const ValueKey('space-home-header'),
+                  style: IconButton.styleFrom(
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: const Size(36, 36),
+                      padding: EdgeInsets.zero),
                   icon: const Icon(Icons.home),
                   tooltip: 'Home',
                   onPressed: () => _selectSpace(null),
@@ -829,10 +865,13 @@ class _ShellPageState extends State<ShellPage> {
                 alignment: Alignment.centerLeft,
                 child: Padding(
                   padding: const EdgeInsets.only(top: 2, bottom: 4),
-                  child: Text(space.topic!,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.grey)),
+                  child: Tooltip(
+                    message: space.topic!,
+                    child: Text(space.topic!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.grey)),
+                  ),
                 ),
               ),
             TextField(
@@ -970,6 +1009,7 @@ class _ShellPageState extends State<ShellPage> {
   }
 
   void _onSearchChanged(String v) {
+    _searchSeq++; // any in-flight search is now stale
     setState(() {
       _query = v;
       _searchHits = null;
@@ -1013,34 +1053,72 @@ class _ShellPageState extends State<ShellPage> {
                     e.previewText.toLowerCase().contains(q)))
               (r.id, e),
     ].take(100).toList();
-    if (roomHits.isEmpty && hits.isEmpty) {
+    if (roomHits.isEmpty && hits.isEmpty && !_searching) {
       return Center(
-          child: Text(_searching ? 'Searching…' : 'No results.',
-              style: const TextStyle(color: Colors.grey)));
+          child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Text(
+            _space == null
+                ? 'No results.'
+                : 'No results in ${_space!.displayName}.',
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: Colors.grey)),
+      ));
     }
-    return ListView(children: [
-      for (final r in roomHits)
-        ListTile(
-          leading: _avatar(r),
-          title:
-              Text(r.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle:
-              Text(r.preview, maxLines: 1, overflow: TextOverflow.ellipsis),
-          onTap: () => _select(r.id, jumpBottom: true),
+    // While the server search runs (bounded by
+    // MatrixClient.searchTimeout) local hits show at once and,
+    // with none, the room list stays instead of a blank pane
+    // with only 'Searching…'.
+    return Column(children: [
+      if (_searching)
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 10, 16, 2),
+          child: Row(children: [
+            SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2)),
+            SizedBox(width: 10),
+            Text('Searching…', style: TextStyle(color: Colors.grey)),
+          ]),
         ),
-      for (final (roomId, e) in hits)
-        ListTile(
-          leading: c.rooms[roomId] == null ? null : _avatar(c.rooms[roomId]!),
-          title: Text(c.rooms[roomId]?.displayName ?? roomId,
-              maxLines: 1, overflow: TextOverflow.ellipsis),
-          subtitle: Text(
-              '${c.rooms[roomId]?.memberNames[e.sender] ?? (e.sender.startsWith('@') ? e.sender.substring(1).split(':').first : e.sender)}: ${e.previewText}',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis),
-          trailing: Text(_stamp(e.ts),
-              style: const TextStyle(color: Colors.grey, fontSize: 12)),
-          onTap: () => _jumpTo(roomId, e.id),
-        ),
+      Expanded(
+          child: ListView(children: [
+        if (roomHits.isEmpty && hits.isEmpty) ...[
+          _sectionHeader('Rooms'),
+          for (final r in _visibleRooms)
+            ListTile(
+              leading: _avatar(r),
+              title: Text(r.displayName,
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle:
+                  Text(r.preview, maxLines: 1, overflow: TextOverflow.ellipsis),
+              onTap: () => _select(r.id, jumpBottom: true),
+            ),
+        ],
+        for (final r in roomHits)
+          ListTile(
+            leading: _avatar(r),
+            title: Text(r.displayName,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle:
+                Text(r.preview, maxLines: 1, overflow: TextOverflow.ellipsis),
+            onTap: () => _select(r.id, jumpBottom: true),
+          ),
+        for (final (roomId, e) in hits)
+          ListTile(
+            leading: c.rooms[roomId] == null ? null : _avatar(c.rooms[roomId]!),
+            title: Text(c.rooms[roomId]?.displayName ?? roomId,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+                '${c.rooms[roomId]?.memberNames[e.sender] ?? (e.sender.startsWith('@') ? e.sender.substring(1).split(':').first : e.sender)}: ${e.previewText}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis),
+            trailing: Text(_stamp(e.ts),
+                style: const TextStyle(color: Colors.grey, fontSize: 12)),
+            onTap: () => _jumpTo(roomId, e.id),
+          ),
+      ])),
     ]);
   }
 
@@ -1118,7 +1196,7 @@ class _ShellPageState extends State<ShellPage> {
     }
     final narrow = MediaQuery.sizeOf(context).width <= 760;
     final dmPeer = c.directPeer(room.id);
-    final dmPresence = dmPeer == null ? null : c.presence[dmPeer];
+    final dmPresence = _presenceFor(dmPeer);
     final subtitle = room.encrypted
         ? '🔒 Encrypted'
         : dmPresence != null
@@ -1139,17 +1217,32 @@ class _ShellPageState extends State<ShellPage> {
           _avatar(room),
           const SizedBox(width: 10),
           Expanded(
-            child:
-                Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(room.displayName, overflow: TextOverflow.ellipsis),
-              if (subtitle.isNotEmpty)
-                Text(subtitle,
-                    style: const TextStyle(fontSize: 12),
-                    overflow: TextOverflow.ellipsis),
-              Text(_syncStatus,
-                  style: const TextStyle(fontSize: 11, color: Colors.grey),
-                  overflow: TextOverflow.ellipsis),
-            ]),
+            child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // One line each: a multiline topic used to
+                  // overflow the 64px bar, clipping the room
+                  // name off the top and overlapping the
+                  // timeline. Full text stays in the tooltip.
+                  Tooltip(
+                    message: room.displayName,
+                    child: Text(room.displayName,
+                        maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ),
+                  if (subtitle.isNotEmpty)
+                    Tooltip(
+                      message: subtitle,
+                      child: Text(subtitle,
+                          style: const TextStyle(fontSize: 12),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis),
+                    ),
+                  Text(_syncStatus,
+                      style: const TextStyle(fontSize: 11, color: Colors.grey),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis),
+                ]),
           ),
         ]),
         actions: [
@@ -1449,7 +1542,7 @@ class _ShellPageState extends State<ShellPage> {
               name: displayName,
               mxc: room.memberAvatars[e.sender],
               radius: 18,
-              presence: c.presence[e.sender]),
+              presence: _presenceFor(e.sender)),
         const SizedBox(width: 10),
         Expanded(
           child:
@@ -1913,8 +2006,8 @@ class _ShellPageState extends State<ShellPage> {
               title: Text(c.session?.userId ?? ''),
               subtitle: Text([
                 c.session?.baseUrl ?? '',
-                if (c.presence[c.session?.userId] != null)
-                  c.presence[c.session?.userId]!.label,
+                if (_presenceFor(c.session?.userId) != null)
+                  _presenceFor(c.session?.userId)!.label,
               ].where((s) => s.isNotEmpty).join(' · '))),
           ListTile(
               leading: const Icon(Icons.cloud_outlined),
@@ -3256,12 +3349,19 @@ class _PreviewImageState extends State<_PreviewImage> {
         builder: (_, snap) => snap.hasData
             ? ClipRRect(
                 borderRadius: BorderRadius.circular(8),
-                child: Image.memory(snap.data!,
-                    width: 96,
-                    height: 96,
-                    fit: BoxFit.cover,
-                    cacheWidth: 192,
-                    errorBuilder: (_, __, ___) => const SizedBox.shrink()),
+                // OG images are wide (~1.91:1); a square cover-crop
+                // cut their left/right text off. Wide box, contain.
+                child: Container(
+                  width: 144,
+                  height: 80,
+                  color: const Color(0xFF171021),
+                  child: Image.memory(snap.data!,
+                      width: 144,
+                      height: 80,
+                      fit: BoxFit.contain,
+                      cacheWidth: 288,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink()),
+                ),
               )
             : const SizedBox.shrink(),
       );

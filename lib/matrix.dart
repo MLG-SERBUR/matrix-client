@@ -381,6 +381,14 @@ class MxEvent {
   /// renders separately (Elephano parity).
   String get displayBody {
     var text = (_newContent?['body'] as String?) ?? body;
+    // Bridges append a literal '(edited)' to the replacement
+    // body; the shell adds its own marker, so strip the body's
+    // trailing one(s) or it shows twice.
+    if (edited) {
+      while (RegExp(r'\s*\(edited\)\s*$').hasMatch(text)) {
+        text = text.replaceFirst(RegExp(r'\s*\(edited\)\s*$'), '');
+      }
+    }
     if (replyToId != null && text.startsWith('> ')) {
       final lines = text.split('\n');
       var i = 0;
@@ -2268,10 +2276,16 @@ class MatrixClient {
     });
   }
 
+  /// Server search gets this long before the UI falls back to
+  /// local results / honest no-results; matrix.org search can
+  /// hang far longer than anyone will wait at a spinner.
+  static const searchTimeout = Duration(seconds: 8);
+
   /// Server-side message search (POST /search), as Elephano does;
   /// loaded-timeline search alone misses everything unloaded.
   /// Returns (roomId, event) hits, newest first. Rooms are created
-  /// as shells when sliding sync has not delivered them.
+  /// as shells when sliding sync has not delivered them. Throws
+  /// [TimeoutException] after [searchTimeout].
   Future<List<(String, MxEvent)>> searchMessages(String term,
       {int limit = 30}) async {
     final s = session!;
@@ -2285,7 +2299,7 @@ class MatrixClient {
               'filter': {'limit': limit},
             },
           },
-        }) as Map<String, dynamic>;
+        }).timeout(searchTimeout) as Map<String, dynamic>;
     final results = (((j['search_categories'] as Map?)?['room_events']
             as Map?)?['results'] as List?) ??
         [];
