@@ -70,10 +70,27 @@ public static class TokenStore
     }
 }
 
+public sealed record PollAnswer(string Id, string Text);
 public sealed record MatrixEvent(string Id, string Sender, string Type, string Body,
     string? Mxc, long Ts, string? ReplyTo, string? RelatesTo, string? ReactionKey,
     string? MsgType = null, string? MediaMxc = null,
-    string? RoomId = null, bool MentionsMe = false);
+    string? RoomId = null, bool MentionsMe = false,
+    // Threads (MSC3440): root event id when this is a thread
+    // reply; ThreadFallback = is_falling_back reply that also
+    // belongs in the main timeline.
+    string? ThreadRootId = null, bool ThreadFallback = false,
+    // Polls (MSC3381, both m.poll.* and org.matrix.msc3381.poll.*):
+    // start carries question/answers, response carries selections
+    // and RelatesTo = poll event id. Read-only: voting disabled.
+    string? PollQuestion = null, List<PollAnswer>? PollAnswers = null,
+    int PollMaxSelections = 1, bool PollUndisclosed = false,
+    List<string>? PollSelections = null,
+    // Custom emoji (MSC2545): (mxc, :shortcode:) from
+    // formatted_body emoticon <img> tags. Spoiler (MSC2010 text /
+    // MSC4193 media). FirstUrl feeds preview_url link previews.
+    List<(string Mxc, string Alt)>? Emoticons = null,
+    bool Spoiler = false, string SpoilerReason = "",
+    string? FirstUrl = null);
 public sealed class MatrixRoom
 {
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
@@ -102,6 +119,14 @@ public sealed class MatrixRoom
     // (newest pin last, per spec append convention).
     public List<string> PinnedEventIds = new();
     public string? ReadReceiptEventId;
+    // Read receipts for everyone (receipts extension): event id
+    // -> user ids whose m.read/m.read.private sits there.
+    public Dictionary<string, List<string>> ReceiptsByEvent = new();
+    // Room image pack (MSC2545): shortcode (no colons) -> mxc.
+    public Dictionary<string, string> Emotes = new();
+    // Thread reply counts from /threads unsigned relations,
+    // keyed by root event id (loaded replies may be fewer).
+    public Dictionary<string, int> ThreadCounts = new();
     public string? PrevBatch;
     public long LastTs;
 }
@@ -114,6 +139,16 @@ public sealed class MatrixClient
     // Sender avatar mxc by user id, from m.room.member state
     // ($LAZY required_state + timeline member events).
     public Dictionary<string, string> UserAvatars { get; } = new();
+    // Presence by user id: ("online"/"unavailable"/"offline",
+    // last_active_ago ms or -1, status_msg). Filled from
+    // /presence/{user}/status polls (simplified sliding sync has
+    // no presence extension) and any m.presence that arrives.
+    public Dictionary<string, (string State, long LastActiveAgo,
+        string StatusMsg)> Presence { get; } = new();
+    private readonly Dictionary<string, DateTime> _presenceAt = new();
+    public sealed record LinkPreview(string Url, string Title,
+        string Description, string? ImageMxc, string SiteName);
+    private readonly Dictionary<string, LinkPreview?> _previewCache = new();
     private string? _pos;
     private string? _subscribed;
     private string? _subscribedSpace;
@@ -341,6 +376,7 @@ public sealed class MatrixClient
         catch { }
         TokenStore.Clear();
         Session = new(); Rooms.Clear(); _pos = null;
+        Presence.Clear(); _presenceAt.Clear(); _previewCache.Clear();
         _classifyCache.Clear(); _classifyOrder.Clear();
         _classifyInFlight.Clear();
     }
@@ -394,6 +430,8 @@ public sealed class MatrixClient
             new[] { "m.room.encryption", "" },
             new[] { "m.room.canonical_alias", "" },
             new[] { "m.room.pinned_events", "" },
+            new[] { "im.ponies.room_emotes", "" },
+            new[] { "m.room.image_pack", "*" },
             new[] { "m.space.child", "*" },
             new[] { "m.room.member", "$LAZY" },
         };
@@ -448,11 +486,47 @@ public sealed class MatrixClient
             && ext.TryGetProperty("receipts", out var rec)
             && rec.TryGetProperty("rooms", out var recRooms))
             foreach (var rp in recRooms.EnumerateObject())
-                if (Rooms.TryGetValue(rp.Name, out var room)
-                    && rp.Value.TryGetProperty(Session.UserId, out var mine)
-                    && mine.TryGetProperty("m.read", out var read)
-                    && read.TryGetProperty("event_id", out var eid))
-                    room.ReadReceiptEventId = eid.GetString();
+            {
+                if (!Rooms.TryGetValue(rp.Name, out var room)) continue;
+                // Everyone's receipts, not just ours: the timeline
+                // shows "Seen by …" under the message each user
+                // last read. Extension payloads are deltas, so a
+                // user moves: drop them from their old event.
+                foreach (var user in rp.Value.EnumerateObject())
+                {
+                    string? at = null;
+                    foreach (var kind in new[] { "m.read", "m.read.private" })
+                        if (user.Value.TryGetProperty(kind, out var r)
+                            && r.TryGetProperty("event_id", out var eid)
+                            && eid.ValueKind == JsonValueKind.String)
+                            at = eid.GetString();
+                    if (at == null) continue;
+                    foreach (var list in room.ReceiptsByEvent.Values)
+                        list.Remove(user.Name);
+                    if (!room.ReceiptsByEvent.TryGetValue(at, out var users))
+                        room.ReceiptsByEvent[at] = users = new();
+                    users.Add(user.Name);
+                    if (user.Name == Session.UserId)
+                        room.ReadReceiptEventId = at;
+                }
+                if (!changed.Contains(rp.Name)) changed.Add(rp.Name);
+            }
+        // m.presence, if a server ever sends it in sync.
+        if (root.TryGetProperty("presence", out var pres)
+            && pres.TryGetProperty("events", out var presEvents))
+            foreach (var ev in presEvents.EnumerateArray())
+                if (ev.TryGetProperty("type", out var pt)
+                    && pt.GetString() == "m.presence"
+                    && ev.TryGetProperty("sender", out var ps)
+                    && ev.TryGetProperty("content", out var pc))
+                    Presence[ps.GetString()!] = (
+                        pc.TryGetProperty("presence", out var pv)
+                            ? pv.GetString() ?? "offline" : "offline",
+                        pc.TryGetProperty("last_active_ago", out var la)
+                            && la.ValueKind == JsonValueKind.Number
+                            ? la.GetInt64() : -1,
+                        pc.TryGetProperty("status_msg", out var sm)
+                            ? sm.GetString() ?? "" : "");
         return changed;
     }
 
@@ -538,6 +612,20 @@ public sealed class MatrixClient
                         .Where(id => id.Length > 0).Distinct().ToList()
                     : new List<string>();
                 break;
+            case "im.ponies.room_emotes":
+            case "m.room.image_pack":
+                // MSC2545 pack: images {shortcode: {url, usage}}.
+                // Shortcodes arrive with or without colons.
+                if (content.ValueKind == JsonValueKind.Object
+                    && content.TryGetProperty("images", out var images)
+                    && images.ValueKind == JsonValueKind.Object)
+                    foreach (var img in images.EnumerateObject())
+                        if (img.Value.ValueKind == JsonValueKind.Object
+                            && img.Value.TryGetProperty("url", out var iu)
+                            && iu.ValueKind == JsonValueKind.String
+                            && iu.GetString() is { Length: > 0 } mxc)
+                            room.Emotes[img.Name.Trim(':')] = mxc;
+                break;
             case "m.room.member":
                 if (ev.TryGetProperty("state_key", out var mk)
                     && mk.GetString() is { Length: > 0 } userId)
@@ -572,40 +660,193 @@ public sealed class MatrixClient
         }
     }
 
+    private static bool IsPollStart(string t) =>
+        t is "org.matrix.msc3381.poll.start" or "m.poll.start";
+    private static bool IsPollResponse(string t) =>
+        t is "org.matrix.msc3381.poll.response" or "m.poll.response";
+    private static bool IsPollEnd(string t) =>
+        t is "org.matrix.msc3381.poll.end" or "m.poll.end";
+    public static bool IsPoll(string t) =>
+        IsPollStart(t) || IsPollResponse(t) || IsPollEnd(t);
+
+    // MSC1767 text object: {"m.text": "…"} or the unstable
+    // org.matrix.msc1767.text key, sometimes a plain string.
+    private static string? PollText(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.String) return el.GetString();
+        if (el.ValueKind != JsonValueKind.Object) return null;
+        foreach (var key in new[] { "m.text", "org.matrix.msc1767.text",
+                     "body" })
+            if (el.TryGetProperty(key, out var v)
+                && v.ValueKind == JsonValueKind.String)
+                return v.GetString();
+        return null;
+    }
+
     private MatrixEvent? ParseEvent(JsonElement ev)
     {
         var type = ev.GetProperty("type").GetString()!;
-        var content = ev.TryGetProperty("content", out var c) ? c : default;
+        var content = ev.TryGetProperty("content", out var c)
+            && c.ValueKind == JsonValueKind.Object ? c : default;
         string body = "", mxc = null!, mediaMxc = null!;
         string? msgtype = null;
         string? replyTo = null, relatesTo = null, reactionKey = null;
+        string? threadRoot = null; bool threadFallback = false;
+        string? pollQuestion = null; List<PollAnswer>? pollAnswers = null;
+        int pollMax = 1; bool pollUndisclosed = false;
+        List<string>? pollSelections = null;
+        List<(string, string)>? emoticons = null;
+        bool spoiler = false; string spoilerReason = "";
+        string? firstUrl = null;
         bool mentionsMe = false;
-        if (type == "m.room.message")
+        string? Str(JsonElement o, string key) =>
+            o.ValueKind == JsonValueKind.Object
+            && o.TryGetProperty(key, out var v)
+            && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+        // Relations shared by messages/stickers/polls: thread
+        // (MSC3440), reply fallback, poll reference.
+        if (content.ValueKind == JsonValueKind.Object
+            && content.TryGetProperty("m.relates_to", out var rel)
+            && rel.ValueKind == JsonValueKind.Object)
         {
-            body = content.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
+            var relType = Str(rel, "rel_type");
+            if (relType == "m.thread")
+            {
+                threadRoot = Str(rel, "event_id");
+                threadFallback = rel.TryGetProperty("is_falling_back", out var fb)
+                    && fb.ValueKind == JsonValueKind.True;
+            }
+            if (rel.TryGetProperty("m.in_reply_to", out var irt))
+                replyTo = Str(irt, "event_id");
+            if (type == "m.reaction" || IsPollResponse(type) || IsPollEnd(type))
+            {
+                relatesTo = Str(rel, "event_id");
+                reactionKey = Str(rel, "key");
+            }
+        }
+        // Spoiler media (MSC4193) and variants seen in the wild.
+        if (content.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var key in new[] { "org.matrix.msc4193.spoiler",
+                         "m.spoiler", "spoiler" })
+                if (content.TryGetProperty(key, out var sp)
+                    && sp.ValueKind == JsonValueKind.True) spoiler = true;
+            if (content.TryGetProperty("info", out var inf)
+                && inf.ValueKind == JsonValueKind.Object
+                && inf.TryGetProperty("org.matrix.msc4193.spoiler", out var isp)
+                && isp.ValueKind == JsonValueKind.True) spoiler = true;
+        }
+
+        if (type == "m.room.message" || type == "m.sticker")
+        {
+            body = Str(content, "body") ?? "";
             if (body.Length == 0 && ev.TryGetProperty("unsigned", out var un)
                 && un.TryGetProperty("redacted_because", out _))
                 body = "🗑 Message deleted";
-            msgtype = content.TryGetProperty("msgtype", out var mt) ? mt.GetString() : null;
-            if (content.TryGetProperty("url", out var u)) { mxc = u.GetString()!; mediaMxc = mxc; }
+            msgtype = type == "m.sticker" ? "m.sticker" : Str(content, "msgtype");
+            if (Str(content, "url") is { } u) { mxc = u; mediaMxc = u; }
             // Videos/files: render info.thumbnail_url, not the media itself.
-            if (msgtype != "m.image" && content.TryGetProperty("info", out var info)
-                && info.TryGetProperty("thumbnail_url", out var tu))
-                mxc = tu.GetString()!;
-            if (content.TryGetProperty("m.relates_to", out var rel)
-                && rel.TryGetProperty("m.in_reply_to", out var irt))
-                replyTo = irt.GetProperty("event_id").GetString();
+            if (msgtype != "m.image" && msgtype != "m.sticker"
+                && content.TryGetProperty("info", out var info)
+                && Str(info, "thumbnail_url") is { } tu)
+                mxc = tu;
             if (content.TryGetProperty("m.mentions", out var men)
                 && men.TryGetProperty("user_ids", out var uids))
-                mentionsMe = uids.EnumerateArray().Any(u => u.GetString() == Session.UserId);
+                mentionsMe = uids.EnumerateArray()
+                    .Any(u => u.GetString() == Session.UserId);
+            // Custom emoji + text spoiler from formatted_body
+            // (MSC2545 emoticon imgs, MSC2010 data-mx-spoiler).
+            if (Str(content, "formatted_body") is { } html)
+            {
+                foreach (System.Text.RegularExpressions.Match m in
+                    System.Text.RegularExpressions.Regex.Matches(html,
+                        "<img[^>]*>", System.Text.RegularExpressions
+                            .RegexOptions.IgnoreCase))
+                {
+                    var tag = m.Value;
+                    var src = System.Text.RegularExpressions.Regex.Match(
+                        tag, "src\\s*=\\s*\"(mxc://[^\"]+)\"",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (!src.Success) continue;
+                    bool emoticon = tag.Contains("data-mx-emoticon",
+                        StringComparison.OrdinalIgnoreCase);
+                    var alt = System.Text.RegularExpressions.Regex.Match(
+                        tag, "(?:alt|title)\\s*=\\s*\"([^\"]*)\"",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    var label = alt.Success ? alt.Groups[1].Value : "";
+                    if (!emoticon && !label.StartsWith(':')) continue;
+                    (emoticons ??= new()).Add((src.Groups[1].Value, label));
+                }
+                var sp = System.Text.RegularExpressions.Regex.Match(html,
+                    "data-mx-spoiler(?:\\s*=\\s*\"([^\"]*)\")?",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (sp.Success)
+                {
+                    spoiler = true;
+                    spoilerReason = sp.Groups[1].Value;
+                }
+            }
+            if (msgtype is "m.text" or "m.notice" or "m.emote")
+            {
+                var um = System.Text.RegularExpressions.Regex.Match(body,
+                    "https?://[^\\s<>\"')\\]]+");
+                if (um.Success)
+                    firstUrl = um.Value.TrimEnd('.', ',', '!', '?', ';');
+            }
+        }
+        else if (IsPollStart(type))
+        {
+            body = Str(content, "body") ?? "";
+            JsonElement poll = default;
+            foreach (var key in new[] { "org.matrix.msc3381.poll.start",
+                         "m.poll.start", "m.poll" })
+                if (content.TryGetProperty(key, out var p)
+                    && p.ValueKind == JsonValueKind.Object) { poll = p; break; }
+            if (poll.ValueKind == JsonValueKind.Object)
+            {
+                if (poll.TryGetProperty("question", out var q))
+                    pollQuestion = PollText(q);
+                pollAnswers = new();
+                if (poll.TryGetProperty("answers", out var answers)
+                    && answers.ValueKind == JsonValueKind.Array)
+                    foreach (var a in answers.EnumerateArray())
+                        if (Str(a, "id") is { } aid)
+                            pollAnswers.Add(new PollAnswer(aid,
+                                PollText(a) ?? aid));
+                if (poll.TryGetProperty("max_selections", out var ms)
+                    && ms.ValueKind == JsonValueKind.Number)
+                    pollMax = Math.Max(1, ms.GetInt32());
+                pollUndisclosed = (Str(poll, "kind") ?? "")
+                    .Contains("undisclosed", StringComparison.OrdinalIgnoreCase);
+            }
+            pollQuestion ??= body.Length > 0 ? body : "Poll";
+            if (body.Length == 0) body = "📊 " + pollQuestion;
+            msgtype = "m.poll";
+        }
+        else if (IsPollResponse(type))
+        {
+            body = Str(content, "body") ?? "";
+            pollSelections = new();
+            foreach (var key in new[] { "org.matrix.msc3381.poll.response",
+                         "m.poll.response" })
+                if (content.TryGetProperty(key, out var p)
+                    && p.ValueKind == JsonValueKind.Object
+                    && p.TryGetProperty("answers", out var answers)
+                    && answers.ValueKind == JsonValueKind.Array)
+                    pollSelections.AddRange(answers.EnumerateArray()
+                        .Where(a => a.ValueKind == JsonValueKind.String)
+                        .Select(a => a.GetString()!));
+            msgtype = "m.poll.response";
+        }
+        else if (IsPollEnd(type))
+        {
+            body = Str(content, "body") ?? "Poll ended";
+            msgtype = "m.poll.end";
         }
         else if (type == "m.reaction")
         {
-            if (content.TryGetProperty("m.relates_to", out var rel))
-            {
-                relatesTo = rel.TryGetProperty("event_id", out var e) ? e.GetString() : null;
-                reactionKey = rel.TryGetProperty("key", out var k) ? k.GetString() : null;
-            }
+            // relatesTo/reactionKey parsed above.
         }
         else if (type == "m.room.encrypted")
             body = "🔒 Encrypted message (decryption not yet supported)";
@@ -620,9 +861,10 @@ public sealed class MatrixClient
             ev.TryGetProperty("origin_server_ts", out var ts) ? ts.GetInt64() : 0,
             replyTo, relatesTo, reactionKey, msgtype, mediaMxc,
             ev.TryGetProperty("room_id", out var rid) ? rid.GetString() : null,
-            mentionsMe);
+            mentionsMe, threadRoot, threadFallback,
+            pollQuestion, pollAnswers, pollMax, pollUndisclosed,
+            pollSelections, emoticons, spoiler, spoilerReason, firstUrl);
     }
-
 
     private void MergeEvents(MatrixRoom room, IEnumerable<MatrixEvent> events)
     {
@@ -1046,6 +1288,168 @@ public sealed class MatrixClient
         // forever; treat it as the end.
         if (string.IsNullOrEmpty(next) || next == from) next = null;
         return new NotificationsPage(items, next);
+    }
+
+    // Presence for a bounded set of users (recent senders in the
+    // open room). Simplified sliding sync has no presence
+    // extension, so poll /presence/{user}/status; each user at
+    // most once a minute, at most 24 per call. Servers with
+    // presence disabled just leave the map empty. Returns true
+    // when any state changed (caller re-renders dots/labels).
+    public async Task<bool> FetchPresenceAsync(
+        IEnumerable<string> userIds, CancellationToken ct = default)
+    {
+        var now = DateTime.UtcNow;
+        var wanted = userIds.Distinct()
+            .Where(u => u.Length > 0
+                && (!_presenceAt.TryGetValue(u, out var at)
+                    || now - at > TimeSpan.FromMinutes(1)))
+            .Take(24).ToList();
+        if (wanted.Count == 0) return false;
+        foreach (var u in wanted) _presenceAt[u] = now;
+        bool changed = false;
+        using var gate = new SemaphoreSlim(6);
+        await Task.WhenAll(wanted.Select(async userId =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                var resp = await SendAsync(HttpMethod.Get,
+                    $"/_matrix/client/v3/presence/{Uri.EscapeDataString(userId)}/status",
+                    null, ct);
+                if (!resp.IsSuccessStatusCode) return;
+                var j = JsonDocument.Parse(
+                    await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                var state = (j.TryGetProperty("presence", out var p)
+                    ? p.GetString() : null) ?? "offline";
+                long ago = j.TryGetProperty("last_active_ago", out var la)
+                    && la.ValueKind == JsonValueKind.Number
+                    ? la.GetInt64() : -1;
+                var msg = j.TryGetProperty("status_msg", out var sm)
+                    ? sm.GetString() ?? "" : "";
+                lock (Presence)
+                {
+                    if (!Presence.TryGetValue(userId, out var old)
+                        || old.State != state || old.StatusMsg != msg)
+                        changed = true;
+                    Presence[userId] = (state, ago, msg);
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { /* presence is decoration; never break sync */ }
+            finally { gate.Release(); }
+        }));
+        return changed;
+    }
+
+    // Link preview via the homeserver's preview_url endpoint
+    // (OpenGraph). Cached per URL including failures, so a dead
+    // link is not refetched on every timeline render.
+    public async Task<LinkPreview?> FetchLinkPreviewAsync(string url,
+        CancellationToken ct = default)
+    {
+        if (_previewCache.TryGetValue(url, out var cached)) return cached;
+        LinkPreview? preview = null;
+        try
+        {
+            var resp = await SendAsync(HttpMethod.Get,
+                "/_matrix/client/v3/preview_url?url="
+                + Uri.EscapeDataString(url), null, ct);
+            if (resp.IsSuccessStatusCode)
+            {
+                var j = JsonDocument.Parse(
+                    await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                string? Og(string key) => j.TryGetProperty(key, out var v)
+                    && v.ValueKind == JsonValueKind.String
+                    ? v.GetString() : null;
+                var title = Og("og:title") ?? "";
+                var desc = Og("og:description") ?? "";
+                if (title.Length > 0 || desc.Length > 0)
+                    preview = new LinkPreview(url, title, desc,
+                        Og("og:image"), Og("og:site_name") ?? "");
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { /* no preview card */ }
+        _previewCache[url] = preview;
+        return preview;
+    }
+
+    // Thread roots in a room (MSC3440 /threads), newest activity
+    // first. Merges roots into the timeline and records reply
+    // counts from unsigned m.relations. Best-effort: servers
+    // without threads support return the locally known roots.
+    public async Task<List<MatrixEvent>> FetchThreadsAsync(MatrixRoom room,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var path = $"/_matrix/client/v1/rooms/{Uri.EscapeDataString(room.Id)}"
+                + "/threads?include=all&limit=50";
+            var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+            if (resp.IsSuccessStatusCode)
+            {
+                var root = JsonDocument.Parse(
+                    await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                if (root.TryGetProperty("chunk", out var chunk))
+                {
+                    var roots = new List<MatrixEvent>();
+                    foreach (var ev in chunk.EnumerateArray())
+                    {
+                        if (ParseEvent(ev) is not { } parsed) continue;
+                        roots.Add(parsed);
+                        if (ev.TryGetProperty("unsigned", out var un)
+                            && un.TryGetProperty("m.relations", out var rels)
+                            && rels.TryGetProperty("m.thread", out var th)
+                            && th.TryGetProperty("count", out var cnt)
+                            && cnt.ValueKind == JsonValueKind.Number)
+                            room.ThreadCounts[parsed.Id] = cnt.GetInt32();
+                    }
+                    MergeEvents(room, roots);
+                }
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { /* local roots below */ }
+        var replyRoots = room.Timeline
+            .Where(e => e.ThreadRootId != null)
+            .Select(e => e.ThreadRootId!).ToHashSet();
+        return room.Timeline
+            .Where(e => replyRoots.Contains(e.Id)
+                || room.ThreadCounts.ContainsKey(e.Id))
+            .OrderByDescending(e => room.Timeline
+                .Where(r => r.ThreadRootId == e.Id)
+                .Select(r => r.Ts).DefaultIfEmpty(e.Ts).Max())
+            .ToList();
+    }
+
+    // All replies in one thread (MSC3440 /relations), merged
+    // into the room timeline so counts and the main view agree.
+    // Falls back to locally loaded replies when the endpoint
+    // fails. Chronological, root not included.
+    public async Task<List<MatrixEvent>> FetchThreadRepliesAsync(
+        MatrixRoom room, string rootId, CancellationToken ct = default)
+    {
+        try
+        {
+            var path = $"/_matrix/client/v1/rooms/{Uri.EscapeDataString(room.Id)}"
+                + $"/relations/{Uri.EscapeDataString(rootId)}/m.thread"
+                + "?limit=100&dir=b";
+            var resp = await SendAsync(HttpMethod.Get, path, null, ct);
+            if (resp.IsSuccessStatusCode)
+            {
+                var root = JsonDocument.Parse(
+                    await resp.Content.ReadAsStringAsync(ct)).RootElement;
+                if (root.TryGetProperty("chunk", out var chunk))
+                    MergeEvents(room, chunk.EnumerateArray()
+                        .Select(ParseEvent).Where(e => e != null)
+                        .Cast<MatrixEvent>());
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { /* local replies below */ }
+        return room.Timeline.Where(e => e.ThreadRootId == rootId)
+            .OrderBy(e => e.Ts).ToList();
     }
 
     // Server-side search across joined rooms; loaded-only was too narrow.

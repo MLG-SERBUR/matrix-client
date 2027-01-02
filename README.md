@@ -13,7 +13,21 @@ scroll-to-bottom, spaces rail with nested subspace drill +
 back arrow (robust sticky classification: hierarchy
 room_type/children_state, m.space.child state, fetched child
 hierarchy/state through a bounded cache), search over loaded
-messages, logout. Sending disabled as a testing precaution (no send
+messages, logout. Threads view (🧵 header panel via /threads,
+root-row reply counts, thread panel via /relations; thread
+replies hidden from the main timeline unless fallback), polls
+render read-only (MSC3381 both namespaces, latest-vote-per-user
+tallies, undisclosed results hidden until ended, voting
+disabled), custom emoji (MSC2545 formatted_body emoticons +
+room image pack shortcodes) and stickers render as images,
+read receipts UI (👁 Seen by … from the receipts extension,
+all users), presence (🟢/🟡/⚪ sender dots + header line via
+/presence polls; empty where the server disables presence),
+media gallery (🖼 header panel, thumbnail grid, tap jumps,
+load-older extends), spoiler media/text blurred until tap to
+reveal (MSC4193/MSC2010, tiny pixelated decode while hidden),
+link previews via the homeserver preview_url endpoint
+(OpenGraph card, tap opens). Sending disabled as a testing precaution (no send
 endpoints called). Token storage: Windows Credential Locker;
 app-private file elsewhere. Media soak mode retained.
 Encrypted rooms show placeholders (no E2EE yet).

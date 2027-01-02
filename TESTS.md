@@ -35,3 +35,13 @@
 | Pins jump | Click a pin outside loaded history; click a deleted/unloadable pin | Context fetched from server, jumps + highlights + 📌 Pinned label on row; failure reopens pins panel with reason |
 | Pins back | Jump from a pin (same room scrolled up, and cross-room via inbox/search), then ← Back | Returns to prior room, space filter, and scroll position (bottom if that is where you were); Back hides when history empty |
 | Pins live | Pin/unpin from another client while panel open / room open | Header count, row 📌 labels, and open panel update from m.room.pinned_events state without flicker; no pin/unpin controls (sending disabled) |
+| Threads | Room with threaded replies; open 🧵 panel | Roots newest-activity first with reply counts; thread replies absent from main timeline (fallback replies stay); root row shows 🧵 N replies button |
+| Threads open | Click a thread / root-row button | Thread panel: root + replies chronological (fetched via /relations when unloaded), media inline, jump-to-message works, no reply box (sending disabled) |
+| Polls | Room with a poll (m.poll.* or org.matrix.msc3381.poll.*) | Question card, answer buttons disabled, vote bars + counts/percent, voter total; changed votes count once (latest per user); undisclosed poll hides results until ended; ended poll says poll ended and ignores later responses |
+| Custom emoji | Message with formatted_body emoticon / room-pack :shortcode: | Emoji images render in a strip (shortcode label until loaded); emoticon-only message shows no duplicate shortcode text |
+| Stickers | Room with m.sticker | Sticker image at sticker size (180px), not a file tile or full-width photo |
+| Read receipts | Other users read up to a message | 👁 Seen by names under that message (capped list +N more); own receipt still drives the Unread divider; receipts move as people read further |
+| Presence | Room with online/away recent senders (server presence on) | 🟢/🟡/⚪ dot before sender names, header presence line with status messages; presence-disabled server shows neither, no errors |
+| Media gallery | Open 🖼 in a room with images/video/files/stickers | 3-column thumbnail grid newest first with type/date labels; tap jumps + highlights; Load older media extends into older history; new media appears live |
+| Spoiler media | Image/video with MSC4193 spoiler; text with data-mx-spoiler | Blurred/dimmed thumbnail + 🫣 Spoiler tap-to-reveal (reason shown when set); reveal loads full size; gallery cell stays obscured; unrevealed spoiler text hidden |
+| Link previews | Message containing a URL | preview_url OpenGraph card under the message (image/title/description/URL); tap opens the link; dead/no-preview URL shows no card and does not refetch |

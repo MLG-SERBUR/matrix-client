@@ -102,8 +102,16 @@ public sealed partial class MainPage : Page
         public Visibility ReplyVisibility => Reply.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         public Visibility ReactionsVisibility => Reactions.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         public Visibility BodyVisibility => Body.Length > 0 && !IsFile
+            && !SpoilerHidden && PollQuestion.Length == 0
             ? Visibility.Visible : Visibility.Collapsed;
-        public Visibility ThumbVisibility => Thumb != null ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility ThumbVisibility => Thumb != null && !IsSticker
+            ? Visibility.Visible : Visibility.Collapsed;
+        // Hidden spoiler media: tiny decode upscaled (blurry)
+        // plus dimmed, under the reveal button.
+        public double ThumbOpacity => SpoilerHidden ? 0.35 : 1.0;
+        public Visibility StickerVisibility => Thumb != null && IsSticker
+            && !SpoilerHidden
+            ? Visibility.Visible : Visibility.Collapsed;
         public Visibility HeaderVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
         public Visibility AvatarVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
         private bool _highlight;
@@ -111,7 +119,70 @@ public sealed partial class MainPage : Page
         public Visibility HighlightVisibility => Highlight ? Visibility.Visible : Visibility.Collapsed;
         public bool Pinned { get; set; }
         public Visibility PinnedVisibility => Pinned ? Visibility.Visible : Visibility.Collapsed;
+        // Threads: "🧵 N replies" button on the root row.
+        public string ThreadLabel { get; set; } = "";
+        public Visibility ThreadVisibility => ThreadLabel.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        // Read receipts: "👁 Seen by …" under the message.
+        public string SeenBy { get; set; } = "";
+        public Visibility SeenVisibility => SeenBy.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        // Poll card (read-only; vote buttons disabled).
+        public string PollQuestion { get; set; } = "";
+        public string PollFooter { get; set; } = "";
+        public ObservableCollection<PollAnswerVm> PollAnswers { get; } = new();
+        public Visibility PollVisibility => PollQuestion.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        // Custom emoji strip (MSC2545 emoticons / room pack).
+        public ObservableCollection<EmojiVm> EmojiItems { get; } = new();
+        public string EmojiSignature = "";
+        public Visibility EmojiVisibility => EmojiItems.Count > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        public bool IsSticker { get; set; }
+        // Spoiler: media/text hidden until reveal (per row,
+        // session-only). Thumb loads tiny+pixelated while hidden.
+        public bool IsSpoiler { get; set; }
+        public string SpoilerReason { get; set; } = "";
+        private bool _spoilerRevealed;
+        public bool SpoilerRevealed { get => _spoilerRevealed;
+            set { _spoilerRevealed = value; RaiseAll(); } }
+        public bool SpoilerHidden => IsSpoiler && !SpoilerRevealed;
+        public string SpoilerLabel => SpoilerReason.Length > 0
+            ? $"🫣 Spoiler: {SpoilerReason} — tap to reveal"
+            : "🫣 Spoiler — tap to reveal";
+        public Visibility SpoilerVisibility => SpoilerHidden
+            ? Visibility.Visible : Visibility.Collapsed;
+        // Link preview card (preview_url).
+        public string LinkUrl { get; set; } = "";
+        public string LinkTitle { get; set; } = "";
+        public string LinkDescription { get; set; } = "";
+        private BitmapImage? _linkThumb;
+        public BitmapImage? LinkThumb { get => _linkThumb;
+            set { _linkThumb = value; Raise(); Raise(nameof(LinkThumbVisibility)); } }
+        public bool LinkRequested;
+        public Visibility LinkVisibility => LinkTitle.Length > 0
+            || LinkDescription.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility LinkThumbVisibility => LinkThumb != null
+            ? Visibility.Visible : Visibility.Collapsed;
         public void Refresh() => RaiseAll();
+    }
+
+    public sealed class PollAnswerVm : Vm
+    {
+        public required string Text { get; init; }
+        public string Bar { get; set; } = "";
+        public string Count { get; set; } = "";
+        public void Refresh() => RaiseAll();
+    }
+
+    public sealed class EmojiVm : Vm
+    {
+        public required string Mxc { get; init; }
+        public required string Label { get; init; }
+        private BitmapImage? _image;
+        public BitmapImage? Image { get => _image;
+            set { _image = value; Raise(); } }
     }
 
     private readonly MatrixClient _client = new();
@@ -369,6 +440,10 @@ public sealed partial class MainPage : Page
         if (_panelKind == "pins" && _current != null && !_pinsLoading
             && _pinsSignature != PinsSignature(_current))
             _ = LoadPinsAsync();
+        // Gallery follows new media in the open room.
+        if (_panelKind == "gallery" && _current != null
+            && changed.Contains(_current.Id))
+            RenderGallery();
     }
 
     private readonly Dictionary<string, RoomVm> _headerVms = new();
@@ -458,6 +533,31 @@ public sealed partial class MainPage : Page
         if (RoomTopic.Text != topic) RoomTopic.Text = topic;
         var vis = topic.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (RoomTopic.Visibility != vis) RoomTopic.Visibility = vis;
+        // Presence line: who among recent senders is online /
+        // away, with status messages. Empty when the server has
+        // presence disabled or nobody recent is known.
+        var recentSenders = _current.Timeline.TakeLast(60)
+            .Select(e => e.Sender).Distinct()
+            .Where(u => u != _client.Session.UserId).ToList();
+        var present = recentSenders
+            .Where(u => _client.Presence.TryGetValue(u, out var p)
+                && p.State is "online" or "unavailable")
+            .Select(u =>
+            {
+                var p = _client.Presence[u];
+                return PresenceDot(u).Trim() + " " + RoomVm.Short(u)
+                    + (p.StatusMsg.Length > 0 ? $" ({p.StatusMsg})" : "");
+            }).ToList();
+        var presenceText = present.Count > 0
+            ? string.Join(" · ", present.Take(6))
+              + (present.Count > 6 ? $" +{present.Count - 6} more" : "")
+            : "";
+        if (PresenceText.Text != presenceText)
+            PresenceText.Text = presenceText;
+        var pvis = presenceText.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (PresenceText.Visibility != pvis)
+            PresenceText.Visibility = pvis;
         int pins = _current.PinnedEventIds.Count;
         var pinsLabel = pins > 0 ? $"📌 {pins}" : "📌";
         if (!Equals(PinsButton.Content, pinsLabel))
@@ -742,7 +842,44 @@ public sealed partial class MainPage : Page
             .ToDictionary(g => g.Key, g => string.Join("  ",
                 g.GroupBy(e => e.ReactionKey!).Select(k => $"{k.Key} {k.Count()}")));
         var byId = _current.Timeline.ToDictionary(e => e.Id);
-        var events = _current.Timeline.Where(e => e.Type != "m.reaction").ToList();
+        // Main timeline hides reactions, poll responses/ends
+        // (folded into the poll card), and thread replies that
+        // are not fallback replies (they live in the thread view).
+        var events = _current.Timeline.Where(e => e.Type != "m.reaction"
+            && e.MsgType is not ("m.poll.response" or "m.poll.end")
+            && !(e.ThreadRootId != null && !e.ThreadFallback)).ToList();
+        var threadReplies = _current.Timeline
+            .Where(e => e.ThreadRootId != null)
+            .GroupBy(e => e.ThreadRootId!)
+            .ToDictionary(g => g.Key, g => g.OrderBy(e => e.Ts).ToList());
+        // Poll tallies: latest response per sender wins,
+        // selections capped at max_selections, responses after
+        // the end event do not count.
+        var pollEnds = _current.Timeline
+            .Where(e => e.MsgType == "m.poll.end" && e.RelatesTo != null)
+            .GroupBy(e => e.RelatesTo!)
+            .ToDictionary(g => g.Key, g => g.Min(e => e.Ts));
+        var pollVotes = new Dictionary<string, Dictionary<string, int>>();
+        var pollVoters = new Dictionary<string, int>();
+        foreach (var poll in events.Where(e => e.PollAnswers != null))
+        {
+            var latest = new Dictionary<string, MatrixEvent>();
+            foreach (var resp in _current.Timeline.Where(e =>
+                         e.MsgType == "m.poll.response"
+                         && e.RelatesTo == poll.Id
+                         && (!pollEnds.TryGetValue(poll.Id, out var endTs)
+                             || e.Ts <= endTs)))
+                if (!latest.TryGetValue(resp.Sender, out var prev)
+                    || resp.Ts >= prev.Ts)
+                    latest[resp.Sender] = resp;
+            var counts = poll.PollAnswers!.ToDictionary(a => a.Id, _ => 0);
+            foreach (var resp in latest.Values)
+                foreach (var sel in (resp.PollSelections ?? new())
+                             .Distinct().Take(poll.PollMaxSelections))
+                    if (counts.ContainsKey(sel)) counts[sel]++;
+            pollVotes[poll.Id] = counts;
+            pollVoters[poll.Id] = latest.Count;
+        }
         var wanted = new HashSet<string>(events.Select(e => e.Id));
         for (int i = _messages.Count - 1; i >= 0; i--)
             if (!wanted.Contains(_messages[i].EventId))
@@ -760,6 +897,13 @@ public sealed partial class MainPage : Page
             prevSender = sender; prevTs = e.Ts;
             // Caption text kept; bare filename under an image is noise.
             var body = e.Mxc != null && RoomVm.IsFilename(e.Body) ? "" : e.Body;
+            // Emoticon-only message: the emoji strip is the
+            // message; shortcode text would duplicate it.
+            var emoticons = EmoticonsFor(_current, e);
+            if (emoticons.Count > 0 && body.Length > 0
+                && System.Text.RegularExpressions.Regex.Replace(body,
+                    ":[A-Za-z0-9_+-]+:", "").Trim().Length == 0)
+                body = "";
             var reply = e.ReplyTo != null && byId.TryGetValue(e.ReplyTo, out var target)
                 ? $"↩ {RoomVm.Short(target.Sender)}: {target.Body}" : "";
             var reacts = reactions.GetValueOrDefault(e.Id, "");
@@ -775,19 +919,117 @@ public sealed partial class MainPage : Page
                 int at = _messages.IndexOf(row);
                 if (at >= 0 && at != i) _messages.Move(at, i);
             }
-            var header = $"{sender}  {DateTimeOffset.FromUnixTimeMilliseconds(e.Ts).LocalDateTime:HH:mm}";
+            var presenceDot = PresenceDot(e.Sender);
+            var header = $"{presenceDot}{sender}  {DateTimeOffset.FromUnixTimeMilliseconds(e.Ts).LocalDateTime:HH:mm}";
             bool unreadStart = unreadTarget != null && e.Id == unreadTarget.Id;
             bool isFile = e.MsgType == "m.file";
             bool pinned = pinnedIds.Contains(e.Id);
+            // Thread root label: loaded replies, or the server
+            // count from /threads when more exist unloaded.
+            string threadLabel = "";
+            int threadCount = Math.Max(
+                threadReplies.GetValueOrDefault(e.Id)?.Count ?? 0,
+                _current.ThreadCounts.GetValueOrDefault(e.Id));
+            if (threadCount > 0)
+            {
+                var last = threadReplies.GetValueOrDefault(e.Id)
+                    ?.LastOrDefault();
+                threadLabel = $"🧵 {threadCount} "
+                    + (threadCount == 1 ? "reply" : "replies")
+                    + (last != null
+                        ? $" · last {RoomVm.Short(last.Sender)} "
+                          + DateTimeOffset.FromUnixTimeMilliseconds(last.Ts)
+                              .LocalDateTime.ToString("HH:mm")
+                        : "")
+                    + " — open thread";
+            }
+            // Seen-by: other users whose read receipt sits here.
+            string seenBy = "";
+            if (_current.ReceiptsByEvent.TryGetValue(e.Id, out var readers))
+            {
+                var others = readers
+                    .Where(u => u != _client.Session.UserId && u != e.Sender)
+                    .Select(RoomVm.Short).OrderBy(u => u).ToList();
+                if (others.Count > 0)
+                    seenBy = "👁 Seen by " + (others.Count <= 6
+                        ? string.Join(", ", others)
+                        : string.Join(", ", others.Take(6))
+                          + $" +{others.Count - 6} more");
+            }
+            bool isSticker = e.MsgType == "m.sticker";
+            string pollQuestion = e.PollAnswers != null
+                ? "📊 " + (e.PollQuestion ?? "Poll") : "";
+            string pollFooter = "";
+            if (e.PollAnswers != null)
+            {
+                int voters = pollVoters.GetValueOrDefault(e.Id);
+                pollFooter = $"{voters} voter{(voters == 1 ? "" : "s")}"
+                    + (pollEnds.ContainsKey(e.Id) ? " · poll ended" : "")
+                    + (e.PollUndisclosed && !pollEnds.ContainsKey(e.Id)
+                        ? " · results hidden until it ends" : "")
+                    + " · voting disabled while sending is disabled";
+            }
             if (row.Header != header || row.Body != body || row.Reply != reply
                 || row.Reactions != reacts || row.Grouped != grouped
                 || row.UnreadStart != unreadStart || row.IsFile != isFile
-                || row.Pinned != pinned)
+                || row.Pinned != pinned || row.ThreadLabel != threadLabel
+                || row.SeenBy != seenBy || row.IsSticker != isSticker
+                || row.IsSpoiler != e.Spoiler
+                || row.SpoilerReason != e.SpoilerReason
+                || row.PollQuestion != pollQuestion
+                || row.PollFooter != pollFooter)
             {
                 row.Header = header; row.Body = body; row.Reply = reply;
                 row.Reactions = reacts; row.Grouped = grouped;
                 row.UnreadStart = unreadStart; row.IsFile = isFile;
-                row.Pinned = pinned;
+                row.Pinned = pinned; row.ThreadLabel = threadLabel;
+                row.SeenBy = seenBy; row.IsSticker = isSticker;
+                row.IsSpoiler = e.Spoiler;
+                row.SpoilerReason = e.SpoilerReason;
+                row.PollQuestion = pollQuestion;
+                row.PollFooter = pollFooter;
+                row.Refresh();
+            }
+            // Poll answer rows with vote bars (undisclosed polls
+            // hide counts until ended, per MSC3381).
+            if (e.PollAnswers != null)
+            {
+                var counts = pollVotes.GetValueOrDefault(e.Id)
+                    ?? new Dictionary<string, int>();
+                int total = counts.Values.Sum();
+                bool hide = e.PollUndisclosed
+                    && !pollEnds.ContainsKey(e.Id);
+                if (row.PollAnswers.Count != e.PollAnswers.Count)
+                {
+                    row.PollAnswers.Clear();
+                    foreach (var a in e.PollAnswers)
+                        row.PollAnswers.Add(new PollAnswerVm { Text = a.Text });
+                }
+                for (int a = 0; a < e.PollAnswers.Count; a++)
+                {
+                    int n = counts.GetValueOrDefault(e.PollAnswers[a].Id);
+                    int pct = total > 0 ? (int)Math.Round(100.0 * n / total) : 0;
+                    var vm = row.PollAnswers[a];
+                    var bar = hide ? "" : new string('█', pct / 5)
+                        + new string('░', 20 - pct / 5);
+                    var count = hide ? "results hidden"
+                        : $"{n} vote{(n == 1 ? "" : "s")} · {pct}%";
+                    if (vm.Bar != bar || vm.Count != count)
+                    { vm.Bar = bar; vm.Count = count; vm.Refresh(); }
+                }
+            }
+            // Custom emoji strip, rebuilt only when the set changes.
+            var emojiSig = string.Join("|", emoticons.Select(x => x.Mxc));
+            if (row.EmojiSignature != emojiSig)
+            {
+                row.EmojiSignature = emojiSig;
+                row.EmojiItems.Clear();
+                foreach (var (mxc, alt) in emoticons.Take(24))
+                {
+                    var vm = new EmojiVm { Mxc = mxc, Label = alt };
+                    row.EmojiItems.Add(vm);
+                    _ = LoadEmojiAsync(vm);
+                }
                 row.Refresh();
             }
             if (e.MsgType == "m.video" && e.MediaMxc != null
@@ -796,6 +1038,14 @@ public sealed partial class MainPage : Page
             if (e.Mxc != null && !row.ThumbRequested)
             { row.ThumbRequested = true; row.ThumbMxc = e.Mxc;
               _ = LoadThumbAsync(e.Mxc, row); }
+            // Link preview card for the first URL (preview_url).
+            if (e.FirstUrl != null && !row.LinkRequested
+                && !row.SpoilerHidden)
+            {
+                row.LinkRequested = true;
+                row.LinkUrl = e.FirstUrl;
+                _ = LoadLinkPreviewAsync(row, e.FirstUrl);
+            }
             // User avatar: m.room.member avatar_url, circular crop,
             // initial fallback when absent/failed.
             var senderMxc = _client.UserAvatars.GetValueOrDefault(e.Sender, "");
@@ -806,6 +1056,19 @@ public sealed partial class MainPage : Page
                 if (senderMxc.Length > 0) _ = LoadSenderAvatarAsync(row, senderMxc);
             }
         }
+        // Presence for recent senders (bounded + cached in the
+        // client); a change re-renders dots and the header line.
+        var room = _current;
+        _ = _client.FetchPresenceAsync(events.TakeLast(40)
+            .Select(e => e.Sender).Append(_client.Session.UserId))
+            .ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion && t.Result)
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (_current == room) { UpdateTimeline(); UpdateHeader(); }
+                    });
+            }, TaskScheduler.Default);
         if (forceBottom) _pinnedBottom = true;
         if (_messages.Count > 0 && (forceBottom || atBottom || _pinnedBottom))
             QueueScrollToBottom();
@@ -905,7 +1168,10 @@ public sealed partial class MainPage : Page
     {
         try
         {
-            var bmp = await LoadBitmapAsync(mxc, 440);
+            // Hidden spoiler: 24px decode upscaled = blurred;
+            // reveal reloads at full size.
+            var bmp = await LoadBitmapAsync(mxc,
+                row.SpoilerHidden ? 24 : 440);
             if (bmp != null) DispatcherQueue.TryEnqueue(() =>
                 { row.Thumb = bmp; row.ThumbFailed = false;
                   if (_pinnedBottom) QueueScrollToBottom(); });
@@ -920,6 +1186,337 @@ public sealed partial class MainPage : Page
             return;
         row.ThumbFailed = false; row.ThumbRequested = true;
         _ = LoadThumbAsync(row.ThumbMxc, row);
+    }
+
+
+    // Custom emoji for a message: formatted_body emoticons, else
+    // :shortcode: resolved through the room image pack.
+    private static List<(string Mxc, string Alt)> EmoticonsFor(
+        MatrixRoom room, MatrixEvent e)
+    {
+        if (e.Emoticons is { Count: > 0 }) return e.Emoticons;
+        var found = new List<(string, string)>();
+        if (room.Emotes.Count == 0) return found;
+        foreach (System.Text.RegularExpressions.Match m in
+            System.Text.RegularExpressions.Regex.Matches(e.Body,
+                ":([A-Za-z0-9_+-]+):"))
+            if (room.Emotes.TryGetValue(m.Groups[1].Value, out var mxc))
+                found.Add((mxc, m.Value));
+        return found;
+    }
+
+    private string PresenceDot(string userId) =>
+        _client.Presence.TryGetValue(userId, out var p)
+            ? p.State switch
+            {
+                "online" => "🟢 ",
+                "unavailable" => "🟡 ",
+                _ => "⚪ ",
+            }
+            : "";
+
+    private async Task LoadEmojiAsync(EmojiVm vm)
+    {
+        try
+        {
+            var bmp = await LoadBitmapAsync(vm.Mxc, 96);
+            if (bmp != null) DispatcherQueue.TryEnqueue(() => vm.Image = bmp);
+        }
+        catch { /* shortcode label stays */ }
+    }
+
+    private async Task LoadLinkPreviewAsync(Row row, string url)
+    {
+        try
+        {
+            var preview = await _client.FetchLinkPreviewAsync(url);
+            if (preview == null) return;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                row.LinkTitle = preview.Title.Length > 0
+                    ? preview.Title : preview.SiteName;
+                row.LinkDescription = preview.Description;
+                row.Refresh();
+                if (_pinnedBottom) QueueScrollToBottom();
+            });
+            if (preview.ImageMxc != null)
+            {
+                var bmp = await LoadBitmapAsync(preview.ImageMxc, 440);
+                if (bmp != null) DispatcherQueue.TryEnqueue(() =>
+                {
+                    row.LinkThumb = bmp;
+                    if (_pinnedBottom) QueueScrollToBottom();
+                });
+            }
+        }
+        catch { /* no card */ }
+    }
+
+    private async void LinkPreview_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not Row row
+            || row.LinkUrl.Length == 0) return;
+        try { await Windows.System.Launcher.LaunchUriAsync(new Uri(row.LinkUrl)); }
+        catch { Status.Text = "couldn't open link"; }
+    }
+
+    // Spoiler reveal: unhide text, load the full-size media
+    // (the hidden thumb was a tiny pixelated decode).
+    private void RevealSpoiler_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not Row row) return;
+        row.SpoilerRevealed = true;
+        row.Refresh();
+        if (row.ThumbMxc != null)
+        {
+            row.ThumbRequested = true;
+            _ = LoadThumbAsync(row.ThumbMxc, row);
+        }
+        if (_current?.Timeline.FirstOrDefault(x => x.Id == row.EventId)
+                is { FirstUrl: { } url } && !row.LinkRequested)
+        {
+            row.LinkRequested = true;
+            row.LinkUrl = url;
+            _ = LoadLinkPreviewAsync(row, url);
+        }
+    }
+
+    // ---- Threads (read-only; sending disabled) ----
+    private void Thread_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not Row row || _current == null)
+            return;
+        var root = _current.Timeline.FirstOrDefault(x => x.Id == row.EventId);
+        if (root != null) _ = OpenThreadAsync(_current, root);
+    }
+
+    private void Threads_Click(object sender, RoutedEventArgs e) =>
+        _ = LoadThreadsAsync();
+
+    private async Task LoadThreadsAsync()
+    {
+        var room = _current;
+        if (room == null)
+        {
+            ShowPanel("🧵 Threads", new UIElement[]
+                { Text("Select a room to see its threads.") }, "threads");
+            return;
+        }
+        ShowPanel("🧵 Threads", new UIElement[]
+            { Text($"Loading threads in {room.Name}…") }, "threads");
+        var roots = await _client.FetchThreadsAsync(room);
+        if (_panelKind != "threads" || _current != room) return;
+        var body = new List<UIElement>
+        {
+            Text(roots.Count == 0
+                ? $"No threads in {room.Name} yet."
+                : $"{roots.Count} thread{(roots.Count == 1 ? "" : "s")} in {room.Name} · newest activity first"),
+        };
+        foreach (var root in roots)
+        {
+            int count = Math.Max(room.Timeline.Count(
+                    x => x.ThreadRootId == root.Id),
+                room.ThreadCounts.GetValueOrDefault(root.Id));
+            var btn = new Button
+            {
+                Content = $"🧵 {RoomVm.Short(root.Sender)}: {root.Body}\n"
+                    + $"{count} repl{(count == 1 ? "y" : "ies")} · "
+                    + DateTimeOffset.FromUnixTimeMilliseconds(root.Ts)
+                        .LocalDateTime.ToString("MMM d HH:mm"),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+            };
+            var captured = root;
+            btn.Click += (_, _) => _ = OpenThreadAsync(room, captured);
+            body.Add(btn);
+        }
+        body.Add(Text("Read-only: replying in threads is disabled "
+            + "while sending is disabled."));
+        ShowPanel("🧵 Threads", body, "threads");
+        UpdateTimeline(); // counts may have landed
+    }
+
+    private async Task OpenThreadAsync(MatrixRoom room, MatrixEvent root)
+    {
+        ShowPanel("🧵 Thread", new UIElement[]
+            { Text("Loading thread…") }, "thread");
+        if (!room.Timeline.Any(x => x.Id == root.Id))
+            await _client.EnsureEventAsync(room, root.Id);
+        var replies = await _client.FetchThreadRepliesAsync(room, root.Id);
+        if (_panelKind != "thread") return;
+        var body = new List<UIElement>();
+        var back = new Button { Content = "← All threads" };
+        back.Click += (_, _) => _ = LoadThreadsAsync();
+        body.Add(back);
+        body.Add(ThreadRow(room, root, isRoot: true));
+        foreach (var reply in replies)
+            body.Add(ThreadRow(room, reply, isRoot: false));
+        if (replies.Count == 0)
+            body.Add(Text("No replies loaded for this thread."));
+        body.Add(Text("Read-only: replying in threads is disabled "
+            + "while sending is disabled."));
+        ShowPanel("🧵 Thread", body, "thread");
+        if (_current == room) UpdateTimeline();
+    }
+
+    private Border ThreadRow(MatrixRoom room, MatrixEvent ev, bool isRoot)
+    {
+        var lines = new StackPanel { Spacing = 2 };
+        lines.Children.Add(new TextBlock
+        {
+            Text = $"{PresenceDot(ev.Sender)}{RoomVm.Short(ev.Sender)}  "
+                + DateTimeOffset.FromUnixTimeMilliseconds(ev.Ts)
+                    .LocalDateTime.ToString("MMM d HH:mm")
+                + (isRoot ? "  · thread root" : ""),
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0xC9, 0xA7, 0xEB)),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var text = ev.Type == "m.room.encrypted" ? "🔒 Encrypted message"
+            : ev.MsgType == "m.sticker" ? "🏷 Sticker: " + ev.Body
+            : ev.PollQuestion != null ? "📊 " + ev.PollQuestion
+            : ev.Spoiler ? "🫣 Spoiler message (open in timeline to reveal)"
+            : ev.Body;
+        lines.Children.Add(new TextBlock
+        {
+            Text = text, TextWrapping = TextWrapping.Wrap,
+            Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0xF1, 0xEA, 0xF9)),
+        });
+        if (ev.Mxc != null && !ev.Spoiler)
+        {
+            var img = new Image
+            {
+                MaxWidth = 260, MaxHeight = 200,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Left,
+            };
+            lines.Children.Add(img);
+            var mxc = ev.Mxc;
+            _ = LoadBitmapAsync(mxc, 440).ContinueWith(t =>
+            {
+                if (t.Status == TaskStatus.RanToCompletion
+                    && t.Result != null)
+                    DispatcherQueue.TryEnqueue(() => img.Source = t.Result);
+            }, TaskScheduler.Default);
+        }
+        var jump = new Button { Content = "Jump to message" };
+        jump.Click += (_, _) => JumpToEvent(room, ev);
+        lines.Children.Add(jump);
+        return new Border
+        {
+            Background = new SolidColorBrush(isRoot
+                ? Windows.UI.Color.FromArgb(255, 0x3D, 0x2C, 0x55)
+                : Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30)),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 10, 12, 10),
+            Child = lines,
+        };
+    }
+
+    // ---- Media gallery (loaded timeline, load-older extends) ----
+    private void Gallery_Click(object sender, RoutedEventArgs e) =>
+        RenderGallery();
+
+    private void RenderGallery(string? banner = null)
+    {
+        var room = _current;
+        if (room == null)
+        {
+            ShowPanel("🖼 Media gallery", new UIElement[]
+                { Text("Select a room to see its media.") }, "gallery");
+            return;
+        }
+        var media = room.Timeline
+            .Where(e => e.Mxc != null
+                && e.MsgType is "m.image" or "m.video" or "m.file"
+                    or "m.sticker" or "m.audio")
+            .OrderByDescending(e => e.Ts).ToList();
+        var body = new List<UIElement>
+        {
+            Text(media.Count == 0
+                ? $"No media in the loaded history of {room.Name}."
+                : $"{media.Count} media item{(media.Count == 1 ? "" : "s")} in loaded history · newest first · tap to jump"),
+        };
+        if (banner != null) body.Add(Text(banner));
+        // 3-column thumbnail grid; spoiler media stays obscured
+        // (tiny pixelated decode + 🫣) until revealed in timeline.
+        for (int i = 0; i < media.Count; i += 3)
+        {
+            var grid = new Grid { ColumnSpacing = 6 };
+            for (int c = 0; c < 3; c++)
+                grid.ColumnDefinitions.Add(new ColumnDefinition
+                    { Width = new GridLength(1, GridUnitType.Star) });
+            for (int c = 0; c < 3 && i + c < media.Count; c++)
+            {
+                var ev = media[i + c];
+                var cell = new StackPanel { Spacing = 2 };
+                var img = new Image
+                {
+                    Height = 84, Stretch = Stretch.UniformToFill,
+                    Opacity = ev.Spoiler ? 0.35 : 1.0,
+                };
+                cell.Children.Add(img);
+                cell.Children.Add(new TextBlock
+                {
+                    Text = (ev.Spoiler ? "🫣 " : "")
+                        + (ev.MsgType switch
+                        {
+                            "m.video" => "🎬 ",
+                            "m.file" => "📎 ",
+                            "m.audio" => "🎵 ",
+                            "m.sticker" => "🏷 ",
+                            _ => "🖼 ",
+                        })
+                        + DateTimeOffset.FromUnixTimeMilliseconds(ev.Ts)
+                            .LocalDateTime.ToString("MMM d"),
+                    FontSize = 11,
+                    Foreground = new SolidColorBrush(
+                        Windows.UI.Color.FromArgb(255, 0xB9, 0xA8, 0xCC)),
+                });
+                var btn = new Button
+                {
+                    Content = cell, Padding = new Thickness(4),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                };
+                ToolTipService.SetToolTip(btn,
+                    $"{RoomVm.Short(ev.Sender)}: {ev.Body}");
+                var captured = ev;
+                btn.Click += (_, _) => JumpToEvent(room, captured,
+                    msg => RenderGallery(msg));
+                Grid.SetColumn(btn, c);
+                grid.Children.Add(btn);
+                var mxc = ev.Mxc!;
+                int width = ev.Spoiler ? 24 : 220;
+                _ = LoadBitmapAsync(mxc, width).ContinueWith(t =>
+                {
+                    if (t.Status == TaskStatus.RanToCompletion
+                        && t.Result != null)
+                        DispatcherQueue.TryEnqueue(() => img.Source = t.Result);
+                }, TaskScheduler.Default);
+            }
+            body.Add(grid);
+        }
+        if (!string.IsNullOrEmpty(room.PrevBatch))
+        {
+            var older = new Button
+            {
+                Content = "Load older media",
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            older.Click += async (_, _) =>
+            {
+                older.IsEnabled = false;
+                older.Content = "Loading…";
+                await LoadOlderAsync();
+                if (_panelKind == "gallery") RenderGallery();
+            };
+            body.Add(older);
+        }
+        else if (media.Count > 0)
+            body.Add(Text("Start of loaded history."));
+        ShowPanel("🖼 Media gallery", body, "gallery");
     }
 
     private async void PlayVideo_Click(object sender, RoutedEventArgs e)
@@ -955,7 +1552,9 @@ public sealed partial class MainPage : Page
 
     public static MatrixEvent? UnreadTarget(MatrixRoom room)
     {
-        var msgs = room.Timeline.Where(e => e.Type != "m.reaction").ToList();
+        var msgs = room.Timeline.Where(e => e.Type != "m.reaction"
+            && e.MsgType is not ("m.poll.response" or "m.poll.end")
+            && !(e.ThreadRootId != null && !e.ThreadFallback)).ToList();
         if (room.ReadReceiptEventId != null)
         {
             var i = msgs.FindIndex(e => e.Id == room.ReadReceiptEventId);
@@ -1795,6 +2394,8 @@ public sealed partial class MainPage : Page
             _pinsSeq++; PinsButton.Content = "📌";
             _inboxOnlyHighlight = false; _inboxCurrentRoomOnly = false;
             _inboxSeq++;
+            PresenceText.Text = "";
+            PresenceText.Visibility = Visibility.Collapsed;
             _selectedSpaceId = null; _spaceStack.Clear();
             HomeTitle.Text = "Home";
             _client.SubscribeSpace(null); _spaceAvatars.Clear();

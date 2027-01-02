@@ -108,9 +108,12 @@
         <StackPanel Grid.Column="2">
           <TextBlock x:Name="RoomTitle" Text="Elephano" Foreground="White" FontSize="18" FontWeight="SemiBold"/>
           <TextBlock x:Name="RoomTopic" Text="" Foreground="#B9A8CC" FontSize="12" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
+          <TextBlock x:Name="PresenceText" Text="" Foreground="#8E7CA8" FontSize="11" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
           <TextBlock x:Name="Status" Text="" Foreground="#8E7CA8" FontSize="11"/>
         </StackPanel>
         <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="8">
+          <Button Content="🧵" Click="Threads_Click" ToolTipService.ToolTip="Threads in this room"/>
+          <Button Content="🖼" Click="Gallery_Click" ToolTipService.ToolTip="Media gallery"/>
           <Button x:Name="PinsButton" Content="📌" Click="Pins_Click" ToolTipService.ToolTip="Pinned messages"/>
           <Button Content="📞" Click="Call_Click" ToolTipService.ToolTip="Call"/>
           <Button Content="⋮" Click="Settings_Click" ToolTipService.ToolTip="Settings"/>
@@ -135,14 +138,52 @@
               <TextBlock Text="📌 Pinned" Foreground="#9C8BB5" FontSize="11" FontWeight="SemiBold" Visibility="{Binding PinnedVisibility}"/>
               <Border Background="#2A2135" CornerRadius="8" Padding="10" Visibility="{Binding ReplyVisibility}">
                 <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap"/></Border>
-              <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Visibility="{Binding ThumbVisibility}"><Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" Stretch="Uniform"/></Border>
+              <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Visibility="{Binding ThumbVisibility}"><Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" Stretch="Uniform" Opacity="{Binding ThumbOpacity}"/></Border>
+              <Image Source="{Binding Thumb}" Width="180" Height="180" Stretch="Uniform" HorizontalAlignment="Left" Visibility="{Binding StickerVisibility}"/>
+              <Button Content="{Binding SpoilerLabel}" Tag="{Binding}" Click="RevealSpoiler_Click" Visibility="{Binding SpoilerVisibility}" HorizontalAlignment="Left"/>
               <Button Content="▶ Play video" Tag="{Binding}" Click="PlayVideo_Click" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
               <Button Content="↻ Image failed to load — retry" Tag="{Binding}" Click="RetryThumb_Click" Visibility="{Binding ThumbFailedVisibility}" HorizontalAlignment="Left"/>
               <Border Background="#241B30" CornerRadius="10" Padding="12" HorizontalAlignment="Left" Visibility="{Binding FileVisibility}">
                 <TextBlock Text="{Binding FileLabel}" Foreground="#F1EAF9" TextWrapping="Wrap"/></Border>
               <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="520" Height="300" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
               <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="{Binding BodyVisibility}"/>
+              <ItemsControl ItemsSource="{Binding EmojiItems}" Visibility="{Binding EmojiVisibility}">
+                <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="4"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate><DataTemplate>
+                  <Grid Width="36" Height="36" ToolTipService.ToolTip="{Binding Label}">
+                    <TextBlock Text="{Binding Label}" Foreground="#9C8BB5" FontSize="10" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    <Image Source="{Binding Image}" Width="36" Height="36" Stretch="Uniform"/>
+                  </Grid>
+                </DataTemplate></ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <Border Background="#241B30" CornerRadius="10" Padding="12" HorizontalAlignment="Left" MaxWidth="520" Visibility="{Binding PollVisibility}">
+                <StackPanel Spacing="6">
+                  <TextBlock Text="{Binding PollQuestion}" Foreground="#F1EAF9" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                  <ItemsControl ItemsSource="{Binding PollAnswers}">
+                    <ItemsControl.ItemTemplate><DataTemplate>
+                      <StackPanel Spacing="2" Margin="0,0,0,4">
+                        <Button Content="{Binding Text}" IsEnabled="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" ToolTipService.ToolTip="Voting is disabled while sending is disabled"/>
+                        <TextBlock Text="{Binding Bar}" Foreground="#C9A7EB" FontSize="12"/>
+                        <TextBlock Text="{Binding Count}" Foreground="#B9A8CC" FontSize="12"/>
+                      </StackPanel>
+                    </DataTemplate></ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                  <TextBlock Text="{Binding PollFooter}" Foreground="#9C8BB5" FontSize="12" TextWrapping="Wrap"/>
+                </StackPanel>
+              </Border>
+              <Button Tag="{Binding}" Click="LinkPreview_Click" Visibility="{Binding LinkVisibility}" HorizontalAlignment="Left" MaxWidth="520" Padding="0" Background="Transparent">
+                <Border Background="#241B30" CornerRadius="10" Padding="12" BorderBrush="#4A3A5E" BorderThickness="1,0,0,0">
+                  <StackPanel Spacing="4">
+                    <Image Source="{Binding LinkThumb}" MaxHeight="180" MaxWidth="496" Stretch="Uniform" HorizontalAlignment="Left" Visibility="{Binding LinkThumbVisibility}"/>
+                    <TextBlock Text="{Binding LinkTitle}" Foreground="#F1EAF9" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding LinkDescription}" Foreground="#B9A8CC" FontSize="13" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis"/>
+                    <TextBlock Text="{Binding LinkUrl}" Foreground="#8E7CA8" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                  </StackPanel>
+                </Border>
+              </Button>
+              <Button Content="{Binding ThreadLabel}" Tag="{Binding}" Click="Thread_Click" Visibility="{Binding ThreadVisibility}" HorizontalAlignment="Left"/>
               <TextBlock Text="{Binding Reactions}" Foreground="#B9A8CC" Visibility="{Binding ReactionsVisibility}"/>
+              <TextBlock Text="{Binding SeenBy}" Foreground="#8E7CA8" FontSize="11" TextWrapping="Wrap" Visibility="{Binding SeenVisibility}"/>
             </StackPanel>
           </Grid>
         </DataTemplate></ListView.ItemTemplate>

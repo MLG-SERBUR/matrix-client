@@ -69,3 +69,25 @@ Compared against Eleflant (Flutter branch) `lib/shell.dart` +
 - [x] ← Back after any jump (pins/inbox/search) returns to prior
       room, space filter, and scroll position
 - [x] Read-only: no pin/unpin actions while sending is disabled
+
+## Threads / polls / emoji / receipts / presence / gallery / spoiler / previews
+- [x] Threads: /threads roots panel, root-row 🧵 counts (loaded
+      or server count), /relations thread panel, non-fallback
+      replies hidden from main timeline, read-only
+- [x] Polls: MSC3381 both namespaces, disabled vote buttons,
+      latest-per-user tallies capped at max_selections,
+      undisclosed hidden until end, post-end responses ignored
+- [x] Custom emoji: formatted_body data-mx-emoticon imgs +
+      im.ponies.room_emotes / m.room.image_pack shortcodes;
+      m.sticker renders at sticker size
+- [x] Read receipts: receipts extension parsed for all users,
+      👁 Seen by under the last-read message
+- [x] Presence: /presence polls (bounded, 1/min/user) for
+      recent senders, sender dots + header line; m.presence
+      parsed if sent; silent when server disables presence
+- [x] Media gallery: 🖼 panel grid over loaded timeline,
+      tap-to-jump, load-older extends, live updates
+- [x] Spoiler: MSC4193 media + MSC2010 text, tiny pixelated
+      decode + dim while hidden, tap reveals full size
+- [x] Link previews: preview_url OpenGraph card (cached,
+      failures negative-cached), tap opens URL
