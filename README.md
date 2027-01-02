@@ -12,8 +12,9 @@ Back returns to the prior room/scroll), jump-to-unread +
 scroll-to-bottom, spaces rail with nested subspace drill +
 back arrow (robust sticky classification: hierarchy
 room_type/children_state, m.space.child state, fetched child
-hierarchy/state through a bounded cache), search over loaded
-messages, logout. Threads view (🧵 header panel via /threads,
+hierarchy/state through a bounded cache), server search
+(space-scoped when a space is selected; Enter in the room
+filter searches messages), logout. Threads view (🧵 header panel via /threads,
 root-row reply counts, thread panel via /relations; thread
 replies hidden from the main timeline unless fallback), polls
 render read-only (MSC3381 both namespaces, latest-vote-per-user

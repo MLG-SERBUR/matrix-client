@@ -56,16 +56,16 @@
             </Border>
             <Ellipse Width="32" Height="32"><Ellipse.Fill><ImageBrush x:Name="SpaceHeaderBrush" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
           </Grid>
-          <TextBlock Grid.Column="2" x:Name="HomeTitle" Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="2" x:Name="HomeTitle" Text="Home" FontSize="22" FontWeight="SemiBold" Foreground="White" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
           <Button x:Name="SpaceHomeButton" Grid.Column="3" Content="⌂" Click="SpaceHome_Click" ToolTipService.ToolTip="Home" Visibility="Collapsed" Margin="0,0,8,0" VerticalAlignment="Center"/>
           <Button Grid.Column="4" Content="🔍" Click="Search_Click" ToolTipService.ToolTip="Search messages (server)"/>
         </Grid>
         <TextBlock x:Name="SpaceTopic" Text="" Foreground="#B9A8CC" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
-        <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms and messages" TextChanged="RoomSearch_TextChanged"/>
+        <TextBox x:Name="RoomSearch" PlaceholderText="Filter rooms — Enter searches messages" TextChanged="RoomSearch_TextChanged" KeyDown="RoomSearch_KeyDown"/>
       </StackPanel>
       <Border x:Name="SyncErrorBar" Grid.Row="1" Background="#5C2E2E" CornerRadius="8" Margin="12,0,12,8" Padding="10,8" Visibility="Collapsed">
         <Grid ColumnDefinitions="*,Auto">
-          <TextBlock x:Name="SyncErrorText" Foreground="#FFD9D6" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <TextBlock x:Name="SyncErrorText" Foreground="#FFD9D6" TextWrapping="Wrap" IsTextSelectionEnabled="True" VerticalAlignment="Center"/>
           <Button Grid.Column="1" Content="Retry" Click="SyncRetry_Click" Margin="8,0,0,0"/>
         </Grid>
       </Border>
@@ -113,10 +113,10 @@
           <Ellipse Width="40" Height="40"><Ellipse.Fill><ImageBrush x:Name="HeaderAvatarBrush" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
         </Grid>
         <StackPanel Grid.Column="3">
-          <TextBlock x:Name="RoomTitle" Text="Elephano" Foreground="White" FontSize="18" FontWeight="SemiBold"/>
+          <TextBlock x:Name="RoomTitle" Text="Elephano" Foreground="White" FontSize="18" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
           <TextBlock x:Name="RoomTopic" Text="" Foreground="#B9A8CC" FontSize="12" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
           <TextBlock x:Name="PresenceText" Text="" Foreground="#8E7CA8" FontSize="11" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
-          <TextBlock x:Name="Status" Text="" Foreground="#8E7CA8" FontSize="11"/>
+          <TextBlock x:Name="Status" Text="" Foreground="#8E7CA8" FontSize="11" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
         <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="8">
           <Button Content="🧵" Click="Threads_Click" ToolTipService.ToolTip="Threads in this room"/>
@@ -126,7 +126,7 @@
           <Button Content="⋮" Click="Settings_Click" ToolTipService.ToolTip="Settings"/>
         </StackPanel>
       </Grid>
-      <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent" Padding="8,8">
+      <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent" Padding="8,16,8,8">
         <ListView.ItemTemplate><DataTemplate>
           <Grid ColumnDefinitions="44,*" RowDefinitions="Auto,Auto,Auto,*" Padding="10,3"><Border Grid.Row="3" Grid.ColumnSpan="2" Background="#3D2C55" CornerRadius="8" Visibility="{Binding HighlightVisibility}"/>
             <Grid Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,*" Margin="0,8,0,2" Visibility="{Binding DateDividerVisibility}">

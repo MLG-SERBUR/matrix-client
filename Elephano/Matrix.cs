@@ -162,6 +162,11 @@ public sealed class MatrixClient
         string Description, string? ImageMxc, string SiteName);
     private readonly Dictionary<string, LinkPreview?> _previewCache = new();
     private string? _pos;
+    // Unique per launch: reusing a fixed conn_id across
+    // restarts/instances lets the server answer from stale
+    // connection state (empty room list, unknown-pos loops).
+    private readonly string _connId =
+        "elephano-" + Guid.NewGuid().ToString("N")[..12];
     private string? _subscribed;
     private string? _subscribedSpace;
     // Bounded child-classification cache: room id -> (isSpace,
@@ -203,6 +208,69 @@ public sealed class MatrixClient
     private static string? PropStr(JsonElement el, string name) =>
         TryProp(el, name, out var v) ? JsonStr(v) : null;
 
+    // Plain-text display of a markdown body: the timeline is a
+    // TextBlock, so raw "[label](url)" / "**bold**" from
+    // markdown senders showed literally (body and reply quote).
+    // Link label wins, URL kept in parens when it differs so a
+    // read-only client does not lose where it pointed.
+    // Underscore emphasis is left alone (snake_case / URLs).
+    public static string StripMarkdown(string body)
+    {
+        if (body.IndexOfAny(new[] { '[', '*', '`', '~', '#' }) < 0)
+            return body;
+        var rx = System.Text.RegularExpressions.RegexOptions.None;
+        body = System.Text.RegularExpressions.Regex.Replace(body,
+            @"!?\[([^\]]*)\]\((https?://[^\s)]+|mxc://[^\s)]+|mailto:[^\s)]+)\)",
+            m => m.Groups[1].Value.Length == 0
+                    || m.Groups[1].Value == m.Groups[2].Value
+                ? m.Groups[2].Value
+                : $"{m.Groups[1].Value} ({m.Groups[2].Value})", rx);
+        body = System.Text.RegularExpressions.Regex.Replace(body,
+            @"\*\*([^*]+)\*\*|__([^_]+)__|~~([^~]+)~~|`([^`]+)`",
+            m => m.Groups[1].Value + m.Groups[2].Value
+                + m.Groups[3].Value + m.Groups[4].Value, rx);
+        body = System.Text.RegularExpressions.Regex.Replace(body,
+            @"(?<![\w*])\*([^\s*][^*]*[^\s*]|[^\s*])\*(?![\w*])",
+            "$1", rx);
+        body = System.Text.RegularExpressions.Regex.Replace(body,
+            @"(?m)^#{1,6}\s+", "", rx);
+        return body;
+    }
+
+    // Edit events (m.replace) are the same message as their
+    // original for inbox/search dedupe: server notifications
+    // and local mention scans both surface original + edit as
+    // two identical rows otherwise.
+    public static string CanonicalEventId(MatrixEvent e) =>
+        e.Edited && !string.IsNullOrEmpty(e.RelatesTo)
+            ? e.RelatesTo! : e.Id;
+
+    // m.call.member is a state event refreshed per device /
+    // expiry: one call produced ~10 identical "joined the
+    // call" lines. Keep a join only when the sender is not
+    // already shown in the call, a leave only when they are.
+    // Other system lines pass through untouched.
+    public static List<MatrixEvent> CollapseCallLines(
+        IEnumerable<MatrixEvent> events)
+    {
+        var inCall = new HashSet<string>();
+        var kept = new List<MatrixEvent>();
+        foreach (var e in events)
+        {
+            bool callMember = e.Type is "m.call.member"
+                or "org.matrix.msc3401.call.member" or "m.rtc.member";
+            if (callMember && e.SystemLabel != null)
+            {
+                bool joined = e.SystemLabel.EndsWith(
+                    "joined the call", StringComparison.Ordinal);
+                if (joined && !inCall.Add(e.Sender)) continue;
+                if (!joined && !inCall.Remove(e.Sender)) continue;
+            }
+            kept.Add(e);
+        }
+        return kept;
+    }
+
     // Homeserver discovery: bare name or URL -> base_url via
     // .well-known/matrix/client; input may already be the base URL.
     private async Task<string> DiscoverHomeserverAsync(string serverName,
@@ -215,7 +283,9 @@ public sealed class MatrixClient
         {
             var wk = JsonDocument.Parse(await _http.GetStringAsync(
                 hs + "/.well-known/matrix/client", ct)).RootElement;
-            hs = wk.GetProperty("m.homeserver").GetProperty("base_url").GetString()!.TrimEnd('/');
+            if (TryProp(wk, "m.homeserver", out var mh)
+                && PropStr(mh, "base_url") is { Length: > 0 } baseUrl)
+                hs = baseUrl.TrimEnd('/');
         }
         catch (OperationCanceledException) { throw; }
         catch { /* hs may already be base url */ }
@@ -243,8 +313,10 @@ public sealed class MatrixClient
         {
             var flows = JsonDocument.Parse(await _http.GetStringAsync(
                 hs + "/_matrix/client/v3/login", ct)).RootElement;
-            var types = flows.GetProperty("flows").EnumerateArray()
-                .Select(f => f.GetProperty("type").GetString()).ToList();
+            var types = TryProp(flows, "flows", out var fl)
+                && fl.ValueKind == JsonValueKind.Array
+                ? fl.EnumerateArray().Select(f => PropStr(f, "type")).ToList()
+                : new List<string?>();
             if (!types.Contains("m.login.password"))
                 throw new InvalidOperationException(
                     "This homeserver does not offer username/password login. Use SSO.");
@@ -271,8 +343,8 @@ public sealed class MatrixClient
             try
             {
                 var err = JsonDocument.Parse(text).RootElement;
-                var code = err.TryGetProperty("errcode", out var c) ? c.GetString() : null;
-                var msg = err.TryGetProperty("error", out var m) ? m.GetString() : null;
+                var code = PropStr(err, "errcode");
+                var msg = PropStr(err, "error");
                 detail = code switch
                 {
                     "M_FORBIDDEN" => "Invalid username or password.",
@@ -288,10 +360,12 @@ public sealed class MatrixClient
         Session = new MatrixSession
         {
             Homeserver = hs,
-            AccessToken = j.GetProperty("access_token").GetString()!,
-            UserId = j.GetProperty("user_id").GetString()!,
-            DeviceId = j.TryGetProperty("device_id", out var d) ? d.GetString() ?? "" : "",
-            RefreshToken = j.TryGetProperty("refresh_token", out var r) ? r.GetString() ?? "" : "",
+            AccessToken = PropStr(j, "access_token")
+                ?? throw new InvalidOperationException("login response had no access_token"),
+            UserId = PropStr(j, "user_id")
+                ?? throw new InvalidOperationException("login response had no user_id"),
+            DeviceId = PropStr(j, "device_id") ?? "",
+            RefreshToken = PropStr(j, "refresh_token") ?? "",
         };
         TokenStore.Save(Session);
     }
@@ -303,10 +377,13 @@ public sealed class MatrixClient
         var hs = await DiscoverHomeserverAsync(serverName, ct);
         var meta = JsonDocument.Parse(await _http.GetStringAsync(
             hs + "/_matrix/client/v1/auth_metadata", ct)).RootElement;
-        Session.Issuer = meta.GetProperty("issuer").GetString()!;
-        var authEp = meta.GetProperty("authorization_endpoint").GetString()!;
-        var tokenEp = meta.GetProperty("token_endpoint").GetString()!;
-        var regEp = meta.GetProperty("registration_endpoint").GetString()!;
+        Session.Issuer = PropStr(meta, "issuer") ?? "";
+        var authEp = PropStr(meta, "authorization_endpoint")
+            ?? throw new InvalidOperationException("auth_metadata had no authorization_endpoint");
+        var tokenEp = PropStr(meta, "token_endpoint")
+            ?? throw new InvalidOperationException("auth_metadata had no token_endpoint");
+        var regEp = PropStr(meta, "registration_endpoint")
+            ?? throw new InvalidOperationException("auth_metadata had no registration_endpoint");
 
         Session.DeviceId = "ELEPHANO" + B64Url(RandomNumberGenerator.GetBytes(6)).ToUpperInvariant()[..8];
 
@@ -337,8 +414,10 @@ public sealed class MatrixClient
         var regResp = await _http.PostAsync(regEp,
             new StringContent(regBody, Encoding.UTF8, "application/json"), ct);
         regResp.EnsureSuccessStatusCode();
-        Session.ClientId = JsonDocument.Parse(await regResp.Content.ReadAsStringAsync(ct))
-            .RootElement.GetProperty("client_id").GetString()!;
+        Session.ClientId = PropStr(JsonDocument.Parse(
+                await regResp.Content.ReadAsStringAsync(ct)).RootElement,
+                "client_id")
+            ?? throw new InvalidOperationException("registration response had no client_id");
 
         var verifier = B64Url(RandomNumberGenerator.GetBytes(48));
         var challenge = B64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
@@ -389,8 +468,10 @@ public sealed class MatrixClient
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"token {resp.StatusCode}: {text}");
         var j = JsonDocument.Parse(text).RootElement;
-        Session.AccessToken = j.GetProperty("access_token").GetString()!;
-        if (j.TryGetProperty("refresh_token", out var r)) Session.RefreshToken = r.GetString() ?? "";
+        Session.AccessToken = PropStr(j, "access_token")
+            ?? throw new InvalidOperationException("token response had no access_token");
+        if (PropStr(j, "refresh_token") is { } refresh)
+            Session.RefreshToken = refresh;
     }
 
     public bool Restore()
@@ -426,7 +507,8 @@ public sealed class MatrixClient
         {
             var meta = JsonDocument.Parse(await _http.GetStringAsync(
                 Session.Homeserver + "/_matrix/client/v1/auth_metadata", ct)).RootElement;
-            await TokenRequestAsync(meta.GetProperty("token_endpoint").GetString()!,
+            await TokenRequestAsync(PropStr(meta, "token_endpoint")
+                ?? throw new InvalidOperationException("auth_metadata had no token_endpoint"),
                 new() { ["grant_type"] = "refresh_token",
                         ["refresh_token"] = Session.RefreshToken,
                         ["client_id"] = Session.ClientId }, ct);
@@ -440,8 +522,9 @@ public sealed class MatrixClient
     {
         var resp = await SendAsync(HttpMethod.Get, "/_matrix/client/v3/account/whoami", null, ct);
         resp.EnsureSuccessStatusCode();
-        Session.UserId = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct))
-            .RootElement.GetProperty("user_id").GetString()!;
+        Session.UserId = PropStr(JsonDocument.Parse(
+                await resp.Content.ReadAsStringAsync(ct)).RootElement,
+                "user_id") ?? Session.UserId;
     }
 
     public void Subscribe(string? roomId) => _subscribed = roomId;
@@ -469,7 +552,7 @@ public sealed class MatrixClient
         };
         var body = new Dictionary<string, object?>
         {
-            ["conn_id"] = "elephano",
+            ["conn_id"] = _connId,
             ["lists"] = new Dictionary<string, object>
             {
                 ["all"] = new Dictionary<string, object>
@@ -504,7 +587,17 @@ public sealed class MatrixClient
         var resp = await SendAsync(HttpMethod.Post, path, JsonSerializer.Serialize(body), ct);
         var text = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"sync {resp.StatusCode}: {text[..Math.Min(300, text.Length)]}");
+        {
+            // Stale/expired pos: retrying it every 5s pinned the
+            // error banner and left rooms empty at startup. Drop
+            // it so the next round is a fresh initial sync.
+            if (_pos != null && (text.Contains("M_UNKNOWN_POS")
+                    || text.Contains("unknown pos", StringComparison.OrdinalIgnoreCase)))
+                _pos = null;
+            // Full server text, never truncated: the banner is
+            // the only diagnostic the user can report back.
+            throw new InvalidOperationException($"sync {resp.StatusCode}: {text}");
+        }
         var root = JsonDocument.Parse(text).RootElement;
         return ApplySync(root);
     }
@@ -535,6 +628,8 @@ public sealed class MatrixClient
             && recRooms.ValueKind == JsonValueKind.Object)
             foreach (var rp in recRooms.EnumerateObject())
             {
+              try
+              {
                 if (!Rooms.TryGetValue(rp.Name, out var room)
                     || rp.Value.ValueKind != JsonValueKind.Object)
                     continue;
@@ -567,6 +662,8 @@ public sealed class MatrixClient
                         room.ReadReceiptEventId = at;
                 }
                 if (!changed.Contains(rp.Name)) changed.Add(rp.Name);
+              }
+              catch { continue; } // one poison receipt entry
             }
         // m.presence, if a server ever sends it in sync: classic
         // top-level shape or a sliding-sync extension. Sender is
@@ -582,6 +679,8 @@ public sealed class MatrixClient
         if (presEvents.ValueKind == JsonValueKind.Array)
             foreach (var ev in presEvents.EnumerateArray())
             {
+              try
+              {
                 if (PropStr(ev, "type") != "m.presence") continue;
                 TryProp(ev, "content", out var pc);
                 var userId = PropStr(pc, "user_id")
@@ -591,8 +690,10 @@ public sealed class MatrixClient
                     PropStr(pc, "presence") ?? "offline",
                     TryProp(pc, "last_active_ago", out var la)
                         && la.ValueKind == JsonValueKind.Number
-                        ? la.GetInt64() : -1,
+                        && la.TryGetInt64(out var agoMs) ? agoMs : -1,
                     PropStr(pc, "status_msg") ?? "");
+              }
+              catch { continue; } // one poison presence entry
             }
         return changed;
     }
@@ -606,11 +707,13 @@ public sealed class MatrixClient
         if (PropStr(r, "topic") is { } topic) room.Topic = topic;
         if (PropStr(r, "avatar") is { } avatar) room.AvatarMxc = avatar;
         if (TryProp(r, "notification_count", out var nc)
-            && nc.ValueKind == JsonValueKind.Number)
-            room.NotificationCount = nc.GetInt32();
+            && nc.ValueKind == JsonValueKind.Number
+            && nc.TryGetInt32(out var nCount))
+            room.NotificationCount = nCount;
         if (TryProp(r, "highlight_count", out var hc)
-            && hc.ValueKind == JsonValueKind.Number)
-            room.HighlightCount = hc.GetInt32();
+            && hc.ValueKind == JsonValueKind.Number
+            && hc.TryGetInt32(out var hCount))
+            room.HighlightCount = hCount;
         if (TryProp(r, "required_state", out var state)
             && state.ValueKind == JsonValueKind.Array)
             foreach (var ev in state.EnumerateArray()) ApplyState(room, ev);
@@ -848,7 +951,8 @@ public sealed class MatrixClient
             && minfo.ValueKind == JsonValueKind.Object)
         {
             long Num(string k) => minfo.TryGetProperty(k, out var v)
-                && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : 0;
+                && v.ValueKind == JsonValueKind.Number
+                && v.TryGetInt64(out var num) ? num : 0;
             mediaW = (int)Num("w"); mediaH = (int)Num("h");
             durationMs = Num("duration"); sizeBytes = Num("size");
         }
@@ -937,6 +1041,7 @@ public sealed class MatrixClient
                 if (um.Success)
                     firstUrl = um.Value.TrimEnd('.', ',', '!', '?', ';');
             }
+            if (!redacted) body = StripMarkdown(body);
         }
         else if (IsPollStart(type))
         {
@@ -958,8 +1063,9 @@ public sealed class MatrixClient
                             pollAnswers.Add(new PollAnswer(aid,
                                 PollText(a) ?? aid));
                 if (poll.TryGetProperty("max_selections", out var ms)
-                    && ms.ValueKind == JsonValueKind.Number)
-                    pollMax = Math.Max(1, ms.GetInt32());
+                    && ms.ValueKind == JsonValueKind.Number
+                    && ms.TryGetInt32(out var maxSel))
+                    pollMax = Math.Max(1, maxSel);
                 pollUndisclosed = (Str(poll, "kind") ?? "")
                     .Contains("undisclosed", StringComparison.OrdinalIgnoreCase);
             }
@@ -1046,7 +1152,8 @@ public sealed class MatrixClient
                     || (TryProp(content, "application", out _)
                         && !(TryProp(content, "expires_ts", out var exp)
                             && exp.ValueKind == JsonValueKind.Number
-                            && exp.GetInt64() == 0)));
+                            && exp.TryGetInt64(out var expMs)
+                            && expMs == 0)));
             systemLabel = active
                 ? $"{ShortId(senderId)} joined the call"
                 : $"{ShortId(senderId)} left the call";
@@ -1074,7 +1181,7 @@ public sealed class MatrixClient
         return new MatrixEvent(eventId, sender, type, body, mxc,
             TryProp(ev, "origin_server_ts", out var ts)
                 && ts.ValueKind == JsonValueKind.Number
-                ? ts.GetInt64() : 0,
+                && ts.TryGetInt64(out var tsMs) ? tsMs : 0,
             replyTo, relatesTo, reactionKey, msgtype, mediaMxc,
             PropStr(ev, "room_id"),
             mentionsMe, threadRoot, threadFallback,
@@ -1122,8 +1229,7 @@ public sealed class MatrixClient
                     && arr.ValueKind == JsonValueKind.Array)
                     foreach (var item in arr.EnumerateArray())
                         any |= ApplyHierarchyRoom(item) != null;
-                from = root.TryGetProperty("next_batch", out var nb)
-                    && nb.ValueKind == JsonValueKind.String ? nb.GetString() : null;
+                from = PropStr(root, "next_batch");
                 if (string.IsNullOrEmpty(from)) break;
             }
         }
@@ -1152,7 +1258,7 @@ public sealed class MatrixClient
         if (PropStr(item, "room_type") == "m.space")
             room.IsSpace = true;
         if (string.IsNullOrEmpty(room.Name)) room.Name = id;
-        if (item.TryGetProperty("children_state", out var children)
+        if (TryProp(item, "children_state", out var children)
             && children.ValueKind == JsonValueKind.Array)
             foreach (var child in children.EnumerateArray())
                 if (PropStr(child, "type") == "m.space.child")
@@ -1341,8 +1447,7 @@ public sealed class MatrixClient
             && chunk.ValueKind == JsonValueKind.Array)
             MergeEvents(room, chunk.EnumerateArray().Select(ParseEvent)
                 .Where(e => e != null).Cast<MatrixEvent>());
-        room.PrevBatch = root.TryGetProperty("end", out var end)
-            && end.ValueKind == JsonValueKind.String ? end.GetString() : null;
+        room.PrevBatch = PropStr(root, "end");
         if (room.Timeline.Count == before) room.PrevBatch = null;
         return room.Timeline.Count - before;
     }
@@ -1399,7 +1504,8 @@ public sealed class MatrixClient
             PropStr(ev, "sender") ?? "",
             type ?? "", $"📌 Pinned event ({type ?? "unknown"})", null,
             TryProp(ev, "origin_server_ts", out var ts)
-                && ts.ValueKind == JsonValueKind.Number ? ts.GetInt64() : 0,
+                && ts.ValueKind == JsonValueKind.Number
+                && ts.TryGetInt64(out var tsMs) ? tsMs : 0,
             null, null, null, null, null,
             PropStr(ev, "room_id"));
     }
@@ -1421,12 +1527,9 @@ public sealed class MatrixClient
             {
                 var j = JsonDocument.Parse(
                     await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                if (j.TryGetProperty("avatar_url", out var a)
-                    && a.ValueKind == JsonValueKind.String)
-                    avatar = a.GetString() ?? "";
-                if (j.TryGetProperty("displayname", out var dn)
-                    && dn.ValueKind == JsonValueKind.String
-                    && dn.GetString()?.Trim() is { Length: > 0 } display)
+                avatar = PropStr(j, "avatar_url") ?? "";
+                if (PropStr(j, "displayname")?.Trim()
+                    is { Length: > 0 } display)
                     UserNames[userId] = display;
             }
         }
@@ -1462,8 +1565,7 @@ public sealed class MatrixClient
             try
             {
                 var err = JsonDocument.Parse(text).RootElement;
-                detail = err.TryGetProperty("error", out var m)
-                    ? m.GetString() ?? text : text;
+                detail = PropStr(err, "error") ?? text;
             }
             catch { }
             throw new InvalidOperationException(
@@ -1485,7 +1587,7 @@ public sealed class MatrixClient
                     && rd.ValueKind == JsonValueKind.True;
                 long ts = TryProp(n, "ts", out var t)
                     && t.ValueKind == JsonValueKind.Number
-                    ? t.GetInt64() : parsed.Ts;
+                    && t.TryGetInt64(out var tsMs) ? tsMs : parsed.Ts;
                 // Highlight = push actions set the highlight tweak.
                 bool highlight = TryProp(n, "actions", out var acts)
                     && acts.ValueKind == JsonValueKind.Array
@@ -1497,8 +1599,7 @@ public sealed class MatrixClient
                 items.Add(new Notification(room, parsed, read, ts,
                     highlight || onlyHighlight));
             }
-        var next = root.TryGetProperty("next_token", out var nt)
-            && nt.ValueKind == JsonValueKind.String ? nt.GetString() : null;
+        var next = PropStr(root, "next_token");
         // A token that repeats the one we just used would page
         // forever; treat it as the end.
         if (string.IsNullOrEmpty(next) || next == from) next = null;
@@ -1538,7 +1639,7 @@ public sealed class MatrixClient
                 var state = PropStr(j, "presence") ?? "offline";
                 long ago = TryProp(j, "last_active_ago", out var la)
                     && la.ValueKind == JsonValueKind.Number
-                    ? la.GetInt64() : -1;
+                    && la.TryGetInt64(out var agoMs) ? agoMs : -1;
                 var msg = PropStr(j, "status_msg") ?? "";
                 lock (Presence)
                 {
@@ -1572,9 +1673,7 @@ public sealed class MatrixClient
             {
                 var j = JsonDocument.Parse(
                     await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                string? Og(string key) => j.TryGetProperty(key, out var v)
-                    && v.ValueKind == JsonValueKind.String
-                    ? v.GetString() : null;
+                string? Og(string key) => PropStr(j, key);
                 var title = Og("og:title") ?? "";
                 var desc = Og("og:description") ?? "";
                 if (title.Length > 0 || desc.Length > 0)
@@ -1616,8 +1715,9 @@ public sealed class MatrixClient
                             && TryProp(un, "m.relations", out var rels)
                             && TryProp(rels, "m.thread", out var th)
                             && TryProp(th, "count", out var cnt)
-                            && cnt.ValueKind == JsonValueKind.Number)
-                            room.ThreadCounts[parsed.Id] = cnt.GetInt32();
+                            && cnt.ValueKind == JsonValueKind.Number
+                            && cnt.TryGetInt32(out var tCount))
+                            room.ThreadCounts[parsed.Id] = tCount;
                     }
                     MergeEvents(room, roots);
                 }
@@ -1667,11 +1767,18 @@ public sealed class MatrixClient
             .OrderBy(e => e.Ts).ToList();
     }
 
-    // Server-side search across joined rooms; loaded-only was too narrow.
+    // Server-side search; loaded-only was too narrow. Scoped to
+    // the selected space's rooms when given: an unscoped recent
+    // 30 lets hits elsewhere crowd out the space's own match
+    // ("lamp" in a space showed no message results).
     public async Task<List<(MatrixRoom Room, MatrixEvent Event)>> SearchAsync(
-        string term, CancellationToken ct = default)
+        string term, IReadOnlyCollection<string>? roomIds = null,
+        CancellationToken ct = default)
     {
-        var hits = new List<(MatrixRoom, MatrixEvent)>();
+        var hits = new List<(MatrixRoom Room, MatrixEvent Event)>();
+        var filter = new Dictionary<string, object> { ["limit"] = 30 };
+        if (roomIds is { Count: > 0 })
+            filter["rooms"] = roomIds.ToArray();
         var body = JsonSerializer.Serialize(new Dictionary<string, object>
         {
             ["search_categories"] = new Dictionary<string, object>
@@ -1680,7 +1787,7 @@ public sealed class MatrixClient
                 {
                     ["search_term"] = term,
                     ["order_by"] = "recent",
-                    ["filter"] = new Dictionary<string, object> { ["limit"] = 30 },
+                    ["filter"] = filter,
                 },
             },
         });
@@ -1692,8 +1799,7 @@ public sealed class MatrixClient
             try
             {
                 var err = JsonDocument.Parse(text).RootElement;
-                detail = err.TryGetProperty("error", out var m)
-                    ? m.GetString() ?? text : text;
+                detail = PropStr(err, "error") ?? text;
             }
             catch { }
             throw new InvalidOperationException(
@@ -1710,6 +1816,11 @@ public sealed class MatrixClient
             if (ParseEvent(ev) is not { } parsed || parsed.RoomId == null) continue;
             if (!Rooms.TryGetValue(parsed.RoomId, out var room))
                 Rooms[parsed.RoomId] = room = new MatrixRoom { Id = parsed.RoomId, Name = parsed.RoomId };
+            // Original + its edit both index: one hit per message.
+            if (hits.Any(h => h.Room.Id == room.Id
+                    && CanonicalEventId(h.Event)
+                        == CanonicalEventId(parsed)))
+                continue;
             hits.Add((room, parsed));
         }
         return hits;

@@ -332,9 +332,23 @@ public sealed partial class MainPage : Page
     private bool _statusTransient;
     private DateTime _inboxRefreshedAt = DateTime.MinValue;
 
+    private double _timelineMediaWidth;
     public MainPage()
     {
         InitializeComponent();
+        // Media boxes cap to timeline width; re-render when that
+        // cap moves materially (panel open, window resize) so
+        // media neither clips nor stays shrunk.
+        Timeline.SizeChanged += (_, e) =>
+        {
+            double cap = Math.Max(160,
+                Math.Min(520, e.NewSize.Width - 96));
+            if (Math.Abs(cap - _timelineMediaWidth) < 40) return;
+            _timelineMediaWidth = cap;
+            if (_current != null) DispatcherQueue.TryEnqueue(
+                Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                () => { if (_current != null) UpdateTimeline(); });
+        };
         Timeline.ItemsSource = _messages;
         Rooms.ItemsSource = _rooms;
         if (_client.Restore()) { LoginOverlay.Visibility = Visibility.Collapsed; StartSync(); }
@@ -412,22 +426,28 @@ public sealed partial class MainPage : Page
         else PasswordLogin_Click(sender, e);
     }
 
-    // Human error text: no raw status codes / JSON dumps.
+    // Human error text, full detail kept: truncating at 160
+    // chars hid the actual sync failure the user had to report.
+    // The banner wraps + is selectable; the status line ellipsizes.
     private static string HumanError(Exception ex)
     {
         var m = ex.Message;
-        if (ex is HttpRequestException or TaskCanceledException
-            || m.Contains("timed out", StringComparison.OrdinalIgnoreCase))
-            return "couldn't reach the homeserver — check your connection";
-        if (m.Contains("401") || m.Contains("M_UNKNOWN_TOKEN"))
-            return "session expired — sign in again";
-        if (m.Contains("429") || m.Contains("M_LIMIT_EXCEEDED"))
-            return "rate limited by the homeserver — retrying shortly";
-        if (m.Contains("403") || m.Contains("M_FORBIDDEN"))
-            return "the homeserver refused that request";
-        if (System.Text.RegularExpressions.Regex.IsMatch(m, @"\b5\d\d\b"))
-            return "homeserver error — retrying shortly";
-        return m.Length > 160 ? m[..160] + "…" : m;
+        string? friendly =
+            ex is HttpRequestException or TaskCanceledException
+            || m.Contains("timed out", StringComparison.OrdinalIgnoreCase)
+            ? "couldn't reach the homeserver — check your connection"
+            : m.Contains("401") || m.Contains("M_UNKNOWN_TOKEN")
+            ? "session expired — sign in again"
+            : m.Contains("429") || m.Contains("M_LIMIT_EXCEEDED")
+            ? "rate limited by the homeserver — retrying shortly"
+            : m.Contains("403") || m.Contains("M_FORBIDDEN")
+            ? "the homeserver refused that request"
+            : System.Text.RegularExpressions.Regex.IsMatch(m,
+                    @"\b5\d\d\b")
+            ? "homeserver error — retrying shortly"
+            : null;
+        return friendly == null || m.Contains(friendly) ? m
+            : friendly + " — " + m;
     }
 
     // Transient status (jumped/space/failed/…) returns to the
@@ -490,6 +510,12 @@ public sealed partial class MainPage : Page
                     SyncErrorBar.Visibility = Visibility.Visible;
                     SetStatus("⚠ sync error: " + _syncError,
                         transient: false);
+                    if (_rooms.Count == 0)
+                    {
+                        RoomsEmpty.Text =
+                            "No rooms yet — sync failed, retrying…";
+                        RoomsEmpty.Visibility = Visibility.Visible;
+                    }
                 });
                 await Task.Delay(5000, ct);
             }
@@ -508,7 +534,11 @@ public sealed partial class MainPage : Page
         MatrixRoom? space = _selectedSpaceId != null
             && _client.Rooms.TryGetValue(_selectedSpaceId, out var sp) ? sp : null;
         var title = space?.Name ?? "Home";
-        if (HomeTitle.Text != title) HomeTitle.Text = title;
+        if (HomeTitle.Text != title)
+        {
+            HomeTitle.Text = title;
+            ToolTipService.SetToolTip(HomeTitle, title);
+        }
         UpdateSpaceHeader(space);
         // Eleflant parity: Home = all joined rooms; a space shows a
         // Subspaces section (direct child spaces, space order) then
@@ -695,7 +725,11 @@ public sealed partial class MainPage : Page
     private void UpdateHeader()
     {
         if (_current == null) return;
-        if (RoomTitle.Text != _current.Name) RoomTitle.Text = _current.Name;
+        if (RoomTitle.Text != _current.Name)
+        {
+            RoomTitle.Text = _current.Name;
+            ToolTipService.SetToolTip(RoomTitle, _current.Name);
+        }
         HeaderInitial.Text = InitialOf(_current.Name);
         if (_headerAvatarMxc != _current.AvatarMxc)
         {
@@ -1108,10 +1142,11 @@ public sealed partial class MainPage : Page
         // Main timeline hides reactions, edits, poll
         // responses/ends (folded into the poll card), and thread
         // replies that are not fallback replies (thread view).
-        var events = _current.Timeline.Where(e => e.Type != "m.reaction"
+        var events = MatrixClient.CollapseCallLines(
+            _current.Timeline.Where(e => e.Type != "m.reaction"
             && !e.Edited
             && e.MsgType is not ("m.poll.response" or "m.poll.end")
-            && !(e.ThreadRootId != null && !e.ThreadFallback)).ToList();
+            && !(e.ThreadRootId != null && !e.ThreadFallback)));
         var threadReplies = _current.Timeline
             .Where(e => e.ThreadRootId != null)
             .GroupBy(e => e.ThreadRootId!)
@@ -1163,7 +1198,8 @@ public sealed partial class MainPage : Page
             string dateLabel = !newDay ? ""
                 : day == DateTime.Today ? "  Today  "
                 : day == DateTime.Today.AddDays(-1) ? "  Yesterday  "
-                : $"  {day:dddd, MMMM d}{(day.Year == DateTime.Today.Year ? "" : ", yyyy")}  ";
+                : "  " + day.ToString(day.Year == DateTime.Today.Year
+                    ? "dddd, MMMM d" : "dddd, MMMM d, yyyy") + "  ";
             prevDay = day;
             bool isSystem = e.SystemLabel != null;
             bool grouped = !isSystem && !newDay
@@ -1274,8 +1310,14 @@ public sealed partial class MainPage : Page
                 double scale = Math.Min(Math.Min(maxW / w, maxH / h), 1.0);
                 return (Math.Max(48, w * scale), Math.Max(32, h * scale));
             }
-            var (thumbW, thumbH) = Fit(e.MediaW, e.MediaH, 520, 320);
-            var (videoW, videoH) = Fit(e.MediaW, e.MediaH, 520, 320);
+            // Cap to the visible timeline width (avatar + margins
+            // + padding): a fixed 520 box clipped when the panel
+            // was open or the window narrow.
+            double mediaMaxW = Timeline.ActualWidth <= 0 ? 520
+                : Math.Max(160,
+                    Math.Min(520, Timeline.ActualWidth - 96));
+            var (thumbW, thumbH) = Fit(e.MediaW, e.MediaH, mediaMaxW, 320);
+            var (videoW, videoH) = Fit(e.MediaW, e.MediaH, mediaMaxW, 320);
             string metaSuffix = fileMeta.Length > 0
                 ? $" ({fileMeta})" : "";
             if (row.Header != header || row.Body != body || row.Reply != reply
@@ -1855,9 +1897,12 @@ public sealed partial class MainPage : Page
             {
                 var ev = media[i + c];
                 var cell = new StackPanel { Spacing = 2 };
+                // Uniform, not UniformToFill: fill cropped the
+                // top/bottom off every non-cell-aspect item.
                 var img = new Image
                 {
-                    Height = 84, Stretch = Stretch.UniformToFill,
+                    Height = 84, Stretch = Stretch.Uniform,
+                    HorizontalAlignment = HorizontalAlignment.Center,
                     Opacity = ev.Spoiler ? 0.35 : 1.0,
                 };
                 cell.Children.Add(img);
@@ -2112,6 +2157,17 @@ public sealed partial class MainPage : Page
     private void RoomSearch_TextChanged(object sender, TextChangedEventArgs e) =>
         Refresh(_client.Rooms.Keys.ToList());
 
+    // Enter in the room filter searches messages (scoped to the
+    // selected space): typing "lamp" in a space only filtered
+    // the room list and showed no message results.
+    private void RoomSearch_KeyDown(object sender,
+        Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Enter) return;
+        e.Handled = true;
+        OpenSearch(RoomSearch.Text.Trim());
+    }
+
     private void Space_Click(object sender, RoutedEventArgs e) =>
         SelectSpace((sender as Button)?.Tag as string);
 
@@ -2285,18 +2341,37 @@ public sealed partial class MainPage : Page
         return hits;
     }
 
-    // Merge deduped by room+event. Server entries win (authoritative
-    // read/highlight flags); a local entry never downgrades a
-    // server one, and re-merging the same page changes nothing.
+    // Merge deduped by room+canonical event (an edit is its
+    // original: server + local scans surfaced both as duplicate
+    // rows). Server entries win read/highlight flags; a newer
+    // edit body still replaces the shown text, keeping the
+    // original id so the row jumps to the message.
     private static void MergeInbox(InboxState state,
         IEnumerable<MatrixClient.Notification> items, bool server)
     {
         foreach (var item in items)
         {
+            var key = MatrixClient.CanonicalEventId(item.Event);
             int at = state.Items.FindIndex(x => x.Room.Id == item.Room.Id
-                && x.Event.Id == item.Event.Id);
-            if (at < 0) state.Items.Add(item);
-            else if (server) state.Items[at] = item;
+                && MatrixClient.CanonicalEventId(x.Event) == key);
+            if (at < 0)
+                state.Items.Add(item.Event.Edited
+                    ? item with { Event = item.Event with { Id = key } }
+                    : item);
+            else if (server && !item.Event.Edited)
+                state.Items[at] = item;
+            else if (item.Event.Edited
+                && item.Ts >= state.Items[at].Ts)
+            {
+                var existing = state.Items[at];
+                state.Items[at] = existing with
+                {
+                    Event = item.Event with { Id = key },
+                    Ts = item.Ts,
+                    Read = server ? item.Read : existing.Read,
+                    Highlight = existing.Highlight || item.Highlight,
+                };
+            }
         }
         state.Items.Sort((a, b) => b.Ts.CompareTo(a.Ts));
     }
@@ -2796,9 +2871,27 @@ public sealed partial class MainPage : Page
     // Rows carry room avatar, sender display name, date/time and
     // a snippet around the match; errors stay visible above any
     // fallback hits instead of looking like "no results".
-    private void Search_Click(object sender, RoutedEventArgs e)
+    private void Search_Click(object sender, RoutedEventArgs e) =>
+        OpenSearch("");
+
+    private void OpenSearch(string initialTerm)
     {
-        var box = new TextBox { PlaceholderText = "Search messages" };
+        // Scope: selected space's descendant rooms, else all.
+        MatrixRoom? space = _selectedSpaceId != null
+            && _client.Rooms.TryGetValue(_selectedSpaceId, out var sp)
+            ? sp : null;
+        var scopeIds = space == null ? null
+            : DescendantIds(space)
+                .Where(id => _client.Rooms.TryGetValue(id, out var r)
+                    && !r.IsSpaceRoom)
+                .ToHashSet();
+        if (scopeIds is { Count: 0 }) { scopeIds = null; space = null; }
+        var box = new TextBox
+        {
+            PlaceholderText = space == null ? "Search messages"
+                : $"Search messages in {space.Name}",
+            Text = initialTerm,
+        };
         var results = new StackPanel { Spacing = 6 };
         box.TextChanged += async (_, _) =>
         {
@@ -2811,7 +2904,7 @@ public sealed partial class MainPage : Page
             if (seq != _searchSeq) return;
             List<(MatrixRoom Room, MatrixEvent Event)> hits;
             string? error = null;
-            try { hits = await _client.SearchAsync(term); }
+            try { hits = await _client.SearchAsync(term, scopeIds); }
             catch (Exception ex)
             {
                 hits = new();
@@ -2820,12 +2913,20 @@ public sealed partial class MainPage : Page
             bool fallback = false;
             if (hits.Count == 0) // loaded fallback (search disabled…)
             {
+                // Scoped like the server search; edited bodies
+                // count (mapped to the original), deduped.
                 hits = _client.Rooms.Values
+                    .Where(r => scopeIds == null
+                        || scopeIds.Contains(r.Id))
                     .SelectMany(r => r.Timeline.Where(ev =>
-                            ev.Type == "m.room.message" && !ev.Edited
+                            ev.Type == "m.room.message"
                             && ev.Body.Contains(term,
                                 StringComparison.OrdinalIgnoreCase))
                         .Select(ev => (Room: r, Event: ev)))
+                    .GroupBy(h => h.Room.Id + "\n"
+                        + MatrixClient.CanonicalEventId(h.Event))
+                    .Select(g => g.OrderByDescending(
+                        h => h.Event.Ts).First())
                     .OrderByDescending(h => h.Event.Ts).Take(30).ToList();
                 fallback = hits.Count > 0;
             }
@@ -2850,9 +2951,20 @@ public sealed partial class MainPage : Page
             foreach (var h in hits)
                 results.Children.Add(SearchRow(h.Room, h.Event, term));
         };
-        ShowPanel("Search", new UIElement[] { box, results }, "search");
+        ShowPanel(space == null ? "Search" : $"Search in {space.Name}",
+            new UIElement[] { box, results }, "search");
         DispatcherQueue.TryEnqueue(() =>
-            box.Focus(FocusState.Programmatic));
+        {
+            box.Focus(FocusState.Programmatic);
+            if (initialTerm.Length > 0)
+            {
+                // Text set before the handler existed: nudge it
+                // so the initial term actually searches.
+                box.Text = "";
+                box.Text = initialTerm;
+                box.SelectionStart = initialTerm.Length;
+            }
+        });
     }
 
     private Button SearchRow(MatrixRoom room, MatrixEvent ev, string term)

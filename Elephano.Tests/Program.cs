@@ -73,6 +73,44 @@ catch (Exception ex)
     Check(false, $"delta ApplySync threw: {ex.Message}");
 }
 
+// PC retest batch: markdown display, call-line collapse,
+// edit canonical id, poison top-level shapes.
+Check(room.Timeline.FirstOrDefault(e => e.Id == "$markdown")?.Body
+        == "see the lamp (https://example.org/lamp) now code",
+    "markdown link/bold/code stripped for display");
+Check(MatrixClient.StripMarkdown("**bold** and snake_case_name")
+        == "bold and snake_case_name",
+    "StripMarkdown keeps snake_case");
+var callLines = MatrixClient.CollapseCallLines(room.Timeline)
+    .Where(e => e.SystemLabel?.Contains("the call") == true).ToList();
+Check(callLines.Count == 2
+        && callLines[0].Id == "$calljoin0"
+        && callLines[1].Id == "$callleave",
+    "duplicate call joins collapse to join+leave");
+var edit = room.Timeline.FirstOrDefault(e => e.Id == "$edit");
+Check(edit != null && MatrixClient.CanonicalEventId(edit) == "$markdown"
+        && edit.Body == "edited lamp",
+    "edit canonicalizes to original (inbox/search dedupe)");
+
+// Poison top-level shapes must not throw or empty the rooms:
+// extensions/rooms/presence as strings, receipts room as array.
+try
+{
+    client.ApplySync(JsonDocument.Parse(
+        """{"pos":"fixture-pos-3","rooms":"poison","extensions":"poison","presence":"poison"}""")
+        .RootElement);
+    client.ApplySync(JsonDocument.Parse(
+        """{"extensions":{"receipts":{"rooms":{"!room:example.org":[1,2]}}},"presence":{"events":"poison"}}""")
+        .RootElement);
+    Check(client.Rooms.ContainsKey("!room:example.org")
+            && room.Timeline.Count > 0,
+        "poison sync shapes keep existing rooms");
+}
+catch (Exception ex)
+{
+    Check(false, $"poison sync shapes threw: {ex.Message}");
+}
+
 Console.WriteLine(failures == 0 ? "all fixture checks passed"
     : $"{failures} fixture check(s) failed");
 return failures == 0 ? 0 : 1;

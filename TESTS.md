@@ -13,7 +13,7 @@
 | Room switch | Click another room | Timeline lands at true bottom, latest message visible |
 | Load older | Scroll timeline to top | Older page loads, view stays anchored on same message, repeatable |
 | Inbox | Open Inbox with mentions older than loaded timelines | Server notifications included; click jumps + highlights |
-| Search | Search term only in unloaded history | Server results; click jumps to room/event and highlights row |
+| Search | Search term only in unloaded history; repeat inside a space (Enter in room filter) | Server results scoped to the space's rooms; click jumps to room/event and highlights row; original+edit one hit |
 | Sync status | Wait after sign-in | Status changes syncing… → synced HH:mm, never stuck |
 | Video controls | Play a video | Player is a sane 520x300 box, transport controls (seek/volume/fullscreen) visible |
 | Spaces rail | Sign in with joined/nested spaces | Home, divider, alphabetical tree with nested indented+smaller, avatar image circular crop (initial fallback), tooltip, selected ring, rail scrolls, bottom Inbox/Call/Settings |
@@ -45,5 +45,5 @@
 | Media gallery | Open 🖼 in a room with images/video/files/stickers | 3-column thumbnail grid newest first with type/date labels; tap jumps + highlights; Load older media extends into older history; new media appears live |
 | Spoiler media | Image/video with MSC4193 spoiler; text with data-mx-spoiler | Blurred/dimmed thumbnail + 🫣 Spoiler tap-to-reveal (reason shown when set); reveal loads full size; gallery cell stays obscured; unrevealed spoiler text hidden |
 | Link previews | Message containing a URL | preview_url OpenGraph card under the message (image/title/description/URL); tap opens the link; dead/no-preview URL shows no card and does not refetch |
-| Sync parse | Sign in / wait through several sync rounds on an account with receipts, presence, threads | No recurring "requires an element of type 'Object'... 'String'" sync banner; rooms/timeline update each round; string-form receipts still show Seen-by; one malformed room/event skips without stalling sync |
-| Sync fixture | `dotnet run --project Elephano.Tests` (also CI, gates publish) | All fixture checks pass: string/object receipts, presence degrade, thread root/reply, gallery media, poison entries skipped, receipt delta moves |
+| Sync parse | Sign in / wait through several sync rounds on an account with receipts, presence, threads | No recurring "requires an element of type 'Object'... 'String'" sync banner; rooms/timeline update each round; string-form receipts still show Seen-by; one malformed room/event skips without stalling sync; stale pos resets to initial sync; banner shows full untruncated error |
+| Sync fixture | `dotnet run --project Elephano.Tests` (also CI, gates publish) | All fixture checks pass: string/object receipts, presence degrade, thread root/reply, gallery media, poison entries skipped, receipt delta moves, markdown stripped, call joins collapsed, edit canonical id, poison top-level shapes keep rooms |
