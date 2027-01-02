@@ -33,11 +33,40 @@ public sealed partial class MainPage : Page
             ? Visibility.Visible : Visibility.Collapsed;
         public string Preview => Room.IsSpaceRoom
             ? "Space" + (Room.Topic.Length > 0 ? " · " + Room.Topic : "")
-            : Room.Timeline.LastOrDefault(e => e.Type != "m.reaction") is { } e
-            ? $"{Short(e.Sender)}: {(e.Mxc != null && IsFilename(e.Body) ? "image" : e.Body)}" : Room.Topic;
+            : Room.Timeline.LastOrDefault(e => e.Type != "m.reaction"
+                && !e.Edited) is { } e
+            ? e.SystemLabel ?? $"{NameOf(Room, e.Sender)}: {PreviewText(e)}"
+            : Room.Topic;
+        // Date stamp: today time, yesterday, weekday this week,
+        // else date (year when not this year).
         public string Time => Room.IsSpaceRoom ? "›"
-            : Room.LastTs == 0 ? ""
-            : DateTimeOffset.FromUnixTimeMilliseconds(Room.LastTs).LocalDateTime.ToString("HH:mm");
+            : Room.LastTs == 0 ? "" : Stamp(Room.LastTs);
+        public static string Stamp(long ts)
+        {
+            var t = DateTimeOffset.FromUnixTimeMilliseconds(ts).LocalDateTime;
+            var today = DateTime.Today;
+            if (t.Date == today) return t.ToString("HH:mm");
+            if (t.Date == today.AddDays(-1)) return "Yesterday";
+            if (t.Date > today.AddDays(-7)) return t.ToString("ddd");
+            return t.Year == today.Year ? t.ToString("MMM d")
+                : t.ToString("MMM d, yyyy");
+        }
+        public static string NameOf(MatrixRoom? room, string userId) =>
+            room != null && room.MemberNames.TryGetValue(userId, out var n)
+                && n.Length > 0 ? n : Short(userId);
+        // One-line preview: never a bare filename / raw type.
+        public static string PreviewText(MatrixEvent e) =>
+            e.Redacted ? "🗑 Message deleted"
+            : e.Type == "m.room.encrypted" ? "🔒 Encrypted message"
+            : e.SystemLabel ?? (e.MsgType switch
+            {
+                "m.image" when IsFilename(e.Body) => "📷 Photo",
+                "m.video" when IsFilename(e.Body) => "🎬 Video",
+                "m.audio" when IsFilename(e.Body) => "🎵 Audio",
+                "m.sticker" => "🏷 Sticker",
+                "m.file" => "📎 " + (e.Filename ?? e.Body),
+                _ => e.Body,
+            });
         public string Unread => Room.NotificationCount > 0 ? Room.NotificationCount.ToString() : "";
         public Visibility UnreadVisibility => Room.NotificationCount > 0 ? Visibility.Visible : Visibility.Collapsed;
         // Red badge when a highlight/mention waits (Eleflant parity),
@@ -71,7 +100,18 @@ public sealed partial class MainPage : Page
         public string Header { get; set; } = "";
         public string Body { get; set; } = "";
         public string Reply { get; set; } = "";
+        public string? ReplyTargetId;
         public string Reactions { get; set; } = "";
+        public ObservableCollection<ReactionVm> ReactionPills { get; } = new();
+        public string DateLabel { get; set; } = "";
+        public Visibility DateDividerVisibility => DateLabel.Length > 0
+            ? Visibility.Visible : Visibility.Collapsed;
+        public string SystemLabel { get; set; } = "";
+        public bool IsSystem => SystemLabel.Length > 0;
+        public Visibility SystemVisibility => IsSystem
+            ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility ContentVisibility => IsSystem
+            ? Visibility.Collapsed : Visibility.Visible;
         public bool Grouped { get; set; }
         public bool UnreadStart { get; set; }
         public bool IsFile { get; set; }
@@ -81,13 +121,15 @@ public sealed partial class MainPage : Page
             set { _thumbFailed = value; Raise(); Raise(nameof(ThumbFailedVisibility)); } }
         public Visibility UnreadDividerVisibility => UnreadStart
             ? Visibility.Visible : Visibility.Collapsed;
-        public string FileLabel => "📎 " + Body;
+        public string FileMeta = "";
+        public string FileLabel => (IsAudio ? "🎵 " : "📎 ") + Body
+            + (FileMeta.Length > 0 ? $"  ·  {FileMeta}" : "");
         public Visibility FileVisibility => IsFile && Body.Length > 0
             ? Visibility.Visible : Visibility.Collapsed;
         public Visibility ThumbFailedVisibility => ThumbFailed && Thumb == null
             ? Visibility.Visible : Visibility.Collapsed;
         private BitmapImage? _thumb;
-        public BitmapImage? Thumb { get => _thumb; set { _thumb = value; Raise(); Raise(nameof(ThumbVisibility)); } }
+        public BitmapImage? Thumb { get => _thumb; set { _thumb = value; Raise(); Raise(nameof(ThumbVisibility)); Raise(nameof(ThumbBoxVisibility)); } }
         public bool ThumbRequested;
         public string? MediaMxc; public string MediaName = "";
         private string? _videoPath;
@@ -97,6 +139,24 @@ public sealed partial class MainPage : Page
             : MediaSource.CreateFromUri(new Uri(VideoPath));
         public Visibility VideoVisibility => VideoPath != null ? Visibility.Visible : Visibility.Collapsed;
         public Visibility PlayVisibility => IsVideo && VideoPath == null ? Visibility.Visible : Visibility.Collapsed;
+        public bool IsAudio;
+        private bool _playing;
+        public bool Playing { get => _playing;
+            set { _playing = value; RaiseAll(); } }
+        public bool PlayEnabled => !_playing;
+        public string PlayLabel => _playing ? "⏳ Downloading…"
+            : IsAudio ? "▶ Play audio" + MetaSuffix
+            : "▶ Play video" + MetaSuffix;
+        public string MetaSuffix = "";
+        // Placeholder box at the media's aspect (fit 520x320, no
+        // upscale past intrinsic) so layout does not jump when
+        // the thumbnail lands; icon shows while it loads.
+        public double ThumbW = 320, ThumbH = 180;
+        public string ThumbPlaceholder = "🖼";
+        public Visibility ThumbBoxVisibility => ThumbMxc != null
+            && !IsSticker && !ThumbFailed
+            ? Visibility.Visible : Visibility.Collapsed;
+        public double VideoW = 520, VideoH = 300;
         public string Initial => Sender.Length > 0
             ? System.Globalization.StringInfo.GetNextTextElement(Sender).ToUpperInvariant() : "?";
         public Visibility ReplyVisibility => Reply.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -112,8 +172,8 @@ public sealed partial class MainPage : Page
         public Visibility StickerVisibility => Thumb != null && IsSticker
             && !SpoilerHidden
             ? Visibility.Visible : Visibility.Collapsed;
-        public Visibility HeaderVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
-        public Visibility AvatarVisibility => Grouped ? Visibility.Collapsed : Visibility.Visible;
+        public Visibility HeaderVisibility => Grouped || IsSystem ? Visibility.Collapsed : Visibility.Visible;
+        public Visibility AvatarVisibility => Grouped || IsSystem ? Visibility.Collapsed : Visibility.Visible;
         private bool _highlight;
         public bool Highlight { get => _highlight; set { _highlight = value; Raise(); Raise(nameof(HighlightVisibility)); } }
         public Visibility HighlightVisibility => Highlight ? Visibility.Visible : Visibility.Collapsed;
@@ -166,6 +226,20 @@ public sealed partial class MainPage : Page
         public Visibility LinkThumbVisibility => LinkThumb != null
             ? Visibility.Visible : Visibility.Collapsed;
         public void Refresh() => RaiseAll();
+    }
+
+    public sealed class ReactionVm : Vm
+    {
+        public required string Label { get; init; }
+        public required bool Own { get; init; }
+        public string Tip = "";
+        // Own reaction highlighted (accent fill + border).
+        public Brush PillBrush => new SolidColorBrush(Own
+            ? Windows.UI.Color.FromArgb(255, 0x3D, 0x2C, 0x55)
+            : Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30));
+        public Brush PillBorder => new SolidColorBrush(Own
+            ? Windows.UI.Color.FromArgb(255, 0xC9, 0xA7, 0xEB)
+            : Windows.UI.Color.FromArgb(255, 0x4A, 0x3A, 0x5E));
     }
 
     public sealed class PollAnswerVm : Vm
@@ -251,6 +325,12 @@ public sealed partial class MainPage : Page
         bool PinnedBottom, string? SpaceId);
     private readonly List<NavEntry> _backStack = new();
     private DateTime _restoringUntil = DateTime.MinValue;
+    private bool _narrow;
+    private bool _showRooms = true;
+    private string _syncError = "";
+    private DateTime _statusAt = DateTime.MinValue;
+    private bool _statusTransient;
+    private DateTime _inboxRefreshedAt = DateTime.MinValue;
 
     public MainPage()
     {
@@ -260,23 +340,41 @@ public sealed partial class MainPage : Page
         if (_client.Restore()) { LoginOverlay.Visibility = Visibility.Collapsed; StartSync(); }
     }
 
+    private void LoginProgress(string s)
+    {
+        // Progress is neutral: a previous failure's red must not
+        // carry into the retry.
+        LoginStatus.Foreground = new SolidColorBrush(
+            Windows.UI.Color.FromArgb(255, 0xF1, 0xEA, 0xF9));
+        LoginStatus.Text = s;
+    }
+
     private async void Login_Click(object sender, RoutedEventArgs e) =>
         await LoginAsync(() => _client.LoginSsoAsync(HomeserverBox.Text,
-            s => LoginStatus.Text = s, CancellationToken.None));
+            LoginProgress, CancellationToken.None));
 
     private async void PasswordLogin_Click(object sender, RoutedEventArgs e) =>
         await LoginAsync(() => _client.LoginPasswordAsync(HomeserverBox.Text,
             UsernameBox.Text, PasswordBox.Password,
-            s => LoginStatus.Text = s, CancellationToken.None));
+            LoginProgress, CancellationToken.None));
 
     private async Task LoginAsync(Func<Task> login)
     {
+        // Busy: spinner + every field/button disabled, so a
+        // double Enter/click cannot start a second login.
         LoginButton.IsEnabled = false;
         PasswordLoginButton.IsEnabled = false;
+        HomeserverBox.IsEnabled = false;
+        UsernameBox.IsEnabled = false;
+        PasswordBox.IsEnabled = false;
+        LoginBusy.Visibility = Visibility.Visible;
+        LoginBusy.IsActive = true;
+        LoginProgress("Signing in…");
         try
         {
             await login();
             PasswordBox.Password = "";
+            LoginStatus.Text = "";
             LoginOverlay.Visibility = Visibility.Collapsed;
             StartSync();
         }
@@ -284,25 +382,80 @@ public sealed partial class MainPage : Page
         {
             LoginStatus.Foreground = new SolidColorBrush(
                 Windows.UI.Color.FromArgb(255, 0xFF, 0x8A, 0x80));
-            LoginStatus.Text = "Login failed: " + ex.Message;
+            LoginStatus.Text = "Login failed: " + HumanError(ex);
         }
-        finally { LoginButton.IsEnabled = true; PasswordLoginButton.IsEnabled = true; }
+        finally
+        {
+            LoginButton.IsEnabled = true;
+            PasswordLoginButton.IsEnabled = true;
+            HomeserverBox.IsEnabled = true;
+            UsernameBox.IsEnabled = true;
+            PasswordBox.IsEnabled = true;
+            LoginBusy.IsActive = false;
+            LoginBusy.Visibility = Visibility.Collapsed;
+        }
     }
 
+    // Enter in any login field: advance to the next empty field,
+    // else submit. Homeserver Enter included.
     private void LoginField_KeyDown(object sender,
         Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
     {
-        if (e.Key == Windows.System.VirtualKey.Enter
-            && PasswordLoginButton.IsEnabled)
-            PasswordLogin_Click(sender, e);
+        if (e.Key != Windows.System.VirtualKey.Enter
+            || !PasswordLoginButton.IsEnabled) return;
+        if (ReferenceEquals(sender, HomeserverBox)
+            && UsernameBox.Text.Trim().Length == 0)
+            UsernameBox.Focus(FocusState.Programmatic);
+        else if (ReferenceEquals(sender, UsernameBox)
+            && PasswordBox.Password.Length == 0)
+            PasswordBox.Focus(FocusState.Programmatic);
+        else PasswordLogin_Click(sender, e);
     }
+
+    // Human error text: no raw status codes / JSON dumps.
+    private static string HumanError(Exception ex)
+    {
+        var m = ex.Message;
+        if (ex is HttpRequestException or TaskCanceledException
+            || m.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+            return "couldn't reach the homeserver — check your connection";
+        if (m.Contains("401") || m.Contains("M_UNKNOWN_TOKEN"))
+            return "session expired — sign in again";
+        if (m.Contains("429") || m.Contains("M_LIMIT_EXCEEDED"))
+            return "rate limited by the homeserver — retrying shortly";
+        if (m.Contains("403") || m.Contains("M_FORBIDDEN"))
+            return "the homeserver refused that request";
+        if (System.Text.RegularExpressions.Regex.IsMatch(m, @"\b5\d\d\b"))
+            return "homeserver error — retrying shortly";
+        return m.Length > 160 ? m[..160] + "…" : m;
+    }
+
+    // Transient status (jumped/space/failed/…) returns to the
+    // synced line after a few seconds instead of sticking.
+    private void SetStatus(string text, bool transient = true)
+    {
+        Status.Text = text;
+        _statusAt = DateTime.UtcNow;
+        _statusTransient = transient;
+        Status.Foreground = new SolidColorBrush(
+            text.Contains("failed") || text.StartsWith("⚠")
+                ? Windows.UI.Color.FromArgb(255, 0xFF, 0x8A, 0x80)
+                : Windows.UI.Color.FromArgb(255, 0x8E, 0x7C, 0xA8));
+    }
+
+    private string SyncedLine() =>
+        $"signed in {_client.Session.UserId} · synced {DateTime.Now:HH:mm}";
 
     private void StartSync()
     {
-        Status.Text = $"signed in {_client.Session.UserId} · syncing…";
+        SetStatus($"signed in {_client.Session.UserId} · syncing…",
+            transient: false);
         _syncCts?.Cancel(); _syncCts = new CancellationTokenSource();
         _ = SyncLoop(_syncCts.Token);
     }
+
+    private void SyncRetry_Click(object sender, RoutedEventArgs e) =>
+        StartSync(); // immediate retry instead of the 5s backoff
 
     private async Task SyncLoop(CancellationToken ct)
     {
@@ -314,16 +467,30 @@ public sealed partial class MainPage : Page
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     Refresh(changed);
-                    var synced = $"signed in {_client.Session.UserId} · synced {DateTime.Now:HH:mm}";
-                    if (Status.Text != synced && !Status.Text.StartsWith("jumped")
-                        && !Status.Text.StartsWith("downloading"))
-                        Status.Text = synced;
+                    if (_syncError.Length > 0)
+                    {
+                        _syncError = "";
+                        SyncErrorBar.Visibility = Visibility.Collapsed;
+                        SetStatus(SyncedLine(), transient: false);
+                    }
+                    else if (!_statusTransient
+                        || DateTime.UtcNow - _statusAt
+                            > TimeSpan.FromSeconds(5))
+                        SetStatus(SyncedLine(), transient: false);
                 });
             }
             catch (OperationCanceledException) { return; }
             catch (Exception ex)
             {
-                DispatcherQueue.TryEnqueue(() => Status.Text = "⚠ sync error: " + ex.Message);
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    _syncError = HumanError(ex);
+                    SyncErrorText.Text = "⚠ Sync error: " + _syncError
+                        + " (retrying automatically)";
+                    SyncErrorBar.Visibility = Visibility.Visible;
+                    SetStatus("⚠ sync error: " + _syncError,
+                        transient: false);
+                });
                 await Task.Delay(5000, ct);
             }
         }
@@ -444,6 +611,16 @@ public sealed partial class MainPage : Page
         if (_panelKind == "gallery" && _current != null
             && changed.Contains(_current.Id))
             RenderGallery();
+        // Inbox auto-refresh on sync changes (throttled; scroll
+        // position is preserved by RenderInbox).
+        if (_panelKind == "inbox" && changed.Count > 0
+            && !_inboxLoading
+            && DateTime.UtcNow - _inboxRefreshedAt
+                > TimeSpan.FromSeconds(10))
+        {
+            _inboxRefreshedAt = DateTime.UtcNow;
+            _ = LoadInboxAsync(refresh: true);
+        }
     }
 
     private readonly Dictionary<string, RoomVm> _headerVms = new();
@@ -545,7 +722,7 @@ public sealed partial class MainPage : Page
             .Select(u =>
             {
                 var p = _client.Presence[u];
-                return PresenceDot(u).Trim() + " " + RoomVm.Short(u)
+                return PresenceDot(u).Trim() + " " + RoomVm.NameOf(_current, u)
                     + (p.StatusMsg.Length > 0 ? $" ({p.StatusMsg})" : "");
             }).ToList();
         var presenceText = present.Count > 0
@@ -626,6 +803,10 @@ public sealed partial class MainPage : Page
         .Sum(id => _client.Rooms.TryGetValue(id, out var r) && !r.IsSpaceRoom
             ? r.NotificationCount : 0);
 
+    private bool SpaceHighlight(MatrixRoom space) => DescendantIds(space)
+        .Any(id => _client.Rooms.TryGetValue(id, out var r)
+            && !r.IsSpaceRoom && r.HighlightCount > 0);
+
     // Rail tree (Eleflant parity): alphabetical roots, nested
     // subspaces indented under their parent, each space once,
     // cycle leftovers appended as roots.
@@ -666,13 +847,20 @@ public sealed partial class MainPage : Page
             && _client.Rooms.TryGetValue(_selectedSpaceId, out var drilled)
             && drilled.IsSpaceRoom)
             tree.Add((drilled, 0));
-        var sig = (_selectedSpaceId ?? "home") + "#" + string.Join("|",
-            tree.Select(t => $"{t.Space.Id};{t.Depth};{t.Space.Name};{t.Space.AvatarMxc}"));
+        int HomeUnread() => _client.Rooms.Values
+            .Where(r => r.Joined && !r.IsSpaceRoom)
+            .Sum(r => r.NotificationCount);
+        bool HomeHighlight() => _client.Rooms.Values
+            .Any(r => r.Joined && !r.IsSpaceRoom && r.HighlightCount > 0);
+        var sig = (_selectedSpaceId ?? "home") + "#" + HomeUnread()
+            + (HomeHighlight() ? "!" : "") + "#" + string.Join("|",
+            tree.Select(t => $"{t.Space.Id};{t.Depth};{t.Space.Name};{t.Space.AvatarMxc};{SpaceUnread(t.Space)};{SpaceHighlight(t.Space)}"));
         if (sig == _spacesSignature) return;
         _spacesSignature = sig;
         double offset = SpacesScroll.VerticalOffset;
         SpacesRail.Children.Clear();
-        SpacesRail.Children.Add(SpaceButton(null, "Home", "⌂", "", 0));
+        SpacesRail.Children.Add(SpaceButton(null, "Home", "⌂", "", 0,
+            HomeUnread(), HomeHighlight()));
         SpacesRail.Children.Add(new Border
         {
             Height = 1, Margin = new Thickness(6, 2, 6, 2),
@@ -681,14 +869,16 @@ public sealed partial class MainPage : Page
         });
         foreach (var (sp, depth) in tree)
             SpacesRail.Children.Add(SpaceButton(sp.Id, sp.Name,
-                InitialOf(sp.Name), sp.AvatarMxc, depth));
+                InitialOf(sp.Name), sp.AvatarMxc, depth,
+                SpaceUnread(sp), SpaceHighlight(sp)));
         if (offset > 0) DispatcherQueue.TryEnqueue(
             Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
             () => SpacesScroll.ChangeView(null, offset, null, true));
     }
 
     private Button SpaceButton(string? id, string name, string initial,
-        string avatarMxc, int depth)
+        string avatarMxc, int depth, int unread = 0,
+        bool highlight = false)
     {
         bool selected = id == _selectedSpaceId;
         double size = depth == 0 ? 44 : 36; // nested subspaces smaller
@@ -748,6 +938,26 @@ public sealed partial class MainPage : Page
                 : Microsoft.UI.Colors.Transparent),
             StrokeThickness = 2.5,
         });
+        // Unread badge (red on highlight/mention, purple else),
+        // count capped so the rail stays narrow.
+        if (unread > 0)
+            grid.Children.Add(new Border
+            {
+                Background = new SolidColorBrush(highlight
+                    ? Windows.UI.Color.FromArgb(255, 0xE5, 0x48, 0x4D)
+                    : Windows.UI.Color.FromArgb(255, 0x8E, 0x6C, 0xC8)),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(5, 0, 5, 1),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                Child = new TextBlock
+                {
+                    Text = unread > 99 ? "99+" : unread.ToString(),
+                    Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                    FontSize = 10,
+                    FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                },
+            });
         var b = new Button
         {
             Content = grid, Tag = id,
@@ -765,7 +975,8 @@ public sealed partial class MainPage : Page
             FocusVisualSecondaryBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             FocusVisualSecondaryThickness = new Thickness(0),
         };
-        ToolTipService.SetToolTip(b, name);
+        ToolTipService.SetToolTip(b, unread > 0
+            ? $"{name} — {unread} unread" : name);
         b.Click += Space_Click;
         if (avatarMxc.Length > 0 && brush.ImageSource == null)
             _ = LoadAvatarBrushAsync(avatarMxc, brush);
@@ -784,6 +995,34 @@ public sealed partial class MainPage : Page
         }
         catch { /* initial fallback stays */ }
     }
+
+    // Narrow layout: under 760px one pane at a time (rooms or
+    // timeline, ‹ Rooms returns); panel overlays by shrinking
+    // the timeline column. Wide: fixed rail/rooms, panel 340.
+    private void Page_SizeChanged(object sender, SizeChangedEventArgs e) =>
+        ApplyLayout(e.NewSize.Width);
+
+    private void ApplyLayout(double width)
+    {
+        if (width <= 0) width = ActualWidth;
+        _narrow = width < 760;
+        ColRooms.Width = new GridLength(_narrow
+            ? (_showRooms ? Math.Max(240, width - 64) : 0)
+            : width < 1100 ? 260 : 320);
+        ColMain.Width = _narrow && _showRooms
+            ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
+        ColPanel.Width = Panel.Visibility == Visibility.Visible
+            ? new GridLength(_narrow
+                ? Math.Max(240, width - 64) : 340)
+            : new GridLength(0);
+        RoomsBackButton.Visibility = _narrow && !_showRooms
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ApplyLayout() => ApplyLayout(ActualWidth);
+
+    private void RoomsBack_Click(object sender, RoutedEventArgs e)
+    { _showRooms = true; ApplyLayout(); }
 
     private void Rooms_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -804,6 +1043,8 @@ public sealed partial class MainPage : Page
     private void SelectRoom(MatrixRoom room, bool scrollBottom)
     {
         _current = room;
+        _showRooms = false;
+        ApplyLayout();
         if (scrollBottom)
         { _pinnedBottom = true; _forceBottomUntil = DateTime.UtcNow.AddSeconds(3); }
         _client.Subscribe(room.Id);
@@ -836,16 +1077,39 @@ public sealed partial class MainPage : Page
         double offset = sv?.VerticalOffset ?? 0;
         bool atBottom = sv == null || sv.ScrollableHeight - offset < 80;
 
-        var reactions = _current.Timeline.Where(e => e.Type == "m.reaction"
+        // Reaction pills per target: key, count, own?, who.
+        var me = _client.Session.UserId;
+        var reactionPills = _current.Timeline
+            .Where(e => e.Type == "m.reaction" && !e.Redacted
                 && e.RelatesTo != null && e.ReactionKey != null)
             .GroupBy(e => e.RelatesTo!)
-            .ToDictionary(g => g.Key, g => string.Join("  ",
-                g.GroupBy(e => e.ReactionKey!).Select(k => $"{k.Key} {k.Count()}")));
+            .ToDictionary(g => g.Key, g => g
+                .GroupBy(e => e.ReactionKey!)
+                .Select(k => (Key: k.Key, Count: k.Count(),
+                    Own: k.Any(x => x.Sender == me),
+                    Who: string.Join(", ", k.Select(x =>
+                        RoomVm.NameOf(_current, x.Sender)))))
+                .ToList());
+        var reactions = reactionPills.ToDictionary(kv => kv.Key,
+            kv => string.Join("  ", kv.Value.Select(
+                r => $"{r.Key} {r.Count}" + (r.Own ? "*" : ""))));
         var byId = _current.Timeline.ToDictionary(e => e.Id);
-        // Main timeline hides reactions, poll responses/ends
-        // (folded into the poll card), and thread replies that
-        // are not fallback replies (they live in the thread view).
+        // Edits (m.replace): latest replacement per original,
+        // same sender only; the edit event itself hides and the
+        // original row shows the new body + "(edited)".
+        var edits = new Dictionary<string, MatrixEvent>();
+        foreach (var ed in _current.Timeline.Where(e => e.Edited
+                     && e.RelatesTo != null && !e.Redacted))
+            if (byId.TryGetValue(ed.RelatesTo!, out var orig)
+                && orig.Sender == ed.Sender
+                && (!edits.TryGetValue(ed.RelatesTo!, out var prev)
+                    || ed.Ts >= prev.Ts))
+                edits[ed.RelatesTo!] = ed;
+        // Main timeline hides reactions, edits, poll
+        // responses/ends (folded into the poll card), and thread
+        // replies that are not fallback replies (thread view).
         var events = _current.Timeline.Where(e => e.Type != "m.reaction"
+            && !e.Edited
             && e.MsgType is not ("m.poll.response" or "m.poll.end")
             && !(e.ThreadRootId != null && !e.ThreadFallback)).ToList();
         var threadReplies = _current.Timeline
@@ -888,15 +1152,37 @@ public sealed partial class MainPage : Page
         var unreadTarget = UnreadTarget(_current);
         var pinnedIds = new HashSet<string>(_current.PinnedEventIds);
         string? prevSender = null; long prevTs = 0;
+        DateTime prevDay = DateTime.MinValue;
         for (int i = 0; i < events.Count; i++)
         {
             var e = events[i];
-            var sender = RoomVm.Short(e.Sender);
-            bool grouped = sender == prevSender && e.Ts - prevTs < 5 * 60_000
+            var sender = RoomVm.NameOf(_current, e.Sender);
+            var day = DateTimeOffset.FromUnixTimeMilliseconds(e.Ts)
+                .LocalDateTime.Date;
+            bool newDay = day != prevDay;
+            string dateLabel = !newDay ? ""
+                : day == DateTime.Today ? "  Today  "
+                : day == DateTime.Today.AddDays(-1) ? "  Yesterday  "
+                : $"  {day:dddd, MMMM d}{(day.Year == DateTime.Today.Year ? "" : ", yyyy")}  ";
+            prevDay = day;
+            bool isSystem = e.SystemLabel != null;
+            bool grouped = !isSystem && !newDay
+                && e.Sender == prevSender && e.Ts - prevTs < 5 * 60_000
                 && e.ReplyTo == null;
-            prevSender = sender; prevTs = e.Ts;
-            // Caption text kept; bare filename under an image is noise.
-            var body = e.Mxc != null && RoomVm.IsFilename(e.Body) ? "" : e.Body;
+            prevSender = isSystem ? null : e.Sender; prevTs = e.Ts;
+            // Edited body wins; redacted shows the deleted line.
+            var rawBody = edits.TryGetValue(e.Id, out var editEv)
+                ? editEv.Body : e.Body;
+            // Caption text kept; bare filename under media is noise
+            // (file/audio tiles carry the filename themselves).
+            var body = e.Redacted ? "🗑 Message deleted"
+                : e.MsgType is "m.file" or "m.audio"
+                    ? e.Filename ?? rawBody
+                : e.Mxc != null && RoomVm.IsFilename(rawBody) ? ""
+                : rawBody;
+            if (edits.ContainsKey(e.Id) && body.Length > 0
+                && e.MsgType is "m.text" or "m.notice" or "m.emote" or null)
+                body += "  (edited)";
             // Emoticon-only message: the emoji strip is the
             // message; shortcode text would duplicate it.
             var emoticons = EmoticonsFor(_current, e);
@@ -904,8 +1190,14 @@ public sealed partial class MainPage : Page
                 && System.Text.RegularExpressions.Regex.Replace(body,
                     ":[A-Za-z0-9_+-]+:", "").Trim().Length == 0)
                 body = "";
-            var reply = e.ReplyTo != null && byId.TryGetValue(e.ReplyTo, out var target)
-                ? $"↩ {RoomVm.Short(target.Sender)}: {target.Body}" : "";
+            // Reply quote: loaded target shows name + preview;
+            // unloaded target still quotes (tap loads + jumps).
+            var reply = e.ReplyTo == null ? ""
+                : byId.TryGetValue(e.ReplyTo, out var target)
+                    ? $"↩ {RoomVm.NameOf(_current, target.Sender)}: "
+                      + RoomVm.PreviewText(edits.TryGetValue(target.Id,
+                            out var targetEdit) ? targetEdit : target)
+                    : "↩ Reply to a message not loaded — tap to load it";
             var reacts = reactions.GetValueOrDefault(e.Id, "");
             if (!_rowByEvent.TryGetValue(e.Id, out var row))
             {
@@ -922,7 +1214,12 @@ public sealed partial class MainPage : Page
             var presenceDot = PresenceDot(e.Sender);
             var header = $"{presenceDot}{sender}  {DateTimeOffset.FromUnixTimeMilliseconds(e.Ts).LocalDateTime:HH:mm}";
             bool unreadStart = unreadTarget != null && e.Id == unreadTarget.Id;
-            bool isFile = e.MsgType == "m.file";
+            bool isFile = e.MsgType is "m.file" or "m.audio";
+            string fileMeta = string.Join(" · ", new[]
+            {
+                e.DurationMs > 0 ? FormatDuration(e.DurationMs) : "",
+                e.SizeBytes > 0 ? FormatSize(e.SizeBytes) : "",
+            }.Where(x => x.Length > 0));
             bool pinned = pinnedIds.Contains(e.Id);
             // Thread root label: loaded replies, or the server
             // count from /threads when more exist unloaded.
@@ -937,7 +1234,7 @@ public sealed partial class MainPage : Page
                 threadLabel = $"🧵 {threadCount} "
                     + (threadCount == 1 ? "reply" : "replies")
                     + (last != null
-                        ? $" · last {RoomVm.Short(last.Sender)} "
+                        ? $" · last {RoomVm.NameOf(_current, last.Sender)} "
                           + DateTimeOffset.FromUnixTimeMilliseconds(last.Ts)
                               .LocalDateTime.ToString("HH:mm")
                         : "")
@@ -949,7 +1246,7 @@ public sealed partial class MainPage : Page
             {
                 var others = readers
                     .Where(u => u != _client.Session.UserId && u != e.Sender)
-                    .Select(RoomVm.Short).OrderBy(u => u).ToList();
+                    .Select(u => RoomVm.NameOf(_current, u)).OrderBy(u => u).ToList();
                 if (others.Count > 0)
                     seenBy = "👁 Seen by " + (others.Count <= 6
                         ? string.Join(", ", others)
@@ -969,6 +1266,18 @@ public sealed partial class MainPage : Page
                         ? " · results hidden until it ends" : "")
                     + " · voting disabled while sending is disabled";
             }
+            // Media placeholder/player aspect: fit 520x320,
+            // never upscale past intrinsic size.
+            (double W, double H) Fit(int w, int h, double maxW, double maxH)
+            {
+                if (w <= 0 || h <= 0) return (Math.Min(maxW, 420), 236);
+                double scale = Math.Min(Math.Min(maxW / w, maxH / h), 1.0);
+                return (Math.Max(48, w * scale), Math.Max(32, h * scale));
+            }
+            var (thumbW, thumbH) = Fit(e.MediaW, e.MediaH, 520, 320);
+            var (videoW, videoH) = Fit(e.MediaW, e.MediaH, 520, 320);
+            string metaSuffix = fileMeta.Length > 0
+                ? $" ({fileMeta})" : "";
             if (row.Header != header || row.Body != body || row.Reply != reply
                 || row.Reactions != reacts || row.Grouped != grouped
                 || row.UnreadStart != unreadStart || row.IsFile != isFile
@@ -977,17 +1286,45 @@ public sealed partial class MainPage : Page
                 || row.IsSpoiler != e.Spoiler
                 || row.SpoilerReason != e.SpoilerReason
                 || row.PollQuestion != pollQuestion
-                || row.PollFooter != pollFooter)
+                || row.PollFooter != pollFooter
+                || row.DateLabel != dateLabel
+                || row.SystemLabel != (e.SystemLabel ?? "")
+                || row.FileMeta != fileMeta
+                || row.MetaSuffix != metaSuffix
+                || row.ThumbW != thumbW || row.ThumbH != thumbH)
             {
                 row.Header = header; row.Body = body; row.Reply = reply;
+                row.ReplyTargetId = e.ReplyTo;
                 row.Reactions = reacts; row.Grouped = grouped;
                 row.UnreadStart = unreadStart; row.IsFile = isFile;
+                row.IsAudio = e.MsgType == "m.audio";
+                row.FileMeta = fileMeta; row.MetaSuffix = metaSuffix;
                 row.Pinned = pinned; row.ThreadLabel = threadLabel;
                 row.SeenBy = seenBy; row.IsSticker = isSticker;
                 row.IsSpoiler = e.Spoiler;
                 row.SpoilerReason = e.SpoilerReason;
                 row.PollQuestion = pollQuestion;
                 row.PollFooter = pollFooter;
+                row.DateLabel = dateLabel;
+                row.SystemLabel = e.SystemLabel ?? "";
+                row.ThumbW = thumbW; row.ThumbH = thumbH;
+                row.VideoW = Math.Max(videoW, 320);
+                row.VideoH = row.VideoW * (videoH / Math.Max(videoW, 1));
+                row.ThumbPlaceholder = e.MsgType switch
+                {
+                    "m.video" => "🎬", "m.file" => "📎",
+                    "m.audio" => "🎵", _ => "🖼",
+                };
+                // Reaction pills rebuilt with the row refresh.
+                row.ReactionPills.Clear();
+                if (reactionPills.TryGetValue(e.Id, out var pills))
+                    foreach (var pill in pills)
+                        row.ReactionPills.Add(new ReactionVm
+                        {
+                            Label = $"{pill.Key} {pill.Count}",
+                            Own = pill.Own,
+                            Tip = pill.Who,
+                        });
                 row.Refresh();
             }
             // Poll answer rows with vote bars (undisclosed polls
@@ -1032,9 +1369,13 @@ public sealed partial class MainPage : Page
                 }
                 row.Refresh();
             }
-            if (e.MsgType == "m.video" && e.MediaMxc != null
+            if (e.MsgType is "m.video" or "m.audio" && e.MediaMxc != null
                 && row.MediaMxc != e.MediaMxc)
-            { row.MediaMxc = e.MediaMxc; row.MediaName = e.Body; row.Refresh(); }
+            {
+                row.MediaMxc = e.MediaMxc;
+                row.MediaName = e.Filename ?? e.Body;
+                row.Refresh();
+            }
             if (e.Mxc != null && !row.ThumbRequested)
             { row.ThumbRequested = true; row.ThumbMxc = e.Mxc;
               _ = LoadThumbAsync(e.Mxc, row); }
@@ -1120,21 +1461,78 @@ public sealed partial class MainPage : Page
         sv.SizeChanged += (_, _) => { if (_pinnedBottom) QueueScrollToBottom(); };
     }
 
+    private static string FormatDuration(long ms)
+    {
+        var t = TimeSpan.FromMilliseconds(ms);
+        return t.TotalHours >= 1
+            ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}"
+            : $"{t.Minutes}:{t.Seconds:00}";
+    }
+
+    private static string FormatSize(long bytes) => bytes switch
+    {
+        >= 1 << 20 => $"{bytes / 1048576.0:0.0} MiB",
+        >= 1 << 10 => $"{bytes / 1024.0:0.0} KiB",
+        _ => $"{bytes} B",
+    };
+
+    // Reply quote tap: jump to the replied-to message, loading
+    // context from the server when it is not in the timeline.
+    private void ReplyQuote_Click(object sender, RoutedEventArgs e)
+    {
+        if ((sender as Button)?.Tag is not Row row || _current == null
+            || row.ReplyTargetId == null) return;
+        var target = _current.Timeline.FirstOrDefault(
+            x => x.Id == row.ReplyTargetId)
+            ?? new MatrixEvent(row.ReplyTargetId, "", "m.room.message",
+                "", null, 0, null, null, null);
+        JumpToEvent(_current, target);
+    }
+
+    private void ShowLoadOlder(string text, bool spinning)
+    {
+        LoadOlderText.Text = text;
+        LoadOlderRing.IsActive = spinning;
+        LoadOlderRing.Visibility = spinning
+            ? Visibility.Visible : Visibility.Collapsed;
+        LoadOlderBar.Visibility = Visibility.Visible;
+        if (!spinning)
+            _ = Task.Delay(2500).ContinueWith(_ =>
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!_loadingOlder)
+                        LoadOlderBar.Visibility = Visibility.Collapsed;
+                }));
+    }
+
     private async Task LoadOlderAsync()
     {
-        if (_loadingOlder || _current == null
-            || string.IsNullOrEmpty(_current.PrevBatch)) return;
+        if (_loadingOlder || _current == null) return;
+        if (string.IsNullOrEmpty(_current.PrevBatch))
+        {
+            ShowLoadOlder("Start of history", spinning: false);
+            return;
+        }
         var room = _current;
         var sv = TimelineScroller();
         double oldHeight = sv?.ScrollableHeight ?? 0;
         double oldOffset = sv?.VerticalOffset ?? 0;
         _loadingOlder = true;
+        ShowLoadOlder("Loading older messages…", spinning: true);
         try
         {
             int added = await _client.LoadOlderAsync(room);
-            if (added == 0 || _current != room) return;
+            if (_current != room) return;
+            if (added == 0)
+            {
+                ShowLoadOlder("Start of history", spinning: false);
+                return;
+            }
             _pinnedBottom = false;
             UpdateTimeline();
+            if (string.IsNullOrEmpty(room.PrevBatch))
+                ShowLoadOlder("Start of history", spinning: false);
+            else LoadOlderBar.Visibility = Visibility.Collapsed;
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
                 var sv2 = TimelineScroller();
@@ -1144,7 +1542,12 @@ public sealed partial class MainPage : Page
                 sv2.ChangeView(null, oldOffset + (sv2.ScrollableHeight - oldHeight), null, true);
             });
         }
-        catch (Exception ex) { Status.Text = "load older failed: " + ex.Message; }
+        catch (Exception ex)
+        {
+            ShowLoadOlder("Load older failed: " + HumanError(ex),
+                spinning: false);
+            SetStatus("load older failed: " + HumanError(ex));
+        }
         finally { _loadingOlder = false; }
     }
 
@@ -1257,7 +1660,7 @@ public sealed partial class MainPage : Page
         if ((sender as Button)?.Tag is not Row row
             || row.LinkUrl.Length == 0) return;
         try { await Windows.System.Launcher.LaunchUriAsync(new Uri(row.LinkUrl)); }
-        catch { Status.Text = "couldn't open link"; }
+        catch { SetStatus("couldn't open link"); }
     }
 
     // Spoiler reveal: unhide text, load the full-size media
@@ -1319,7 +1722,7 @@ public sealed partial class MainPage : Page
                 room.ThreadCounts.GetValueOrDefault(root.Id));
             var btn = new Button
             {
-                Content = $"🧵 {RoomVm.Short(root.Sender)}: {root.Body}\n"
+                Content = $"🧵 {RoomVm.NameOf(room, root.Sender)}: {RoomVm.PreviewText(root)}\n"
                     + $"{count} repl{(count == 1 ? "y" : "ies")} · "
                     + DateTimeOffset.FromUnixTimeMilliseconds(root.Ts)
                         .LocalDateTime.ToString("MMM d HH:mm"),
@@ -1364,7 +1767,7 @@ public sealed partial class MainPage : Page
         var lines = new StackPanel { Spacing = 2 };
         lines.Children.Add(new TextBlock
         {
-            Text = $"{PresenceDot(ev.Sender)}{RoomVm.Short(ev.Sender)}  "
+            Text = $"{PresenceDot(ev.Sender)}{RoomVm.NameOf(room, ev.Sender)}  "
                 + DateTimeOffset.FromUnixTimeMilliseconds(ev.Ts)
                     .LocalDateTime.ToString("MMM d HH:mm")
                 + (isRoot ? "  · thread root" : ""),
@@ -1481,7 +1884,7 @@ public sealed partial class MainPage : Page
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                 };
                 ToolTipService.SetToolTip(btn,
-                    $"{RoomVm.Short(ev.Sender)}: {ev.Body}");
+                    $"{RoomVm.NameOf(room, ev.Sender)}: {RoomVm.PreviewText(ev)}");
                 var captured = ev;
                 btn.Click += (_, _) => JumpToEvent(room, captured,
                     msg => RenderGallery(msg));
@@ -1521,12 +1924,25 @@ public sealed partial class MainPage : Page
 
     private async void PlayVideo_Click(object sender, RoutedEventArgs e)
     {
-        if ((sender as Button)?.Tag is not Row row || row.MediaMxc == null) return;
-        Status.Text = "downloading video…";
-        var file = await _client.DownloadAsync(row.MediaMxc, row.MediaName);
-        if (file == null) { Status.Text = "video download failed"; return; }
-        Status.Text = "";
-        row.VideoPath = file;
+        if ((sender as Button)?.Tag is not Row row || row.MediaMxc == null
+            || row.Playing || row.VideoPath != null) return;
+        // Busy state on the button itself; duplicate taps ignored
+        // (Playing guard + disabled button).
+        row.Playing = true;
+        SetStatus(row.IsAudio ? "downloading audio…" : "downloading video…");
+        try
+        {
+            var file = await _client.DownloadAsync(row.MediaMxc, row.MediaName);
+            if (file == null)
+            {
+                SetStatus((row.IsAudio ? "audio" : "video")
+                    + " download failed — tap to retry");
+                return;
+            }
+            SetStatus(SyncedLine(), transient: false);
+            row.VideoPath = file;
+        }
+        finally { row.Playing = false; }
     }
 
     private void UpdateJumpButtons()
@@ -1546,8 +1962,8 @@ public sealed partial class MainPage : Page
         if (_current == null) return;
         var target = UnreadTarget(_current);
         if (target != null && _rowByEvent.TryGetValue(target.Id, out var row))
-        { _pinnedBottom = false; Timeline.ScrollIntoView(row); Status.Text = "jumped to first unread"; }
-        else Status.Text = "unread marker not in loaded timeline";
+        { _pinnedBottom = false; Timeline.ScrollIntoView(row); SetStatus("jumped to first unread"); }
+        else SetStatus("unread marker not in loaded timeline");
     }
 
     public static MatrixEvent? UnreadTarget(MatrixRoom room)
@@ -1581,18 +1997,19 @@ public sealed partial class MainPage : Page
             _pinnedBottom, _selectedSpaceId);
         Panel.Visibility = Visibility.Collapsed;
         _panelKind = "";
-        Status.Text = "jumping…";
+        ApplyLayout();
+        SetStatus("jumping…");
         bool ensured;
         try { ensured = await _client.EnsureEventAsync(room, ev.Id); }
         catch (Exception ex)
         {
-            Status.Text = "jump failed: " + ex.Message;
+            SetStatus("jump failed: " + HumanError(ex));
             onFailure?.Invoke(Status.Text);
             return;
         }
         if (!ensured)
         {
-            Status.Text = "jump failed: message not loadable from server";
+            SetStatus("jump failed: message not loadable from server");
             onFailure?.Invoke(Status.Text);
             return;
         }
@@ -1622,13 +2039,13 @@ public sealed partial class MainPage : Page
             }
             Timeline.ScrollIntoView(row, ScrollIntoViewAlignment.Leading);
             foreach (var r in _messages) r.Highlight = r == row;
-            Status.Text = $"jumped to message in {room.Name} · ← Back returns";
+            SetStatus($"jumped to message in {room.Name} · ← Back returns");
             _ = Task.Delay(3000).ContinueWith(_ =>
                 DispatcherQueue.TryEnqueue(() => row.Highlight = false));
         }
         else
         {
-            Status.Text = "jump failed: message not in loaded timeline";
+            SetStatus("jump failed: message not in loaded timeline");
             onFailure?.Invoke(Status.Text);
         }
     }
@@ -1645,7 +2062,7 @@ public sealed partial class MainPage : Page
         _backStack.RemoveAt(_backStack.Count - 1);
         UpdateBackButton();
         if (!_client.Rooms.TryGetValue(entry.RoomId, out var room))
-        { Status.Text = "back failed: room no longer available"; return; }
+        { SetStatus("back failed: room no longer available"); return; }
         if (_selectedSpaceId != entry.SpaceId)
         {
             _selectedSpaceId = entry.SpaceId;
@@ -1669,7 +2086,7 @@ public sealed partial class MainPage : Page
         _restoringUntil = DateTime.UtcNow.AddSeconds(2);
         if (entry.PinnedBottom) QueueScrollToBottom();
         else QueueScrollToOffset(entry.FromBottom);
-        Status.Text = $"back to {room.Name}";
+        SetStatus($"back to {room.Name}");
     }
 
     // Restore a scroll position (distance from bottom) across
@@ -1740,11 +2157,11 @@ public sealed partial class MainPage : Page
             // Home reset must not leave the previous space's
             // subtitle ("space: Juice · 3 rooms") up until the
             // next sync overwrites it.
-            Status.Text = $"signed in {_client.Session.UserId} · Home";
+            SetStatus($"signed in {_client.Session.UserId} · Home");
             return;
         }
         if (!_client.Rooms.TryGetValue(id, out var space)) return;
-        Status.Text = $"space: {space.Name}";
+        SetStatus($"space: {space.Name}");
         try
         {
             await _client.LoadSpaceHierarchyAsync(space);
@@ -1756,16 +2173,16 @@ public sealed partial class MainPage : Page
                 _client.Rooms.TryGetValue(cid, out var cr)
                 && !cr.IsSpaceRoom);
             int subspaces = ChildSpacesOf(space).Count;
-            Status.Text = $"space: {space.Name} · "
+            SetStatus($"space: {space.Name} · "
                 + (subspaces > 0
                     ? $"{subspaces} subspace{(subspaces == 1 ? "" : "s")} · "
                     : "")
-                + $"{rooms} room{(rooms == 1 ? "" : "s")}";
+                + $"{rooms} room{(rooms == 1 ? "" : "s")}");
         }
         catch (Exception ex)
         {
             if (_selectedSpaceId == id)
-                Status.Text = "space load failed: " + ex.Message;
+                SetStatus("space load failed: " + HumanError(ex));
         }
     }
 
@@ -1800,24 +2217,35 @@ public sealed partial class MainPage : Page
 
     private void Call_Click(object sender, RoutedEventArgs e) =>
         ShowPanel("Call", new UIElement[]
-            { Text($"No active call — {_current?.Name ?? ""}") });
-
-    private void CancelReply_Click(object sender, RoutedEventArgs e) =>
-        ReplyBanner.Visibility = Visibility.Collapsed;
+        {
+            Text(_current == null
+                ? "No active call. Select a room first."
+                : $"No active call in {_current.Name}."),
+            Text("Calling is not available in this build yet."),
+        });
 
     private void ShowPanel(string title, IEnumerable<UIElement> body,
         string kind = "")
     {
+        // Preserve panel scroll across re-renders of the same
+        // panel (inbox load more / auto-refresh, pins refresh).
+        double offset = _panelKind == kind && kind.Length > 0
+            ? PanelScroll.VerticalOffset : 0;
         _panelKind = kind;
         PanelTitle.Text = title;
         PanelBody.Children.Clear();
         foreach (var el in body) PanelBody.Children.Add(el);
         Panel.Visibility = Visibility.Visible;
+        ApplyLayout();
+        if (offset > 0) DispatcherQueue.TryEnqueue(
+            Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+            () => PanelScroll.ChangeView(null, offset, null, true));
     }
     private void ClosePanel_Click(object sender, RoutedEventArgs e)
     {
         Panel.Visibility = Visibility.Collapsed;
         _panelKind = "";
+        ApplyLayout();
     }
 
     private static TextBlock Text(string s) => new()
@@ -1958,12 +2386,16 @@ public sealed partial class MainPage : Page
         var state = Inbox;
         var body = new List<UIElement>();
         // Cinny-style filters: All / Highlights, plus this-room only.
-        var chips = new StackPanel
+        // Chips wrap onto two rows: All/Highlights, then the
+        // this-room filter (long room names overflowed one row).
+        var chips = new StackPanel { Spacing = 8 };
+        var chipRow = new StackPanel
         { Orientation = Orientation.Horizontal, Spacing = 8 };
-        chips.Children.Add(Chip("All", !_inboxOnlyHighlight,
+        chipRow.Children.Add(Chip("All", !_inboxOnlyHighlight,
             () => SetInboxMode(false)));
-        chips.Children.Add(Chip("Highlights", _inboxOnlyHighlight,
+        chipRow.Children.Add(Chip("Highlights", _inboxOnlyHighlight,
             () => SetInboxMode(true)));
+        chips.Children.Add(chipRow);
         chips.Children.Add(Chip(
             _current == null ? "This room" : $"This room: {_current.Name}",
             _inboxCurrentRoomOnly,
@@ -2003,7 +2435,27 @@ public sealed partial class MainPage : Page
         refresh.Click += (_, _) => _ = LoadInboxAsync(refresh: true);
         header.Children.Add(refresh);
         body.Add(header);
-        foreach (var n in shown) body.Add(InboxRow(n));
+        DateTime prevDay = DateTime.MinValue;
+        foreach (var n in shown)
+        {
+            var day = DateTimeOffset.FromUnixTimeMilliseconds(n.Ts)
+                .LocalDateTime.Date;
+            if (day != prevDay)
+            {
+                prevDay = day;
+                body.Add(new TextBlock
+                {
+                    Text = day == DateTime.Today ? "Today"
+                        : day == DateTime.Today.AddDays(-1) ? "Yesterday"
+                        : day.ToString("dddd, MMMM d"),
+                    FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                    Foreground = new SolidColorBrush(
+                        Windows.UI.Color.FromArgb(255, 0x9C, 0x8B, 0xB5)),
+                    Margin = new Thickness(2, 8, 0, 0),
+                });
+            }
+            body.Add(InboxRow(n));
+        }
         if (state.NextToken != null)
         {
             var more = new Button
@@ -2030,10 +2482,10 @@ public sealed partial class MainPage : Page
     {
         var when = DateTimeOffset.FromUnixTimeMilliseconds(n.Ts)
             .LocalDateTime.ToString("MMM d HH:mm");
-        var text = n.Event.Type == "m.room.encrypted"
-            ? "🔒 Encrypted message"
-            : n.Event.Mxc != null && RoomVm.IsFilename(n.Event.Body)
-                ? "📎 " + n.Event.Body : n.Event.Body;
+        var text = RoomVm.PreviewText(n.Event);
+        bool repliedToYou = n.Event.ReplyTo != null
+            && n.Room.Timeline.Any(t => t.Id == n.Event.ReplyTo
+                && t.Sender == _client.Session.UserId);
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition
             { Width = new GridLength(44) });
@@ -2065,7 +2517,8 @@ public sealed partial class MainPage : Page
         var lines = new StackPanel { Spacing = 2 };
         lines.Children.Add(new TextBlock
         {
-            Text = n.Highlight ? $"{n.Room.Name} — mentioned you"
+            Text = repliedToYou ? $"{n.Room.Name} — replied to you"
+                : n.Highlight ? $"{n.Room.Name} — mentioned you"
                 : n.Room.Name,
             FontWeight = n.Read ? Microsoft.UI.Text.FontWeights.Normal
                 : Microsoft.UI.Text.FontWeights.Bold,
@@ -2073,7 +2526,7 @@ public sealed partial class MainPage : Page
         });
         lines.Children.Add(new TextBlock
         {
-            Text = $"{RoomVm.Short(n.Event.Sender)}: {text}",
+            Text = $"{RoomVm.NameOf(n.Room, n.Event.Sender)}: {text}",
             Foreground = new SolidColorBrush(
                 Windows.UI.Color.FromArgb(255, 0xB9, 0xA8, 0xCC)),
             FontSize = 13, MaxLines = 2,
@@ -2250,7 +2703,7 @@ public sealed partial class MainPage : Page
     private Button PinRow(MatrixRoom room, (string Id, MatrixEvent? Event) item)
     {
         var ev = item.Event;
-        var sender = ev == null ? "Unavailable" : RoomVm.Short(ev.Sender);
+        var sender = ev == null ? "Unavailable" : RoomVm.NameOf(room, ev.Sender);
         var text = ev == null
             ? "Message deleted or not loadable from server"
             : ev.Type == "m.room.encrypted" ? "🔒 Encrypted message"
@@ -2339,6 +2792,10 @@ public sealed partial class MainPage : Page
         return btn;
     }
 
+    // Search panel: server search with loaded-messages fallback.
+    // Rows carry room avatar, sender display name, date/time and
+    // a snippet around the match; errors stay visible above any
+    // fallback hits instead of looking like "no results".
     private void Search_Click(object sender, RoutedEventArgs e)
     {
         var box = new TextBox { PlaceholderText = "Search messages" };
@@ -2346,36 +2803,141 @@ public sealed partial class MainPage : Page
         box.TextChanged += async (_, _) =>
         {
             int seq = ++_searchSeq;
+            var term = box.Text.Trim();
             results.Children.Clear();
-            if (string.IsNullOrWhiteSpace(box.Text)) return;
+            if (term.Length == 0) return;
             results.Children.Add(Text("Searching…"));
             await Task.Delay(350);
             if (seq != _searchSeq) return;
             List<(MatrixRoom Room, MatrixEvent Event)> hits;
-            try { hits = await _client.SearchAsync(box.Text.Trim()); }
-            catch { hits = new(); }
-            if (hits.Count == 0) // loaded fallback (e.g. search disabled)
+            string? error = null;
+            try { hits = await _client.SearchAsync(term); }
+            catch (Exception ex)
+            {
+                hits = new();
+                error = "Server search failed: " + HumanError(ex);
+            }
+            bool fallback = false;
+            if (hits.Count == 0) // loaded fallback (search disabled…)
+            {
                 hits = _client.Rooms.Values
-                    .SelectMany(r => r.Timeline.Where(ev => ev.Type == "m.room.message"
-                        && ev.Body.Contains(box.Text, StringComparison.OrdinalIgnoreCase))
+                    .SelectMany(r => r.Timeline.Where(ev =>
+                            ev.Type == "m.room.message" && !ev.Edited
+                            && ev.Body.Contains(term,
+                                StringComparison.OrdinalIgnoreCase))
                         .Select(ev => (Room: r, Event: ev)))
                     .OrderByDescending(h => h.Event.Ts).Take(30).ToList();
+                fallback = hits.Count > 0;
+            }
             if (seq != _searchSeq) return;
             results.Children.Clear();
-            if (hits.Count == 0) results.Children.Add(Text("No results."));
-            foreach (var h in hits)
-            {
-                var btn = new Button
+            if (error != null)
+                results.Children.Add(new Border
                 {
-                    Content = $"{h.Room.Name} — {RoomVm.Short(h.Event.Sender)}: {h.Event.Body}",
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                };
-                var room = h.Room; var ev = h.Event;
-                btn.Click += (_, _) => JumpToEvent(room, ev);
-                results.Children.Add(btn);
-            }
+                    Background = new SolidColorBrush(
+                        Windows.UI.Color.FromArgb(255, 0x5C, 0x2E, 0x2E)),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Child = Text(error + (fallback
+                        ? " — showing matches from loaded messages."
+                        : "")),
+                });
+            else if (fallback)
+                results.Children.Add(Text(
+                    "No server results — matches from loaded messages:"));
+            if (hits.Count == 0 && error == null)
+                results.Children.Add(Text("No results."));
+            foreach (var h in hits)
+                results.Children.Add(SearchRow(h.Room, h.Event, term));
         };
         ShowPanel("Search", new UIElement[] { box, results }, "search");
+        DispatcherQueue.TryEnqueue(() =>
+            box.Focus(FocusState.Programmatic));
+    }
+
+    private Button SearchRow(MatrixRoom room, MatrixEvent ev, string term)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(44) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = GridLength.Auto });
+        var avatar = new Grid { Width = 36, Height = 36 };
+        avatar.Children.Add(new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            Background = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x6D, 0x4C, 0x9F)),
+            Child = new TextBlock
+            {
+                Text = InitialOf(room.Name),
+                Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        });
+        var brush = new ImageBrush { Stretch = Stretch.UniformToFill };
+        avatar.Children.Add(new Ellipse
+            { Width = 36, Height = 36, Fill = brush });
+        if (room.AvatarMxc.Length > 0)
+            _ = LoadAvatarBrushAsync(room.AvatarMxc, brush);
+        grid.Children.Add(avatar);
+        // Snippet centered on the match, not the whole message.
+        var body = RoomVm.PreviewText(ev);
+        int at = body.IndexOf(term, StringComparison.OrdinalIgnoreCase);
+        var snippet = at < 0 ? body
+            : (at > 40 ? "…" : "")
+              + body.Substring(Math.Max(0, at - 40),
+                  Math.Min(body.Length - Math.Max(0, at - 40), 140))
+              + (at + 100 < body.Length ? "…" : "");
+        var lines = new StackPanel { Spacing = 2 };
+        lines.Children.Add(new TextBlock
+        {
+            Text = $"{room.Name} — {RoomVm.NameOf(room, ev.Sender)}",
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        lines.Children.Add(new TextBlock
+        {
+            Text = snippet,
+            Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0xB9, 0xA8, 0xCC)),
+            FontSize = 13, MaxLines = 2,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            TextWrapping = TextWrapping.Wrap,
+        });
+        Grid.SetColumn(lines, 1);
+        grid.Children.Add(lines);
+        var stampDay = ev.Ts == 0 ? "" : RoomVm.Stamp(ev.Ts);
+        var stamp = new TextBlock
+        {
+            Text = ev.Ts == 0 ? ""
+                : stampDay.Contains(':') ? stampDay
+                : stampDay + "\n"
+                  + DateTimeOffset.FromUnixTimeMilliseconds(ev.Ts)
+                      .LocalDateTime.ToString("HH:mm"),
+            FontSize = 11, TextAlignment = TextAlignment.Right,
+            Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x9C, 0x8B, 0xB5)),
+        };
+        Grid.SetColumn(stamp, 2);
+        grid.Children.Add(stamp);
+        var btn = new Button
+        {
+            Content = grid,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(10, 8, 10, 8),
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30)),
+        };
+        btn.Click += (_, _) => JumpToEvent(room, ev,
+            msg => SetStatus(msg));
+        return btn;
     }
 
     private void Settings_Click(object sender, RoutedEventArgs e)
@@ -2385,22 +2947,53 @@ public sealed partial class MainPage : Page
         {
             _syncCts?.Cancel();
             await _client.LogoutAsync();
+            // Clear every stale surface: header, rail, room list,
+            // search, status, panels — nothing from the old
+            // account may show behind the login overlay.
             _current = null; _messages.Clear(); _rowByEvent.Clear();
-            _rooms.Clear(); _roomVmById.Clear(); _spacesSignature = "";
+            _rooms.Clear(); _roomVmById.Clear(); _headerVms.Clear();
+            _spacesSignature = "";
             _inboxStates.Clear(); _inboxError = null;
             _backStack.Clear(); UpdateBackButton();
             _pinItems.Clear(); _pinEventCache.Clear();
             _pinsRoomId = null; _pinsSignature = ""; _pinsError = null;
             _pinsSeq++; PinsButton.Content = "📌";
             _inboxOnlyHighlight = false; _inboxCurrentRoomOnly = false;
-            _inboxSeq++;
+            _inboxSeq++; _searchSeq++;
+            _selectedSpaceId = null; _spaceStack.Clear();
+            _spaceAvatars.Clear(); _spaceHeaderMxc = "\0";
+            _headerAvatarMxc = "";
+            _syncError = "";
+            SyncErrorBar.Visibility = Visibility.Collapsed;
+            LoadOlderBar.Visibility = Visibility.Collapsed;
+            JumpUnread.Visibility = Visibility.Collapsed;
+            JumpBottom.Visibility = Visibility.Collapsed;
+            RoomTitle.Text = "Elephano";
+            RoomTopic.Text = "";
+            RoomTopic.Visibility = Visibility.Collapsed;
             PresenceText.Text = "";
             PresenceText.Visibility = Visibility.Collapsed;
-            _selectedSpaceId = null; _spaceStack.Clear();
+            HeaderInitial.Text = "?";
+            HeaderAvatarBrush.ImageSource = null;
             HomeTitle.Text = "Home";
-            _client.SubscribeSpace(null); _spaceAvatars.Clear();
-            _spaceHeaderMxc = "\0";
+            SpaceTopic.Text = "";
+            SpaceTopic.Visibility = Visibility.Collapsed;
+            SpaceHeaderAvatar.Visibility = Visibility.Collapsed;
+            SpaceBackButton.Visibility = Visibility.Collapsed;
+            SpaceHomeButton.Visibility = Visibility.Collapsed;
+            if (RoomSearch.Text.Length > 0) RoomSearch.Text = "";
+            // Search-clear refresh may have rebuilt the rail.
+            SpacesRail.Children.Clear();
+            _spacesSignature = "";
+            RoomsEmpty.Text = "No rooms yet — syncing…";
+            RoomsEmpty.Visibility = Visibility.Visible;
+            SetStatus("", transient: false);
+            _showRooms = true;
             Panel.Visibility = Visibility.Collapsed;
+            _panelKind = "";
+            ApplyLayout();
+            LoginStatus.Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0xF1, 0xEA, 0xF9));
             LoginStatus.Text = "Logged out.";
             LoginOverlay.Visibility = Visibility.Visible;
         };
@@ -2421,13 +3014,80 @@ public sealed partial class MainPage : Page
                 },
             } },
         };
+        // Own profile: avatar image + display name (profile
+        // lookup fills UserAvatars/UserNames when not in member
+        // state yet), MXID + homeserver under it.
+        var me = _client.Session.UserId;
+        var profileGrid = new Grid();
+        profileGrid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(56) });
+        profileGrid.ColumnDefinitions.Add(new ColumnDefinition
+            { Width = new GridLength(1, GridUnitType.Star) });
+        var myAvatar = new Grid { Width = 48, Height = 48 };
+        myAvatar.Children.Add(new Border
+        {
+            CornerRadius = new CornerRadius(24),
+            Background = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x6D, 0x4C, 0x9F)),
+            Child = new TextBlock
+            {
+                Text = InitialOf(RoomVm.Short(me)),
+                Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                FontSize = 18,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        });
+        var myBrush = new ImageBrush { Stretch = Stretch.UniformToFill };
+        myAvatar.Children.Add(new Ellipse
+            { Width = 48, Height = 48, Fill = myBrush });
+        profileGrid.Children.Add(myAvatar);
+        var myName = new TextBlock
+        {
+            Text = _client.UserNames.GetValueOrDefault(me,
+                RoomVm.Short(me)),
+            FontSize = 17,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var myLines = new StackPanel { Spacing = 2 };
+        myLines.Children.Add(myName);
+        myLines.Children.Add(new TextBlock
+        {
+            Text = me + "\n" + _client.Session.Homeserver,
+            FontSize = 12, TextWrapping = TextWrapping.Wrap,
+            Foreground = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0xB9, 0xA8, 0xCC)),
+        });
+        Grid.SetColumn(myLines, 1);
+        profileGrid.Children.Add(myLines);
+        var profile = new Border
+        {
+            Background = new SolidColorBrush(
+                Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30)),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 10, 12, 10),
+            Child = profileGrid,
+        };
+        _ = _client.GetUserAvatarAsync(me).ContinueWith(t =>
+        {
+            if (t.Status != TaskStatus.RanToCompletion) return;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (t.Result.Length > 0)
+                    _ = LoadAvatarBrushAsync(t.Result, myBrush);
+                if (_client.UserNames.TryGetValue(me, out var display))
+                    myName.Text = display;
+            });
+        }, TaskScheduler.Default);
         ShowPanel("Settings", new UIElement[]
         {
-            Row("👤", _client.Session.UserId, _client.Session.Homeserver),
+            profile,
             Row("☁", "Sliding sync", "MSC4186 (simplified)"),
-            Row("🔒", "Sending", "Sending disabled"),
+            Row("🔒", "Sending", "Sending disabled — read-only"),
             logout,
-        });
+        }, "settings");
     }
 }
-

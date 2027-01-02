@@ -1,4 +1,4 @@
-<Page x:Class="Elephano.MainPage"
+<Page x:Class="Elephano.MainPage" SizeChanged="Page_SizeChanged"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       RequestedTheme="Dark" Background="#151019">
@@ -35,7 +35,7 @@
     <SolidColorBrush x:Key="ListViewItemSelectedPointerOverBackground" Color="#46345F"/>
     <SolidColorBrush x:Key="ListViewItemSelectedPressedBackground" Color="#3D2C55"/>
   </Page.Resources>
-  <Grid><Grid ColumnDefinitions="64,320,*,Auto">
+  <Grid><Grid x:Name="LayoutRoot"><Grid.ColumnDefinitions><ColumnDefinition x:Name="ColRail" Width="64"/><ColumnDefinition x:Name="ColRooms" Width="320"/><ColumnDefinition x:Name="ColMain" Width="*"/><ColumnDefinition x:Name="ColPanel" Width="Auto"/></Grid.ColumnDefinitions>
     <Grid Grid.Column="0" RowDefinitions="*,Auto" Background="#1B1426">
       <ScrollViewer x:Name="SpacesScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel x:Name="SpacesRail" Padding="6,14" Spacing="6"/>
@@ -46,7 +46,7 @@
         <Button Content="⚙" Click="Settings_Click" ToolTipService.ToolTip="Settings" Width="48" Height="40" CornerRadius="20"/>
       </StackPanel>
     </Grid>
-    <Grid Grid.Column="1" RowDefinitions="Auto,Auto,*" Background="#1E1729">
+    <Grid x:Name="RoomsPane" Grid.Column="1" RowDefinitions="Auto,Auto,Auto,*" Background="#1E1729">
       <StackPanel Grid.Row="0" Padding="16,14,16,8" Spacing="8">
         <Grid ColumnDefinitions="Auto,Auto,*,Auto,Auto">
           <Button x:Name="SpaceBackButton" Grid.Column="0" Content="←" Click="SpaceBack_Click" ToolTipService.ToolTip="Back" Visibility="Collapsed" Margin="0,0,8,0" VerticalAlignment="Center"/>
@@ -63,11 +63,17 @@
         <TextBlock x:Name="SpaceTopic" Text="" Foreground="#B9A8CC" FontSize="13" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
         <TextBox x:Name="RoomSearch" PlaceholderText="Search rooms and messages" TextChanged="RoomSearch_TextChanged"/>
       </StackPanel>
-      <StackPanel Grid.Row="1" Orientation="Horizontal" Padding="16,2,16,8" Spacing="8">
+      <Border x:Name="SyncErrorBar" Grid.Row="1" Background="#5C2E2E" CornerRadius="8" Margin="12,0,12,8" Padding="10,8" Visibility="Collapsed">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock x:Name="SyncErrorText" Foreground="#FFD9D6" TextWrapping="Wrap" VerticalAlignment="Center"/>
+          <Button Grid.Column="1" Content="Retry" Click="SyncRetry_Click" Margin="8,0,0,0"/>
+        </Grid>
+      </Border>
+      <StackPanel Grid.Row="2" Orientation="Horizontal" Padding="16,2,16,8" Spacing="8">
         <Button Content="Inbox" Click="Inbox_Click"/>
         <Button Content="Settings" Click="Settings_Click"/>
       </StackPanel>
-      <ListView x:Name="Rooms" Grid.Row="2" SelectionChanged="Rooms_SelectionChanged" Background="Transparent">
+      <ListView x:Name="Rooms" Grid.Row="3" SelectionChanged="Rooms_SelectionChanged" Background="Transparent">
         <ListView.ItemTemplate><DataTemplate>
           <Grid>
           <TextBlock Text="{Binding SectionHeader}" Visibility="{Binding HeaderVisibility}" Foreground="#9C8BB5" FontWeight="Bold" FontSize="13" Margin="16,10,16,4"/>
@@ -92,26 +98,27 @@
           </Grid>
         </DataTemplate></ListView.ItemTemplate>
       </ListView>
-      <TextBlock x:Name="RoomsEmpty" Grid.Row="2" Text="No rooms yet — syncing…"
+      <TextBlock x:Name="RoomsEmpty" Grid.Row="3" Text="No rooms yet — syncing…"
                  Foreground="#9C8BB5" HorizontalAlignment="Center"
                  VerticalAlignment="Center" TextWrapping="Wrap" Margin="24"/>
     </Grid>
-    <Grid Grid.Column="2" RowDefinitions="Auto,*,Auto,Auto" Background="#151019">
-      <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,*,Auto" Padding="18,12" Background="#211832">
-        <Button x:Name="BackButton" Grid.Column="0" Content="← Back" Click="Back_Click" ToolTipService.ToolTip="Back to previous room and scroll position" Visibility="Collapsed" Margin="0,0,12,0" VerticalAlignment="Center"/>
-        <Grid Grid.Column="1" Width="40" Height="40" Margin="0,0,12,0" VerticalAlignment="Center">
+    <Grid x:Name="MainPane" Grid.Column="2" RowDefinitions="Auto,*,Auto" Background="#151019">
+      <Grid Grid.Row="0" ColumnDefinitions="Auto,Auto,Auto,*,Auto" Padding="18,12" Background="#211832">
+        <Button x:Name="RoomsBackButton" Grid.Column="0" Content="‹ Rooms" Click="RoomsBack_Click" ToolTipService.ToolTip="Back to room list" Visibility="Collapsed" Margin="0,0,12,0" VerticalAlignment="Center"/>
+        <Button x:Name="BackButton" Grid.Column="1" Content="← Back" Click="Back_Click" ToolTipService.ToolTip="Back to previous room and scroll position" Visibility="Collapsed" Margin="0,0,12,0" VerticalAlignment="Center"/>
+        <Grid Grid.Column="2" Width="40" Height="40" Margin="0,0,12,0" VerticalAlignment="Center">
           <Border CornerRadius="20" Background="#6D4C9F">
             <TextBlock x:Name="HeaderInitial" Text="?" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
           </Border>
           <Ellipse Width="40" Height="40"><Ellipse.Fill><ImageBrush x:Name="HeaderAvatarBrush" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
         </Grid>
-        <StackPanel Grid.Column="2">
+        <StackPanel Grid.Column="3">
           <TextBlock x:Name="RoomTitle" Text="Elephano" Foreground="White" FontSize="18" FontWeight="SemiBold"/>
           <TextBlock x:Name="RoomTopic" Text="" Foreground="#B9A8CC" FontSize="12" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
           <TextBlock x:Name="PresenceText" Text="" Foreground="#8E7CA8" FontSize="11" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
           <TextBlock x:Name="Status" Text="" Foreground="#8E7CA8" FontSize="11"/>
         </StackPanel>
-        <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="8">
+        <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="8">
           <Button Content="🧵" Click="Threads_Click" ToolTipService.ToolTip="Threads in this room"/>
           <Button Content="🖼" Click="Gallery_Click" ToolTipService.ToolTip="Media gallery"/>
           <Button x:Name="PinsButton" Content="📌" Click="Pins_Click" ToolTipService.ToolTip="Pinned messages"/>
@@ -121,31 +128,45 @@
       </Grid>
       <ListView x:Name="Timeline" Grid.Row="1" SelectionMode="None" Background="Transparent" Padding="8,8">
         <ListView.ItemTemplate><DataTemplate>
-          <Grid ColumnDefinitions="44,*" RowDefinitions="Auto,*" Padding="10,3"><Border Grid.Row="1" Grid.ColumnSpan="2" Background="#3D2C55" CornerRadius="8" Visibility="{Binding HighlightVisibility}"/>
-            <Grid Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,*" Margin="0,6" Visibility="{Binding UnreadDividerVisibility}">
+          <Grid ColumnDefinitions="44,*" RowDefinitions="Auto,Auto,Auto,*" Padding="10,3"><Border Grid.Row="3" Grid.ColumnSpan="2" Background="#3D2C55" CornerRadius="8" Visibility="{Binding HighlightVisibility}"/>
+            <Grid Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,*" Margin="0,8,0,2" Visibility="{Binding DateDividerVisibility}">
+              <Border Height="1" Background="#4A3A5E" VerticalAlignment="Center"/>
+              <TextBlock Grid.Column="1" Text="{Binding DateLabel}" Foreground="#9C8BB5" FontSize="12" FontWeight="SemiBold"/>
+              <Border Grid.Column="2" Height="1" Background="#4A3A5E" VerticalAlignment="Center"/>
+            </Grid>
+            <Grid Grid.Row="1" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,*" Margin="0,6" Visibility="{Binding UnreadDividerVisibility}">
               <Border Height="1" Background="#E5484D" VerticalAlignment="Center"/>
               <TextBlock Grid.Column="1" Text="  Unread  " Foreground="#E5484D" FontSize="12" FontWeight="SemiBold"/>
               <Border Grid.Column="2" Height="1" Background="#E5484D" VerticalAlignment="Center"/>
             </Grid>
-            <Grid Grid.Row="1" Width="36" Height="36" VerticalAlignment="Top" Visibility="{Binding AvatarVisibility}">
+            <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Text="{Binding SystemLabel}" Foreground="#9C8BB5" FontSize="12" FontStyle="Italic" TextAlignment="Center" TextWrapping="Wrap" Margin="24,2" Visibility="{Binding SystemVisibility}"/>
+            <Grid Grid.Row="3" Width="36" Height="36" VerticalAlignment="Top" Visibility="{Binding AvatarVisibility}">
               <Border CornerRadius="18" Background="#6D4C9F">
                 <TextBlock Text="{Binding Initial}" Foreground="White" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center"/>
               </Border>
               <Ellipse Width="36" Height="36"><Ellipse.Fill><ImageBrush ImageSource="{Binding SenderAvatar}" Stretch="UniformToFill"/></Ellipse.Fill></Ellipse>
             </Grid>
-            <StackPanel Grid.Row="1" Grid.Column="1" Margin="10,0,0,0" Spacing="3">
+            <StackPanel Grid.Row="3" Grid.Column="1" Margin="10,0,0,0" Spacing="3" Visibility="{Binding ContentVisibility}">
               <TextBlock Text="{Binding Header}" Foreground="#C9A7EB" FontWeight="SemiBold" Visibility="{Binding HeaderVisibility}"/>
               <TextBlock Text="📌 Pinned" Foreground="#9C8BB5" FontSize="11" FontWeight="SemiBold" Visibility="{Binding PinnedVisibility}"/>
-              <Border Background="#2A2135" CornerRadius="8" Padding="10" Visibility="{Binding ReplyVisibility}">
-                <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap"/></Border>
-              <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Visibility="{Binding ThumbVisibility}"><Image Source="{Binding Thumb}" MaxHeight="320" MaxWidth="520" Stretch="Uniform" Opacity="{Binding ThumbOpacity}"/></Border>
+              <Button Tag="{Binding}" Click="ReplyQuote_Click" Visibility="{Binding ReplyVisibility}" HorizontalAlignment="Left" MaxWidth="520" Padding="0" Background="Transparent" ToolTipService.ToolTip="Jump to replied-to message">
+                <Border Background="#2A2135" CornerRadius="8" Padding="10" BorderBrush="#C9A7EB" BorderThickness="3,0,0,0">
+                  <TextBlock Text="{Binding Reply}" Foreground="#B9A8CC" TextWrapping="Wrap" MaxLines="3" TextTrimming="CharacterEllipsis"/>
+                </Border>
+              </Button>
+              <Border CornerRadius="10" Background="#241B30" HorizontalAlignment="Left" Width="{Binding ThumbW}" Height="{Binding ThumbH}" Visibility="{Binding ThumbBoxVisibility}">
+                <Grid>
+                  <TextBlock Text="{Binding ThumbPlaceholder}" Foreground="#9C8BB5" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                  <Image Source="{Binding Thumb}" Stretch="Uniform" Opacity="{Binding ThumbOpacity}"/>
+                </Grid>
+              </Border>
               <Image Source="{Binding Thumb}" Width="180" Height="180" Stretch="Uniform" HorizontalAlignment="Left" Visibility="{Binding StickerVisibility}"/>
               <Button Content="{Binding SpoilerLabel}" Tag="{Binding}" Click="RevealSpoiler_Click" Visibility="{Binding SpoilerVisibility}" HorizontalAlignment="Left"/>
-              <Button Content="▶ Play video" Tag="{Binding}" Click="PlayVideo_Click" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
+              <Button Content="{Binding PlayLabel}" Tag="{Binding}" Click="PlayVideo_Click" IsEnabled="{Binding PlayEnabled}" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
               <Button Content="↻ Image failed to load — retry" Tag="{Binding}" Click="RetryThumb_Click" Visibility="{Binding ThumbFailedVisibility}" HorizontalAlignment="Left"/>
-              <Border Background="#241B30" CornerRadius="10" Padding="12" HorizontalAlignment="Left" Visibility="{Binding FileVisibility}">
+              <Border Background="#241B30" CornerRadius="10" Padding="12" HorizontalAlignment="Left" MaxWidth="520" Visibility="{Binding FileVisibility}">
                 <TextBlock Text="{Binding FileLabel}" Foreground="#F1EAF9" TextWrapping="Wrap"/></Border>
-              <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="520" Height="300" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
+              <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="{Binding VideoW}" Height="{Binding VideoH}" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
               <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="{Binding BodyVisibility}"/>
               <ItemsControl ItemsSource="{Binding EmojiItems}" Visibility="{Binding EmojiVisibility}">
                 <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="4"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
@@ -182,7 +203,14 @@
                 </Border>
               </Button>
               <Button Content="{Binding ThreadLabel}" Tag="{Binding}" Click="Thread_Click" Visibility="{Binding ThreadVisibility}" HorizontalAlignment="Left"/>
-              <TextBlock Text="{Binding Reactions}" Foreground="#B9A8CC" Visibility="{Binding ReactionsVisibility}"/>
+              <ItemsControl ItemsSource="{Binding ReactionPills}" Visibility="{Binding ReactionsVisibility}">
+                <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="4"/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate><DataTemplate>
+                  <Border Background="{Binding PillBrush}" BorderBrush="{Binding PillBorder}" BorderThickness="1" CornerRadius="10" Padding="8,2" ToolTipService.ToolTip="{Binding Tip}">
+                    <TextBlock Text="{Binding Label}" Foreground="#F1EAF9" FontSize="12"/>
+                  </Border>
+                </DataTemplate></ItemsControl.ItemTemplate>
+              </ItemsControl>
               <TextBlock Text="{Binding SeenBy}" Foreground="#8E7CA8" FontSize="11" TextWrapping="Wrap" Visibility="{Binding SeenVisibility}"/>
             </StackPanel>
           </Grid>
@@ -192,16 +220,19 @@
         <Button x:Name="JumpUnread" Content="↑ Unread" Click="JumpUnread_Click" Visibility="Collapsed" ToolTipService.ToolTip="Jump to first unread"/>
         <Button x:Name="JumpBottom" Content="↓ Bottom" Click="JumpBottom_Click" Visibility="Collapsed" ToolTipService.ToolTip="Scroll to bottom"/>
       </StackPanel>
-      <Border x:Name="ReplyBanner" Grid.Row="2" Background="#2A2135" Padding="12,6" Visibility="Collapsed">
-        <Grid ColumnDefinitions="*,Auto"><TextBlock x:Name="ReplyText" Foreground="#B9A8CC" TextTrimming="CharacterEllipsis"/>
-        <Button Grid.Column="1" Content="×" Click="CancelReply_Click"/></Grid>
+      <Border x:Name="LoadOlderBar" Grid.Row="1" Background="#2A2135" CornerRadius="14" Padding="14,6" HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,10,0,0" Visibility="Collapsed">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <ProgressRing x:Name="LoadOlderRing" Width="16" Height="16" IsActive="False"/>
+          <TextBlock x:Name="LoadOlderText" Text="Loading older messages…" Foreground="#EDE7F6" FontSize="12" VerticalAlignment="Center"/>
+        </StackPanel>
       </Border>
-      <Grid Grid.Row="3" Padding="14" Background="#1E1729">
-        <TextBox x:Name="Composer" PlaceholderText="🔒 Sending disabled" IsEnabled="False" CornerRadius="22"/>
+      <Grid Grid.Row="2" ColumnDefinitions="Auto,*" Padding="14" Background="#1E1729" ToolTipService.ToolTip="Sending is disabled in this build — read-only">
+        <TextBlock Text="🔒" FontSize="16" VerticalAlignment="Center" Margin="2,0,10,0"/>
+        <TextBox Grid.Column="1" x:Name="Composer" PlaceholderText="Sending disabled — read-only" IsEnabled="False" CornerRadius="22"/>
       </Grid>
     </Grid>
     <Grid x:Name="Panel" Grid.Column="3" Width="340" Background="#1E1729" Visibility="Collapsed">
-      <ScrollViewer><StackPanel Padding="16" Spacing="12">
+      <ScrollViewer x:Name="PanelScroll"><StackPanel Padding="16" Spacing="12">
         <Grid ColumnDefinitions="*,Auto"><TextBlock x:Name="PanelTitle" Text="Panel" Foreground="White" FontSize="20" FontWeight="SemiBold"/>
         <Button Grid.Column="1" Content="×" Click="ClosePanel_Click"/></Grid>
         <StackPanel x:Name="PanelBody" Spacing="10"/>
@@ -209,19 +240,22 @@
     </Grid>
   </Grid>
   <Grid x:Name="LoginOverlay" Background="#151019">
-    <StackPanel Width="380" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
+    <StackPanel MaxWidth="380" Margin="24" HorizontalAlignment="Stretch" VerticalAlignment="Center" Spacing="12">
       <TextBlock Text="💬" FontSize="44" HorizontalAlignment="Center"/>
       <TextBlock Text="Elephano" FontSize="34" FontWeight="Bold" Foreground="White" HorizontalAlignment="Center"/>
       <TextBlock Text="Sending is disabled." Foreground="#B9A8CC" HorizontalAlignment="Center" Margin="0,0,0,10"/>
       <TextBlock Text="Homeserver" Foreground="#C9A7EB" FontSize="12"/>
-      <TextBox x:Name="HomeserverBox" Text="matrix.org" PlaceholderText="matrix.org"/>
+      <TextBox x:Name="HomeserverBox" Text="matrix.org" PlaceholderText="matrix.org" KeyDown="LoginField_KeyDown"/>
       <TextBlock Text="Username" Foreground="#C9A7EB" FontSize="12"/>
       <TextBox x:Name="UsernameBox" PlaceholderText="@you:matrix.org" KeyDown="LoginField_KeyDown"/>
       <TextBlock Text="Password" Foreground="#C9A7EB" FontSize="12"/>
-      <PasswordBox x:Name="PasswordBox" PlaceholderText="Password" KeyDown="LoginField_KeyDown"/>
+      <PasswordBox x:Name="PasswordBox" PlaceholderText="Password" PasswordRevealMode="Peek" KeyDown="LoginField_KeyDown"/>
       <Button x:Name="PasswordLoginButton" Content="Sign in" Click="PasswordLogin_Click" HorizontalAlignment="Stretch" Background="#C9A7EB" Foreground="#241B30" FontWeight="SemiBold" Margin="0,8,0,0"/>
       <Button x:Name="LoginButton" Content="Sign in with SSO" Click="Login_Click" HorizontalAlignment="Stretch"/>
-      <TextBlock x:Name="LoginStatus" Foreground="#F1EAF9" TextWrapping="Wrap"/>
+      <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+        <ProgressRing x:Name="LoginBusy" Width="18" Height="18" IsActive="False" Visibility="Collapsed"/>
+        <TextBlock x:Name="LoginStatus" Foreground="#F1EAF9" TextWrapping="Wrap" VerticalAlignment="Center"/>
+      </StackPanel>
     </StackPanel>
   </Grid>
 </Grid>

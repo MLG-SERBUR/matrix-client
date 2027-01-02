@@ -27,7 +27,20 @@ media gallery (🖼 header panel, thumbnail grid, tap jumps,
 load-older extends), spoiler media/text blurred until tap to
 reveal (MSC4193/MSC2010, tiny pixelated decode while hidden),
 link previews via the homeserver preview_url endpoint
-(OpenGraph card, tap opens). Sending disabled as a testing precaution (no send
+(OpenGraph card, tap opens). Polish batch: login show-password/
+busy/Enter, spaces-rail unread badges, room date stamps, sync
+error banner + retry, timeline date dividers, member/call system
+lines, display names, Direct-URL caption strip, encrypted/media
+previews, load-older spinner + start-of-history label, media
+placeholder aspect, video/audio filename+duration tiles with
+busy/no-duplicate play, clickable reply quotes (loaded +
+unloaded fallback), reaction pills with own highlight, edits
+folded into the original + redaction placeholders, inbox day
+groups/replied-to-you/wrapping chips/auto-refresh/scroll
+preserved on load more, search avatar/time/snippet rows with
+focus + visible errors, settings own avatar/name, logout clears
+header/rail/search/status, transient status returns to synced,
+narrow single-pane layout under 760px. Sending disabled as a testing precaution (no send
 endpoints called). Token storage: Windows Credential Locker;
 app-private file elsewhere. Media soak mode retained.
 Encrypted rooms show placeholders (no E2EE yet).

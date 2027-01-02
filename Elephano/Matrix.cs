@@ -90,7 +90,14 @@ public sealed record MatrixEvent(string Id, string Sender, string Type, string B
     // MSC4193 media). FirstUrl feeds preview_url link previews.
     List<(string Mxc, string Alt)>? Emoticons = null,
     bool Spoiler = false, string SpoilerReason = "",
-    string? FirstUrl = null);
+    string? FirstUrl = null,
+    // System/member/call timeline line (human label, never the
+    // raw event type); edit (m.replace) and redaction flags;
+    // media info for placeholder aspect + duration/size tiles.
+    string? SystemLabel = null, bool Edited = false,
+    bool Redacted = false, int MediaW = 0, int MediaH = 0,
+    long DurationMs = 0, long SizeBytes = 0,
+    string? Filename = null);
 public sealed class MatrixRoom
 {
     public string Id = "", Name = "", Topic = "", AvatarMxc = "";
@@ -129,6 +136,9 @@ public sealed class MatrixRoom
     public Dictionary<string, int> ThreadCounts = new();
     public string? PrevBatch;
     public long LastTs;
+    // Per-room display names from m.room.member state ($LAZY +
+    // timeline); falls back to the MXID localpart in the UI.
+    public Dictionary<string, string> MemberNames = new();
 }
 
 public sealed class MatrixClient
@@ -139,6 +149,8 @@ public sealed class MatrixClient
     // Sender avatar mxc by user id, from m.room.member state
     // ($LAZY required_state + timeline member events).
     public Dictionary<string, string> UserAvatars { get; } = new();
+    // Global display names (member state + profile lookups).
+    public Dictionary<string, string> UserNames { get; } = new();
     // Presence by user id: ("online"/"unavailable"/"offline",
     // last_active_ago ms or -1, status_msg). Filled from
     // /presence/{user}/status polls (simplified sliding sync has
@@ -377,6 +389,8 @@ public sealed class MatrixClient
         TokenStore.Clear();
         Session = new(); Rooms.Clear(); _pos = null;
         Presence.Clear(); _presenceAt.Clear(); _previewCache.Clear();
+        UserAvatars.Clear(); UserNames.Clear();
+        _subscribed = null; _subscribedSpace = null;
         _classifyCache.Clear(); _classifyOrder.Clear();
         _classifyInFlight.Clear();
     }
@@ -634,6 +648,13 @@ public sealed class MatrixClient
                     if (!string.IsNullOrEmpty(avatar))
                         UserAvatars[userId] = avatar;
                     else UserAvatars.Remove(userId);
+                    var display = Str("displayname")?.Trim();
+                    if (!string.IsNullOrEmpty(display))
+                    {
+                        room.MemberNames[userId] = display;
+                        UserNames[userId] = display;
+                    }
+                    else room.MemberNames.Remove(userId);
                 }
                 break;
             case "m.space.child":
@@ -699,6 +720,15 @@ public sealed class MatrixClient
         bool spoiler = false; string spoilerReason = "";
         string? firstUrl = null;
         bool mentionsMe = false;
+        string? systemLabel = null;
+        bool edited = false;
+        bool redacted = ev.TryGetProperty("unsigned", out var un0)
+            && un0.TryGetProperty("redacted_because", out _);
+        int mediaW = 0, mediaH = 0;
+        long durationMs = 0, sizeBytes = 0;
+        string? filename = null;
+        string ShortId(string mxid) => mxid.StartsWith('@')
+            && mxid.Contains(':') ? mxid[1..mxid.IndexOf(':')] : mxid;
         string? Str(JsonElement o, string key) =>
             o.ValueKind == JsonValueKind.Object
             && o.TryGetProperty(key, out var v)
@@ -724,6 +754,13 @@ public sealed class MatrixClient
                 relatesTo = Str(rel, "event_id");
                 reactionKey = Str(rel, "key");
             }
+            // Edit (m.replace): relatesTo = original; the row for
+            // the original shows the replacement, this event hides.
+            if (relType == "m.replace")
+            {
+                relatesTo = Str(rel, "event_id");
+                edited = true;
+            }
         }
         // Spoiler media (MSC4193) and variants seen in the wild.
         if (content.ValueKind == JsonValueKind.Object)
@@ -738,16 +775,49 @@ public sealed class MatrixClient
                 && isp.ValueKind == JsonValueKind.True) spoiler = true;
         }
 
+        if (content.ValueKind == JsonValueKind.Object
+            && content.TryGetProperty("info", out var minfo)
+            && minfo.ValueKind == JsonValueKind.Object)
+        {
+            long Num(string k) => minfo.TryGetProperty(k, out var v)
+                && v.ValueKind == JsonValueKind.Number ? v.GetInt64() : 0;
+            mediaW = (int)Num("w"); mediaH = (int)Num("h");
+            durationMs = Num("duration"); sizeBytes = Num("size");
+        }
+        filename = Str(content, "filename");
+
         if (type == "m.room.message" || type == "m.sticker")
         {
             body = Str(content, "body") ?? "";
-            if (body.Length == 0 && ev.TryGetProperty("unsigned", out var un)
-                && un.TryGetProperty("redacted_because", out _))
-                body = "🗑 Message deleted";
+            // Edit replacement wins over the "* …" fallback body.
+            if (edited && content.TryGetProperty("m.new_content", out var nc)
+                && Str(nc, "body") is { } newBody)
+                body = newBody;
+            else if (edited && body.StartsWith("* "))
+                body = body[2..];
+            // Rich-reply fallback quote: the quote renders as its
+            // own clickable block, so strip "> …" lines + blank.
+            if (replyTo != null && body.StartsWith(">"))
+            {
+                var lines = body.Split('\n');
+                int i = 0;
+                while (i < lines.Length && lines[i].StartsWith(">")) i++;
+                if (i < lines.Length && lines[i].Trim().Length == 0) i++;
+                body = string.Join("\n", lines.Skip(i)).TrimStart();
+            }
+            // Bridge/bot metadata caption lines ("* Direct URL:
+            // https://… (0:44, 2.5 MiB, 376x78)") are not captions.
+            if (body.Contains("Direct URL:", StringComparison.OrdinalIgnoreCase))
+                body = string.Join("\n", body.Split('\n').Where(line =>
+                    !System.Text.RegularExpressions.Regex.IsMatch(line,
+                        @"^\s*\*?\s*Direct URL:\s*\S+",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
+                    .Trim();
+            if (redacted) body = "🗑 Message deleted";
             msgtype = type == "m.sticker" ? "m.sticker" : Str(content, "msgtype");
-            if (Str(content, "url") is { } u) { mxc = u; mediaMxc = u; }
+            if (!redacted && Str(content, "url") is { } u) { mxc = u; mediaMxc = u; }
             // Videos/files: render info.thumbnail_url, not the media itself.
-            if (msgtype != "m.image" && msgtype != "m.sticker"
+            if (!redacted && msgtype != "m.image" && msgtype != "m.sticker"
                 && content.TryGetProperty("info", out var info)
                 && Str(info, "thumbnail_url") is { } tu)
                 mxc = tu;
@@ -849,9 +919,85 @@ public sealed class MatrixClient
             // relatesTo/reactionKey parsed above.
         }
         else if (type == "m.room.encrypted")
-            body = "🔒 Encrypted message (decryption not yet supported)";
-        else if (ev.TryGetProperty("unsigned", out var unsigned)
-            && unsigned.TryGetProperty("redacted_because", out _))
+            body = redacted ? "🗑 Message deleted"
+                : "🔒 Encrypted message (decryption not yet supported)";
+        else if (type == "m.room.member")
+        {
+            // Human member line; profile churn with no visible
+            // change hides instead of spamming the timeline.
+            var senderId = ev.TryGetProperty("sender", out var snd)
+                ? snd.GetString() ?? "" : "";
+            var stateKey = ev.TryGetProperty("state_key", out var skv)
+                ? skv.GetString() ?? senderId : senderId;
+            JsonElement prev = default;
+            if (ev.TryGetProperty("unsigned", out var unm))
+                unm.TryGetProperty("prev_content", out prev);
+            string? PrevStr(string k) => prev.ValueKind == JsonValueKind.Object
+                && prev.TryGetProperty(k, out var v)
+                && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            var membership = Str(content, "membership");
+            var prevMembership = PrevStr("membership");
+            var name = Str(content, "displayname")?.Trim();
+            var shown = !string.IsNullOrEmpty(name) ? name : ShortId(stateKey);
+            if (membership == "join" && prevMembership == "join")
+            {
+                var prevName = PrevStr("displayname")?.Trim();
+                if (!string.IsNullOrEmpty(name) && name != prevName)
+                    systemLabel = $"{ShortId(stateKey)} changed their display name to {name}";
+                else if (Str(content, "avatar_url") != PrevStr("avatar_url"))
+                    systemLabel = $"{shown} changed their avatar";
+                else return null;
+            }
+            else systemLabel = membership switch
+            {
+                "join" => $"{shown} joined the room",
+                "invite" => $"{ShortId(senderId)} invited {ShortId(stateKey)} to the room",
+                "leave" => prevMembership == "invite"
+                    ? $"{ShortId(stateKey)} declined the invite"
+                    : senderId != stateKey
+                        ? $"{ShortId(senderId)} removed {ShortId(stateKey)} from the room"
+                        : $"{shown} left the room",
+                "ban" => $"{ShortId(senderId)} banned {ShortId(stateKey)}",
+                "knock" => $"{shown} knocked",
+                _ => null,
+            };
+            if (systemLabel == null) return null;
+            body = systemLabel;
+        }
+        else if (type is "m.call.member" or "org.matrix.msc3401.call.member"
+                 or "m.rtc.member")
+        {
+            var senderId = ev.TryGetProperty("sender", out var snd2)
+                ? snd2.GetString() ?? "" : "";
+            bool active = content.ValueKind == JsonValueKind.Object
+                && ((content.TryGetProperty("memberships", out var ms)
+                        && ms.ValueKind == JsonValueKind.Array
+                        && ms.GetArrayLength() > 0)
+                    || (content.TryGetProperty("application", out _)
+                        && !(content.TryGetProperty("expires_ts", out var exp)
+                            && exp.ValueKind == JsonValueKind.Number
+                            && exp.GetInt64() == 0)));
+            systemLabel = active
+                ? $"{ShortId(senderId)} joined the call"
+                : $"{ShortId(senderId)} left the call";
+            body = systemLabel;
+        }
+        else if (type.StartsWith("m.call.", StringComparison.Ordinal))
+        {
+            var senderId = ev.TryGetProperty("sender", out var snd3)
+                ? snd3.GetString() ?? "" : "";
+            systemLabel = type switch
+            {
+                "m.call.invite" => $"{ShortId(senderId)} started a call",
+                "m.call.answer" => $"{ShortId(senderId)} answered the call",
+                "m.call.hangup" => $"{ShortId(senderId)} ended the call",
+                "m.call.reject" => $"{ShortId(senderId)} declined the call",
+                _ => null,
+            };
+            if (systemLabel == null) return null;
+            body = systemLabel;
+        }
+        else if (redacted)
             // Redacted pin target: keep a placeholder row instead of
             // dropping it, so the pins panel explains itself.
             body = "🗑 Message deleted";
@@ -863,7 +1009,9 @@ public sealed class MatrixClient
             ev.TryGetProperty("room_id", out var rid) ? rid.GetString() : null,
             mentionsMe, threadRoot, threadFallback,
             pollQuestion, pollAnswers, pollMax, pollUndisclosed,
-            pollSelections, emoticons, spoiler, spoilerReason, firstUrl);
+            pollSelections, emoticons, spoiler, spoilerReason, firstUrl,
+            systemLabel, edited, redacted, mediaW, mediaH,
+            durationMs, sizeBytes, filename);
     }
 
     private void MergeEvents(MatrixRoom room, IEnumerable<MatrixEvent> events)
@@ -1203,7 +1351,7 @@ public sealed class MatrixClient
         try
         {
             var resp = await SendAsync(HttpMethod.Get,
-                $"/_matrix/client/v3/profile/{Uri.EscapeDataString(userId)}/avatar_url",
+                $"/_matrix/client/v3/profile/{Uri.EscapeDataString(userId)}",
                 null, ct);
             if (resp.IsSuccessStatusCode)
             {
@@ -1212,6 +1360,10 @@ public sealed class MatrixClient
                 if (j.TryGetProperty("avatar_url", out var a)
                     && a.ValueKind == JsonValueKind.String)
                     avatar = a.GetString() ?? "";
+                if (j.TryGetProperty("displayname", out var dn)
+                    && dn.ValueKind == JsonValueKind.String
+                    && dn.GetString()?.Trim() is { Length: > 0 } display)
+                    UserNames[userId] = display;
             }
         }
         catch { /* initial fallback */ }
@@ -1470,7 +1622,20 @@ public sealed class MatrixClient
             },
         });
         var resp = await SendAsync(HttpMethod.Post, "/_matrix/client/v3/search", body, ct);
-        if (!resp.IsSuccessStatusCode) return hits;
+        if (!resp.IsSuccessStatusCode)
+        {
+            var text = await resp.Content.ReadAsStringAsync(ct);
+            string detail = text;
+            try
+            {
+                var err = JsonDocument.Parse(text).RootElement;
+                detail = err.TryGetProperty("error", out var m)
+                    ? m.GetString() ?? text : text;
+            }
+            catch { }
+            throw new InvalidOperationException(
+                $"search {resp.StatusCode}: {detail}");
+        }
         var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
         if (!root.TryGetProperty("search_categories", out var cats)
             || !cats.TryGetProperty("room_events", out var re)
