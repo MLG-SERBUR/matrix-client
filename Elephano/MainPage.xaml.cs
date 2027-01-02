@@ -1235,7 +1235,7 @@ public sealed partial class MainPage : Page
             Content = grid,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(10, 8),
+            Padding = new Thickness(10, 8, 10, 8),
             CornerRadius = new CornerRadius(10),
             Background = new SolidColorBrush(n.Read
                 ? Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30)
@@ -1311,7 +1311,7 @@ public sealed partial class MainPage : Page
             Background = new SolidColorBrush(
                 Windows.UI.Color.FromArgb(255, 0x24, 0x1B, 0x30)),
             CornerRadius = new CornerRadius(10),
-            Padding = new Thickness(12, 10),
+            Padding = new Thickness(12, 10, 12, 10),
             Child = new StackPanel { Spacing = 2, Children =
             {
                 Text($"{icon}  {title}"),
