@@ -17,11 +17,28 @@
       <Setter Property="BorderBrush" Value="#4A3A5E"/><Setter Property="CornerRadius" Value="8"/>
       <Setter Property="Padding" Value="12,9"/>
     </Style>
+    <!-- No system-accent leaks: default WinUI template states
+         (button pressed/hover border, ListView selection pill)
+         use the Windows accent color (orange on the test PC).
+         Pin them to the app palette; the selected-space ring is
+         drawn explicitly in SpaceButton, not by the template. -->
+    <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#C9A7EB"/>
+    <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#3A2C4D"/>
+    <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#3D2C55"/>
+    <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="Transparent"/>
+    <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="Transparent"/>
+    <SolidColorBrush x:Key="ButtonForegroundPointerOver" Color="#EDE7F6"/>
+    <SolidColorBrush x:Key="ButtonForegroundPressed" Color="#EDE7F6"/>
+    <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#2A2135"/>
+    <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#3D2C55"/>
+    <SolidColorBrush x:Key="ListViewItemSelectedBackground" Color="#3D2C55"/>
+    <SolidColorBrush x:Key="ListViewItemSelectedPointerOverBackground" Color="#46345F"/>
+    <SolidColorBrush x:Key="ListViewItemSelectedPressedBackground" Color="#3D2C55"/>
   </Page.Resources>
   <Grid><Grid ColumnDefinitions="64,320,*,Auto">
     <Grid Grid.Column="0" RowDefinitions="*,Auto" Background="#1B1426">
       <ScrollViewer x:Name="SpacesScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-        <StackPanel x:Name="SpacesRail" Padding="8,14" Spacing="6"/>
+        <StackPanel x:Name="SpacesRail" Padding="6,14" Spacing="6"/>
       </ScrollViewer>
       <StackPanel Grid.Row="1" Padding="8,6,8,14" Spacing="6">
         <Button Content="✉" Click="Inbox_Click" ToolTipService.ToolTip="Inbox" Width="48" Height="40" CornerRadius="20"/>

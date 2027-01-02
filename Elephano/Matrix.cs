@@ -607,8 +607,14 @@ public sealed class MatrixClient
                         && tp.GetString() is { Length: > 0 } topic) room.Topic = topic;
                     if (item.TryGetProperty("canonical_alias", out var al)
                         && al.GetString() is { Length: > 0 } alias) room.Alias = alias;
-                    if (item.TryGetProperty("room_type", out var rt))
-                        room.IsSpace = rt.GetString() == "m.space";
+                    // Never clear a known space: room_type may be
+                    // absent/null in hierarchy for a space already
+                    // classified via sync, and a leaf subspace with
+                    // no children would then vanish from Subspaces.
+                    if (item.TryGetProperty("room_type", out var rt)
+                        && rt.ValueKind == JsonValueKind.String
+                        && rt.GetString() == "m.space")
+                        room.IsSpace = true;
                     if (string.IsNullOrEmpty(room.Name)) room.Name = id;
                     if (item.TryGetProperty("children_state", out var children))
                         foreach (var child in children.EnumerateArray())

@@ -242,8 +242,10 @@ public sealed partial class MainPage : Page
         UpdateSpaceHeader(space);
         // Eleflant parity: Home = all joined rooms; a space shows a
         // Subspaces section (direct child spaces, space order) then
-        // Rooms = every joined non-space descendant, recency order.
-        // Unjoined/unknown children are skipped. Search matches
+        // Rooms = every non-space descendant, recency order. Inside
+        // a space, hierarchy children show whether joined or not
+        // (unjoined / outside the sliding-sync window still drill);
+        // only Home and the rail are joined-only. Search matches
         // room names and loaded message bodies, scoped to the space.
         var query = RoomSearch.Text.Trim();
         bool Matches(MatrixRoom r) => query.Length == 0
@@ -263,14 +265,14 @@ public sealed partial class MainPage : Page
             var descendants = DescendantIds(space);
             var subspaces = ChildSpacesOf(space).Where(Matches).ToList();
             var rooms = _client.Rooms.Values
-                .Where(r => r.Joined && !r.IsSpaceRoom
+                .Where(r => !r.IsSpaceRoom
                     && descendants.Contains(r.Id) && Matches(r))
                 .OrderByDescending(r => r.LastTs).ToList();
             if (subspaces.Count > 0)
             {
                 headers[0] = "Subspaces";
                 ordered.AddRange(subspaces);
-                headers[ordered.Count] = "Rooms";
+                if (rooms.Count > 0) headers[ordered.Count] = "Rooms";
             }
             ordered.AddRange(rooms);
         }
@@ -339,9 +341,14 @@ public sealed partial class MainPage : Page
               SectionHeader = text };
 
     // Direct child spaces, `order` hint then name (Eleflant parity).
-    private List<MatrixRoom> ChildSpacesOf(MatrixRoom space) => space.Children
+    // Joined not required: hierarchy adds child spaces the user has
+    // not joined (or that sit outside the sync window, Joined=false)
+    // and they must still show under Subspaces and drill. The rail
+    // tree passes joinedOnly so suggested spaces stay out of it.
+    private List<MatrixRoom> ChildSpacesOf(MatrixRoom space,
+        bool joinedOnly = false) => space.Children
         .Where(kv => _client.Rooms.TryGetValue(kv.Key, out var r)
-            && r.Joined && r.IsSpaceRoom)
+            && (!joinedOnly || r.Joined) && r.IsSpaceRoom)
         .OrderBy(kv => kv.Value.Length > 0 ? kv.Value : "~",
             StringComparer.Ordinal)
         .ThenBy(kv => _client.Rooms[kv.Key].Name,
@@ -456,7 +463,8 @@ public sealed partial class MainPage : Page
         {
             if (!visited.Add(space.Id)) return;
             result.Add((space, depth));
-            foreach (var child in ChildSpacesOf(space)) Visit(child, depth + 1);
+            foreach (var child in ChildSpacesOf(space, joinedOnly: true))
+                Visit(child, depth + 1);
         }
         foreach (var sp in all.Where(sp => !nested.Contains(sp.Id))) Visit(sp, 0);
         foreach (var sp in all) Visit(sp, 0);
@@ -496,8 +504,28 @@ public sealed partial class MainPage : Page
     {
         bool selected = id == _selectedSpaceId;
         double size = depth == 0 ? 44 : 36; // nested subspaces smaller
-        var grid = new Grid { Width = size, Height = size };
-        grid.Children.Add(new Border
+        // Eleflant ring, drawn explicitly: white 2.5px circle +
+        // #3D2C55 fill around the avatar. Not Button.BorderBrush —
+        // the Windows template states override it with the system
+        // accent (thin orange bar on the test PC), and the old
+        // 52px button was clipped by the 64px rail's padding.
+        var grid = new Grid { Width = size + 8, Height = size + 8 };
+        grid.Children.Add(new Ellipse
+        {
+            Width = size + 8, Height = size + 8,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = new SolidColorBrush(selected
+                ? Windows.UI.Color.FromArgb(255, 0x3D, 0x2C, 0x55)
+                : Microsoft.UI.Colors.Transparent),
+        });
+        var avatar = new Grid
+        {
+            Width = size, Height = size,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        avatar.Children.Add(new Border
         {
             CornerRadius = new CornerRadius(size / 2),
             Background = new SolidColorBrush(Windows.UI.Color.FromArgb(
@@ -516,20 +544,35 @@ public sealed partial class MainPage : Page
         var brush = new ImageBrush { Stretch = Stretch.UniformToFill };
         if (_spaceAvatars.TryGetValue(avatarMxc, out var cached))
             brush.ImageSource = cached;
-        grid.Children.Add(new Ellipse { Width = size, Height = size, Fill = brush });
+        avatar.Children.Add(new Ellipse { Width = size, Height = size, Fill = brush });
+        grid.Children.Add(avatar);
+        grid.Children.Add(new Ellipse
+        {
+            Width = size + 6, Height = size + 6,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Stroke = new SolidColorBrush(selected
+                ? Microsoft.UI.Colors.White
+                : Microsoft.UI.Colors.Transparent),
+            StrokeThickness = 2.5,
+        });
         var b = new Button
         {
             Content = grid, Tag = id,
             Width = size + 8, Height = size + 8,
-            Margin = new Thickness(Math.Min(depth * 6, 18), 0, 0, 0),
+            Margin = new Thickness(Math.Min(depth * 4, 8), 0, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Left,
-            Padding = new Thickness(2),
+            Padding = new Thickness(0),
             CornerRadius = new CornerRadius((size + 8) / 2),
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-            BorderBrush = new SolidColorBrush(selected
-                ? Windows.UI.Color.FromArgb(255, 0xC9, 0xA7, 0xEB)
-                : Microsoft.UI.Colors.Transparent),
-            BorderThickness = new Thickness(3),
+            BorderBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            UseSystemFocusVisuals = false,
+            FocusVisualPrimaryBrush = new SolidColorBrush(Microsoft.UI.Colors.White),
+            FocusVisualPrimaryThickness = new Thickness(2),
+            FocusVisualSecondaryBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            FocusVisualSecondaryThickness = new Thickness(0),
         };
         ToolTipService.SetToolTip(b, name);
         b.Click += Space_Click;
@@ -892,23 +935,38 @@ public sealed partial class MainPage : Page
         _spacesSignature = "";
         Refresh(_client.Rooms.Keys.ToList());
         EnsureCurrentVisible();
-        if (id == null || !_client.Rooms.TryGetValue(id, out var space)) return;
+        if (id == null)
+        {
+            // Home reset must not leave the previous space's
+            // subtitle ("space: Juice · 3 rooms") up until the
+            // next sync overwrites it.
+            Status.Text = $"signed in {_client.Session.UserId} · Home";
+            return;
+        }
+        if (!_client.Rooms.TryGetValue(id, out var space)) return;
         Status.Text = $"space: {space.Name}";
         try
         {
-            if (await _client.LoadSpaceHierarchyAsync(space)
-                && _selectedSpaceId == id)
-            {
-                _spacesSignature = "";
-                Refresh(_client.Rooms.Keys.ToList());
-                EnsureCurrentVisible();
-                int rooms = DescendantIds(space).Count(cid =>
-                    _client.Rooms.TryGetValue(cid, out var cr)
-                    && cr.Joined && !cr.IsSpaceRoom);
-                Status.Text = $"space: {space.Name} · {rooms} rooms";
-            }
+            await _client.LoadSpaceHierarchyAsync(space);
+            if (_selectedSpaceId != id) return; // Home/other space won
+            _spacesSignature = "";
+            Refresh(_client.Rooms.Keys.ToList());
+            EnsureCurrentVisible();
+            int rooms = DescendantIds(space).Count(cid =>
+                _client.Rooms.TryGetValue(cid, out var cr)
+                && !cr.IsSpaceRoom);
+            int subspaces = ChildSpacesOf(space).Count;
+            Status.Text = $"space: {space.Name} · "
+                + (subspaces > 0
+                    ? $"{subspaces} subspace{(subspaces == 1 ? "" : "s")} · "
+                    : "")
+                + $"{rooms} room{(rooms == 1 ? "" : "s")}";
         }
-        catch (Exception ex) { Status.Text = "space load failed: " + ex.Message; }
+        catch (Exception ex)
+        {
+            if (_selectedSpaceId == id)
+                Status.Text = "space load failed: " + ex.Message;
+        }
     }
 
     // Eleflant parity: picking a space/Home opens its first room
