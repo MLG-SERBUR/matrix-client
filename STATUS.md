@@ -6,7 +6,7 @@ only after live verification on a real account/build (see
 REQUIREMENTS.md, "No-compromises acceptance"). Newer audits
 replace older ones.
 
-Last audit: 2027-01-01.
+Last audit: 2027-01-01 (read-only batch below implemented 2027-01-02).
 
 ## Done (live-verified at least on Windows)
 
@@ -24,6 +24,28 @@ Last audit: 2027-01-01.
 | No whole-page flicker on sync/alt-tab | yes | yes |
 | Rolling latest releases, README downloads | yes | yes |
 | Pinned messages panel, jump, back-nav | yes | yes |
+
+## Implemented — read-only batch (2027-01-02)
+
+Eleflant `ba2f7aa` (`flutter`), Elephano `39ac880` + defensive
+sync-parse fix `ad525ef` (`uno`). Sending stays disabled, so every
+write half (vote, send sticker/reaction, set presence, thread
+reply) remains in Remaining below. PC-verified so far: threads
+and media gallery. The rest is implemented with automated tests
+(Eleflant unit/widget tests; Elephano `Elephano.Tests` sync
+fixture in CI) and still owes individual PC verification before
+it counts as done under the rule above (TESTS.md rows 135–143).
+
+| Area | Implemented (both branches) | Limits |
+|---|---|---|
+| Threads view | Thread list/panel, root reply-count chip, thread replies hidden from main timeline (fallback replies stay), jump to message | Pages from loaded history / `/threads` + `/relations` (Eleflant: 50 roots, 500 replies); no thread reply composer, no search-inside-thread claim (row 99 still governs) |
+| Polls, read-only | MSC3381 stable + unstable forms render, results bars/counts, disclosed vs undisclosed (hidden until ended), latest-vote-per-user, ended state | Voting disabled (voting is sending); create/end not implemented (row 100) |
+| Custom emoji/stickers | MSC2545 room/user image packs, `formatted_body` emoticons inline/jumbo, shortcode + mxc reactions, `m.sticker` render | Render only: no picker, no sending, no freeform-reaction compose (row 101) |
+| Read receipts UI | All users from receipts extension, avatar stack / "Seen by …" with names | Display only: no privacy opt-out, receipt sending behaviour unchanged/unverified (row 102) |
+| Presence | `m.presence` dots on senders/DM peers, status in header/settings | Per-user endpoint polling (Eleflant 60 s cache; sliding sync has no presence extension), empty where server disables presence; no set-status/invisible mode (row 103) |
+| Media gallery | Per-room grid of loaded images/videos/stickers, spoiler cells covered, tap jumps to message, load-older pages history | Loaded-history only until paged; no gallery search/filter claim (row 104) |
+| Spoiler media | MSC4193 stable + unstable keys, covered/blurred until explicit reveal, reason shown; Eleflant does not download until revealed, Elephano decodes only a tiny pixelated preview while hidden | Re-hide and jump/search/gallery non-leak still to verify per row 105 |
+| Link previews | Homeserver `preview_url` OpenGraph card (title/description/image), honest no-card fallback, tap opens | Skipped in encrypted rooms and where `org.matrix.room.preview_urls` disables them (Eleflant); no silent content scanning (row 106) |
 
 ## Remaining (not done, do not claim done)
 
@@ -49,14 +71,15 @@ Last audit: 2027-01-01.
 | Android arm64 live verification | build only | build only | APKs ship; no live device pass yet — sign-in both methods, session restore, full feature parity, touch/keyboard forms (46, 65, 112) |
 | Android armeabi (ARM32) | secondary | secondary | Secondary target only; not a substitute for arm64 pass (46, 112) |
 | Performance gate at large-account scale | partial | partial | Directional soak only (BENCHMARKS.md confounders); decisive rerun owed: identical fixture/decode cap, private bytes full process tree, frame times, repeated longer runs; idle ~0% CPU, cached switch <100 ms, no typing jank; numeric pass bars still open (42, 77, 113) |
-| Threads | no | no | Searchable/navigable without cluttering/hiding replies; contained vs forum model still open (99) |
-| Polls | no | no | Create/vote/results/end; blocked in part on sending lift (100) |
-| Custom emoji/stickers/freeform reactions | no | no | Searchable picker, current Unicode set, who reacted visible (101; render half in 67) |
-| Read receipts UI + privacy opt-out | no | no | Visible in timeline; opt-out actually stops sending receipts (102) |
-| Presence + invisible mode | no | no | Defaults and invisible scope still open (103) |
-| Per-room media gallery/index | no | no | Search + jump-to-message, sharp uncropped previews (104) |
-| Spoiler media | no | no | Hidden until revealed, re-hideable, caption/spoiler state survives jump/search (105) |
-| Link previews | no | no | Sharp uncropped preview, honest fallback when none; no silent content scanning (106) |
+| Threads: compose/search/model | read-only view | read-only view | Reply in thread, search inside thread, jump from search/inbox into thread + back, unread/thread activity; contained vs forum model still open (99) |
+| Polls: create/vote/end | render only | render only | Blocked on sending lift; vote counted once, ended poll refuses votes (100) |
+| Custom emoji/stickers: picker/send | render only | render only | Searchable picker, current Unicode set, send emoji/sticker, freeform reaction compose (101) |
+| Read receipts: privacy opt-out | display only | display only | Opt-out actually stops sending receipts, verified from another client (102) |
+| Presence: set status + invisible | display only | display only | Set online/away/invisible, no stuck-online ghost; defaults and invisible scope still open (103) |
+| Media gallery: search/index | loaded grid | loaded grid | Search/filter, full index beyond loaded history, sharp uncropped previews (104) |
+| Spoiler media: re-hide/non-leak proof | reveal only | reveal only | Re-hideable; caption/spoiler state survives jump/search/gallery without leaking (105) |
+| Link previews: PC verification | implemented | implemented | Sharp uncropped preview + spoofed-link destination on PC, both branches (106) |
+| Read-only batch PC verification | threads/gallery only | threads/gallery only | Polls, emoji/stickers, receipts, presence, spoiler, link previews each verified on PC per branch before moving to Done (135–143) |
 | Search filters/coverage, encrypted local search | partial | partial | Sender/room/date/media filters and honest coverage owed (79) |
 | Room/space management, moderation, profiles | no | no | |
 | Multi-account, push/ringing | no | no | Push deferred by decision; multi-account timing open |

@@ -256,3 +256,23 @@ Rows 99–114 are the acceptance bar for STATUS.md remaining rows;
 | 132 | Header/topic/presence polish | Room with long multiline topic; long space name; Settings while synced; 1-room space | Room name visible, topic clipped cleanly without overlapping timeline, titles ellipsize with tooltip, own presence matches signed-in state, singular/plural correct | A+M | both |
 | 133 | Markdown/date/call dedupe | Messages with markdown links/bold in body and reply chips; old timeline dates; repeated call join/leave | Links/bold render, no raw markdown; date divider real year; call lines deduped against server events, no repeated join spam (extends rows 51, 114, 117, 118) | A+M | both |
 | 134 | Sync payload shape tolerance | Sliding-sync response fields arrive as string vs object variants; reopen app | No JsonElement type sync error or empty-room state; tolerant parse or honest retry recovers without banner recurrence (extends rows 39, 66, 122) | A+M | both |
+
+## Read-only batch (2027-01-02: Eleflant `ba2f7aa`, Elephano `39ac880` + `ad525ef`)
+
+Implemented on both branches with sending disabled. PC-verified:
+threads and media gallery (rows 135, 140). Rows 136–139 and
+141–143 are implemented + automated-tested and still owe PC
+verification per branch; rows 99–106 remain the full acceptance
+bar (write halves, opt-out, invisible, search, re-hide).
+
+| # | Test | Steps | Expected | Type | Branch |
+|---|---|---|---|---|---|
+| 135 | Threads view, read-only (PC-verified) | Room with threaded replies; open thread list/panel, click a root and a reply | Roots with reply counts; replies chronological in panel, absent from main timeline (fallback replies stay); jump lands on exact message; no reply box while sending disabled (extends row 99) | A+M | both |
+| 136 | Polls render, read-only | Open disclosed, undisclosed, and ended polls in stable + unstable MSC3381 forms; change a vote from another client | Options/results bars update, latest vote per user counted once, undisclosed results hidden until ended, ended state shown, vote controls disabled, malformed poll does not crash (extends row 100) | A+M | both |
+| 137 | Custom emoji/stickers render | Message with MSC2545 pack emoticon/shortcode, mxc reaction, and `m.sticker` | Emoji render inline/jumbo uncropped, sticker at sticker size not file tile, shortcode fallback until loaded, no duplicate shortcode text; no picker/send while sending disabled (extends row 101) | A+M | both |
+| 138 | Read receipts display | Other users read up to a message, then read further | Avatar stack / "Seen by …" names sit under the right message and move as people read; own receipt still drives unread divider; opt-out not claimed (row 102) | A+M | both |
+| 139 | Presence display | Online/away/offline senders and DM peer; repeat on presence-disabled server | Dots + header/settings status accurate; disabled server shows neither, no errors or stuck banner; set-status/invisible not claimed (row 103) | A+M | both |
+| 140 | Media gallery (PC-verified) | Open gallery in media-heavy room, load older, click items incl. a spoiler cell | Grid of loaded images/videos/stickers, spoiler cells covered, load-older extends into history, tap jumps to exact message highlighted; loaded-only limit honest, no search claim (extends row 104) | A+M | both |
+| 141 | Spoiler reveal | Open MSC4193 stable + unstable spoiler media/text via timeline, gallery, and jump; reveal | Covered/blurred with reason until explicit reveal, no recognisable preview or full download before reveal (tiny pixelated decode only, Elephano), renders/plays after; re-hide still owed (row 105) | A+M | both |
+| 142 | Link previews | Messages with previewable, dead, and spoofed/mismatched links; encrypted room; preview-disabled room | OpenGraph card sharp/uncropped with real destination, tap opens; dead/no-preview falls back to plain link with no broken box or refetch loop; skipped in encrypted/preview-disabled rooms (extends row 106) | A+M | both |
+| 143 | Batch sync-shape tolerance | Sync rounds carrying string- vs object-form receipts/presence/threads entries, one malformed entry | No recurring sync error banner or empty-room state; valid entries still show, malformed entry skipped without stalling sync (Elephano fixture tests in CI; extends row 134) | A+M | both |
