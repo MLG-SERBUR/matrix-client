@@ -1121,6 +1121,16 @@ public sealed partial class MainPage : Page
             : new GridLength(0);
         RoomsBackButton.Visibility = _narrow && !_showRooms
             ? Visibility.Visible : Visibility.Collapsed;
+        // Narrow header: room title must survive beside the
+        // action buttons — shrink their padding and drop the
+        // room avatar (rail/rooms still identify the room).
+        HeaderAvatar.Visibility = _narrow
+            ? Visibility.Collapsed : Visibility.Visible;
+        var pad = _narrow ? new Thickness(8, 4, 8, 4)
+            : new Thickness(14, 7, 14, 7);
+        foreach (var b in new[] { ThreadsButton, GalleryButton,
+            PinsButton, HeaderCallButton, HeaderSettingsButton })
+            b.Padding = pad;
     }
 
     private void ApplyLayout() => ApplyLayout(ActualWidth);
