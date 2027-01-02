@@ -1,9 +1,8 @@
 <Page x:Class="Elephano.MainPage"
       xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:local="using:Elephano"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       RequestedTheme="Dark" Background="#151019">
   <Page.Resources>
-    <local:FileLabelConverter x:Key="FileLabel"/>
     <Style TargetType="Button">
       <Setter Property="Background" Value="#2A2135"/><Setter Property="Foreground" Value="#EDE7F6"/>
       <Setter Property="CornerRadius" Value="18"/><Setter Property="Padding" Value="14,7"/>
@@ -118,7 +117,7 @@
               <Button Content="▶ Play video" Tag="{Binding}" Click="PlayVideo_Click" Visibility="{Binding PlayVisibility}" HorizontalAlignment="Left"/>
               <Button Content="↻ Image failed to load — retry" Tag="{Binding}" Click="RetryThumb_Click" Visibility="{Binding ThumbFailedVisibility}" HorizontalAlignment="Left"/>
               <Border Background="#241B30" CornerRadius="10" Padding="12" HorizontalAlignment="Left" Visibility="{Binding FileVisibility}">
-                <TextBlock Text="{Binding Body, Converter={StaticResource FileLabel}}" Foreground="#F1EAF9" TextWrapping="Wrap"/></Border>
+                <TextBlock Text="{Binding FileLabel}" Foreground="#F1EAF9" TextWrapping="Wrap"/></Border>
               <MediaPlayerElement Source="{Binding VideoSource}" PosterSource="{Binding Thumb}" AreTransportControlsEnabled="True" AutoPlay="True" Width="520" Height="300" HorizontalAlignment="Left" Visibility="{Binding VideoVisibility}"><MediaPlayerElement.TransportControls><MediaTransportControls IsCompact="False" IsSeekBarVisible="True" IsVolumeButtonVisible="True" IsZoomButtonVisible="False"/></MediaPlayerElement.TransportControls></MediaPlayerElement>
               <TextBlock Text="{Binding Body}" Foreground="#F1EAF9" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="{Binding BodyVisibility}"/>
               <TextBlock Text="{Binding Reactions}" Foreground="#B9A8CC" Visibility="{Binding ReactionsVisibility}"/>

@@ -81,6 +81,7 @@ public sealed partial class MainPage : Page
             set { _thumbFailed = value; Raise(); Raise(nameof(ThumbFailedVisibility)); } }
         public Visibility UnreadDividerVisibility => UnreadStart
             ? Visibility.Visible : Visibility.Collapsed;
+        public string FileLabel => "📎 " + Body;
         public Visibility FileVisibility => IsFile && Body.Length > 0
             ? Visibility.Visible : Visibility.Collapsed;
         public Visibility ThumbFailedVisibility => ThumbFailed && Thumb == null
@@ -1333,12 +1334,3 @@ public sealed partial class MainPage : Page
     }
 }
 
-public sealed class FileLabelConverter
-    : Microsoft.UI.Xaml.Data.IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter,
-        string language) => "📎 " + (value as string ?? "");
-    public object ConvertBack(object value, Type targetType,
-        object parameter, string language) =>
-        throw new NotSupportedException();
-}
