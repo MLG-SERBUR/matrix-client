@@ -185,6 +185,24 @@ public sealed class MatrixClient
     private static string B64Url(byte[] b) =>
         Convert.ToBase64String(b).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
+    // Defensive JSON access: server payloads in the wild carry
+    // strings where the spec says objects (string-form receipts
+    // killed every sync round with "requires an element of type
+    // 'Object', but the target element has type 'String'"), and
+    // vice versa. Every parse of server JSON goes through these
+    // kind checks; a malformed entry skips, never throws.
+    private static bool TryProp(JsonElement el, string name,
+        out JsonElement v)
+    {
+        v = default;
+        return el.ValueKind == JsonValueKind.Object
+            && el.TryGetProperty(name, out v);
+    }
+    private static string? JsonStr(JsonElement el) =>
+        el.ValueKind == JsonValueKind.String ? el.GetString() : null;
+    private static string? PropStr(JsonElement el, string name) =>
+        TryProp(el, name, out var v) ? JsonStr(v) : null;
+
     // Homeserver discovery: bare name or URL -> base_url via
     // .well-known/matrix/client; input may already be the base URL.
     private async Task<string> DiscoverHomeserverAsync(string serverName,
@@ -488,33 +506,58 @@ public sealed class MatrixClient
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"sync {resp.StatusCode}: {text[..Math.Min(300, text.Length)]}");
         var root = JsonDocument.Parse(text).RootElement;
-        _pos = root.GetProperty("pos").GetString();
+        return ApplySync(root);
+    }
+
+    // Parse one sliding-sync response into local state. Split
+    // from the HTTP round so Elephano.Tests can feed it fixture
+    // payloads (string-form receipts etc.) without a server.
+    public List<string> ApplySync(JsonElement root)
+    {
+        // pos only advances on a string; a malformed pos keeps
+        // the old one instead of throwing before any room lands.
+        if (PropStr(root, "pos") is { Length: > 0 } pos) _pos = pos;
         var changed = new List<string>();
-        if (root.TryGetProperty("rooms", out var rooms))
+        if (TryProp(root, "rooms", out var rooms)
+            && rooms.ValueKind == JsonValueKind.Object)
             foreach (var rp in rooms.EnumerateObject())
             {
-                ApplyRoom(rp.Name, rp.Value);
+                // One poison room skips; the rest of the round
+                // (and the banner staying gone) must not depend
+                // on every entry being spec-shaped.
+                try { ApplyRoom(rp.Name, rp.Value); }
+                catch { continue; }
                 changed.Add(rp.Name);
             }
-        if (root.TryGetProperty("extensions", out var ext)
-            && ext.TryGetProperty("receipts", out var rec)
-            && rec.TryGetProperty("rooms", out var recRooms))
+        if (TryProp(root, "extensions", out var ext)
+            && TryProp(ext, "receipts", out var rec)
+            && TryProp(rec, "rooms", out var recRooms)
+            && recRooms.ValueKind == JsonValueKind.Object)
             foreach (var rp in recRooms.EnumerateObject())
             {
-                if (!Rooms.TryGetValue(rp.Name, out var room)) continue;
+                if (!Rooms.TryGetValue(rp.Name, out var room)
+                    || rp.Value.ValueKind != JsonValueKind.Object)
+                    continue;
                 // Everyone's receipts, not just ours: the timeline
                 // shows "Seen by …" under the message each user
                 // last read. Extension payloads are deltas, so a
                 // user moves: drop them from their old event.
+                // Shapes seen: spec object form
+                // user -> kind -> {event_id, data}, and string
+                // forms user -> "$event" / kind -> "$event" —
+                // the string forms threw Object-vs-String on
+                // every sync round and pinned the error banner.
                 foreach (var user in rp.Value.EnumerateObject())
                 {
-                    string? at = null;
-                    foreach (var kind in new[] { "m.read", "m.read.private" })
-                        if (user.Value.TryGetProperty(kind, out var r)
-                            && r.TryGetProperty("event_id", out var eid)
-                            && eid.ValueKind == JsonValueKind.String)
-                            at = eid.GetString();
-                    if (at == null) continue;
+                    string? at = JsonStr(user.Value);
+                    if (at == null
+                        && user.Value.ValueKind == JsonValueKind.Object)
+                        foreach (var kind in new[] { "m.read", "m.read.private" })
+                            if (TryProp(user.Value, kind, out var r)
+                                && (JsonStr(r) ?? PropStr(r, "event_id"))
+                                    is { Length: > 0 } found)
+                                at = found;
+                    if (string.IsNullOrEmpty(at)) continue;
                     foreach (var list in room.ReceiptsByEvent.Values)
                         list.Remove(user.Name);
                     if (!room.ReceiptsByEvent.TryGetValue(at, out var users))
@@ -525,50 +568,64 @@ public sealed class MatrixClient
                 }
                 if (!changed.Contains(rp.Name)) changed.Add(rp.Name);
             }
-        // m.presence, if a server ever sends it in sync.
-        if (root.TryGetProperty("presence", out var pres)
-            && pres.TryGetProperty("events", out var presEvents))
+        // m.presence, if a server ever sends it in sync: classic
+        // top-level shape or a sliding-sync extension. Sender is
+        // content.user_id in the extension form, sender in the
+        // classic form; every field kind-checked.
+        JsonElement presEvents = default;
+        if (TryProp(root, "presence", out var pres))
+            TryProp(pres, "events", out presEvents);
+        if (presEvents.ValueKind != JsonValueKind.Array
+            && TryProp(root, "extensions", out var ext2)
+            && TryProp(ext2, "presence", out var pres2))
+            TryProp(pres2, "events", out presEvents);
+        if (presEvents.ValueKind == JsonValueKind.Array)
             foreach (var ev in presEvents.EnumerateArray())
-                if (ev.TryGetProperty("type", out var pt)
-                    && pt.GetString() == "m.presence"
-                    && ev.TryGetProperty("sender", out var ps)
-                    && ev.TryGetProperty("content", out var pc))
-                    Presence[ps.GetString()!] = (
-                        pc.TryGetProperty("presence", out var pv)
-                            ? pv.GetString() ?? "offline" : "offline",
-                        pc.TryGetProperty("last_active_ago", out var la)
-                            && la.ValueKind == JsonValueKind.Number
-                            ? la.GetInt64() : -1,
-                        pc.TryGetProperty("status_msg", out var sm)
-                            ? sm.GetString() ?? "" : "");
+            {
+                if (PropStr(ev, "type") != "m.presence") continue;
+                TryProp(ev, "content", out var pc);
+                var userId = PropStr(pc, "user_id")
+                    ?? PropStr(ev, "sender");
+                if (string.IsNullOrEmpty(userId)) continue;
+                Presence[userId] = (
+                    PropStr(pc, "presence") ?? "offline",
+                    TryProp(pc, "last_active_ago", out var la)
+                        && la.ValueKind == JsonValueKind.Number
+                        ? la.GetInt64() : -1,
+                    PropStr(pc, "status_msg") ?? "");
+            }
         return changed;
     }
 
     private void ApplyRoom(string id, JsonElement r)
     {
+        if (r.ValueKind != JsonValueKind.Object) return;
         if (!Rooms.TryGetValue(id, out var room)) Rooms[id] = room = new MatrixRoom { Id = id };
         room.Joined = true;
-        if (r.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
-            room.Name = n.GetString()!;
-        if (r.TryGetProperty("topic", out var tp) && tp.ValueKind == JsonValueKind.String)
-            room.Topic = tp.GetString() ?? "";
-        if (r.TryGetProperty("avatar", out var av) && av.ValueKind == JsonValueKind.String)
-            room.AvatarMxc = av.GetString() ?? "";
-        if (r.TryGetProperty("notification_count", out var nc)) room.NotificationCount = nc.GetInt32();
-        if (r.TryGetProperty("highlight_count", out var hc)) room.HighlightCount = hc.GetInt32();
-        if (r.TryGetProperty("required_state", out var state))
+        if (PropStr(r, "name") is { } name) room.Name = name;
+        if (PropStr(r, "topic") is { } topic) room.Topic = topic;
+        if (PropStr(r, "avatar") is { } avatar) room.AvatarMxc = avatar;
+        if (TryProp(r, "notification_count", out var nc)
+            && nc.ValueKind == JsonValueKind.Number)
+            room.NotificationCount = nc.GetInt32();
+        if (TryProp(r, "highlight_count", out var hc)
+            && hc.ValueKind == JsonValueKind.Number)
+            room.HighlightCount = hc.GetInt32();
+        if (TryProp(r, "required_state", out var state)
+            && state.ValueKind == JsonValueKind.Array)
             foreach (var ev in state.EnumerateArray()) ApplyState(room, ev);
         if (string.IsNullOrEmpty(room.Name)) room.Name = id;
-        if (r.TryGetProperty("prev_batch", out var pb) && pb.ValueKind == JsonValueKind.String)
-            room.PrevBatch = pb.GetString();
-        if (r.TryGetProperty("timeline", out var timeline))
+        if (PropStr(r, "prev_batch") is { } pb) room.PrevBatch = pb;
+        if (TryProp(r, "timeline", out var timeline)
+            && timeline.ValueKind == JsonValueKind.Array)
         {
             // State events in the timeline (child added/removed,
             // rename, avatar, member) update the room too, in
             // timeline order so the latest wins (Eleflant parity).
             foreach (var ev in timeline.EnumerateArray())
-                if (ev.TryGetProperty("state_key", out _)) ApplyState(room, ev);
-            var initial = r.TryGetProperty("initial", out var ini) && ini.GetBoolean();
+                if (TryProp(ev, "state_key", out _)) ApplyState(room, ev);
+            var initial = TryProp(r, "initial", out var ini)
+                && ini.ValueKind == JsonValueKind.True;
             var events = timeline.EnumerateArray().Select(ParseEvent)
                 .Where(e => e != null).Cast<MatrixEvent>().ToList();
             if (initial) room.Timeline = events;
@@ -581,9 +638,9 @@ public sealed class MatrixClient
 
     private void ApplyState(MatrixRoom room, JsonElement ev)
     {
-        if (!ev.TryGetProperty("type", out var tp)) return;
-        var type = tp.GetString();
-        var content = ev.TryGetProperty("content", out var c)
+        var type = PropStr(ev, "type");
+        if (type == null) return;
+        var content = TryProp(ev, "content", out var c)
             && c.ValueKind == JsonValueKind.Object ? c : default;
         string? Str(string key) => content.ValueKind == JsonValueKind.Object
             && content.TryGetProperty(key, out var v)
@@ -641,8 +698,7 @@ public sealed class MatrixClient
                             room.Emotes[img.Name.Trim(':')] = mxc;
                 break;
             case "m.room.member":
-                if (ev.TryGetProperty("state_key", out var mk)
-                    && mk.GetString() is { Length: > 0 } userId)
+                if (PropStr(ev, "state_key") is { Length: > 0 } userId)
                 {
                     var avatar = Str("avatar_url");
                     if (!string.IsNullOrEmpty(avatar))
@@ -664,8 +720,7 @@ public sealed class MatrixClient
                 // the room as a space even when m.room.create has
                 // no type and every child was removed.
                 room.IsSpace = true;
-                if (ev.TryGetProperty("state_key", out var sk)
-                    && sk.GetString() is { Length: > 0 } childId)
+                if (PropStr(ev, "state_key") is { Length: > 0 } childId)
                 {
                     // Empty content = child removed. A child with
                     // no `via` (suggested/order only) still counts:
@@ -704,10 +759,23 @@ public sealed class MatrixClient
         return null;
     }
 
+    // One malformed event (string content, object sender, ...)
+    // skips instead of killing the sync/history/inbox round it
+    // arrived in.
     private MatrixEvent? ParseEvent(JsonElement ev)
     {
-        var type = ev.GetProperty("type").GetString()!;
-        var content = ev.TryGetProperty("content", out var c)
+        try { return ParseEventCore(ev); }
+        catch { return null; }
+    }
+
+    private MatrixEvent? ParseEventCore(JsonElement ev)
+    {
+        var type = PropStr(ev, "type");
+        var eventId = PropStr(ev, "event_id");
+        var sender = PropStr(ev, "sender");
+        if (type == null || string.IsNullOrEmpty(eventId)
+            || sender == null) return null;
+        var content = TryProp(ev, "content", out var c)
             && c.ValueKind == JsonValueKind.Object ? c : default;
         string body = "", mxc = null!, mediaMxc = null!;
         string? msgtype = null;
@@ -722,8 +790,8 @@ public sealed class MatrixClient
         bool mentionsMe = false;
         string? systemLabel = null;
         bool edited = false;
-        bool redacted = ev.TryGetProperty("unsigned", out var un0)
-            && un0.TryGetProperty("redacted_because", out _);
+        bool redacted = TryProp(ev, "unsigned", out var un0)
+            && TryProp(un0, "redacted_because", out _);
         int mediaW = 0, mediaH = 0;
         long durationMs = 0, sizeBytes = 0;
         string? filename = null;
@@ -788,9 +856,13 @@ public sealed class MatrixClient
 
         if (type == "m.room.message" || type == "m.sticker")
         {
+            // Non-object content (string-form poison) would land
+            // as a blank row; skip it unless redacted placeholder.
+            if (content.ValueKind != JsonValueKind.Object && !redacted)
+                return null;
             body = Str(content, "body") ?? "";
             // Edit replacement wins over the "* …" fallback body.
-            if (edited && content.TryGetProperty("m.new_content", out var nc)
+            if (edited && TryProp(content, "m.new_content", out var nc)
                 && Str(nc, "body") is { } newBody)
                 body = newBody;
             else if (edited && body.StartsWith("* "))
@@ -818,13 +890,14 @@ public sealed class MatrixClient
             if (!redacted && Str(content, "url") is { } u) { mxc = u; mediaMxc = u; }
             // Videos/files: render info.thumbnail_url, not the media itself.
             if (!redacted && msgtype != "m.image" && msgtype != "m.sticker"
-                && content.TryGetProperty("info", out var info)
+                && TryProp(content, "info", out var info)
                 && Str(info, "thumbnail_url") is { } tu)
                 mxc = tu;
-            if (content.TryGetProperty("m.mentions", out var men)
-                && men.TryGetProperty("user_ids", out var uids))
+            if (TryProp(content, "m.mentions", out var men)
+                && TryProp(men, "user_ids", out var uids)
+                && uids.ValueKind == JsonValueKind.Array)
                 mentionsMe = uids.EnumerateArray()
-                    .Any(u => u.GetString() == Session.UserId);
+                    .Any(u => JsonStr(u) == Session.UserId);
             // Custom emoji + text spoiler from formatted_body
             // (MSC2545 emoticon imgs, MSC2010 data-mx-spoiler).
             if (Str(content, "formatted_body") is { } html)
@@ -871,7 +944,7 @@ public sealed class MatrixClient
             JsonElement poll = default;
             foreach (var key in new[] { "org.matrix.msc3381.poll.start",
                          "m.poll.start", "m.poll" })
-                if (content.TryGetProperty(key, out var p)
+                if (TryProp(content, key, out var p)
                     && p.ValueKind == JsonValueKind.Object) { poll = p; break; }
             if (poll.ValueKind == JsonValueKind.Object)
             {
@@ -900,9 +973,9 @@ public sealed class MatrixClient
             pollSelections = new();
             foreach (var key in new[] { "org.matrix.msc3381.poll.response",
                          "m.poll.response" })
-                if (content.TryGetProperty(key, out var p)
+                if (TryProp(content, key, out var p)
                     && p.ValueKind == JsonValueKind.Object
-                    && p.TryGetProperty("answers", out var answers)
+                    && TryProp(p, "answers", out var answers)
                     && answers.ValueKind == JsonValueKind.Array)
                     pollSelections.AddRange(answers.EnumerateArray()
                         .Where(a => a.ValueKind == JsonValueKind.String)
@@ -925,13 +998,11 @@ public sealed class MatrixClient
         {
             // Human member line; profile churn with no visible
             // change hides instead of spamming the timeline.
-            var senderId = ev.TryGetProperty("sender", out var snd)
-                ? snd.GetString() ?? "" : "";
-            var stateKey = ev.TryGetProperty("state_key", out var skv)
-                ? skv.GetString() ?? senderId : senderId;
+            var senderId = sender;
+            var stateKey = PropStr(ev, "state_key") ?? senderId;
             JsonElement prev = default;
-            if (ev.TryGetProperty("unsigned", out var unm))
-                unm.TryGetProperty("prev_content", out prev);
+            if (TryProp(ev, "unsigned", out var unm))
+                TryProp(unm, "prev_content", out prev);
             string? PrevStr(string k) => prev.ValueKind == JsonValueKind.Object
                 && prev.TryGetProperty(k, out var v)
                 && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
@@ -967,14 +1038,13 @@ public sealed class MatrixClient
         else if (type is "m.call.member" or "org.matrix.msc3401.call.member"
                  or "m.rtc.member")
         {
-            var senderId = ev.TryGetProperty("sender", out var snd2)
-                ? snd2.GetString() ?? "" : "";
+            var senderId = sender;
             bool active = content.ValueKind == JsonValueKind.Object
                 && ((content.TryGetProperty("memberships", out var ms)
                         && ms.ValueKind == JsonValueKind.Array
                         && ms.GetArrayLength() > 0)
-                    || (content.TryGetProperty("application", out _)
-                        && !(content.TryGetProperty("expires_ts", out var exp)
+                    || (TryProp(content, "application", out _)
+                        && !(TryProp(content, "expires_ts", out var exp)
                             && exp.ValueKind == JsonValueKind.Number
                             && exp.GetInt64() == 0)));
             systemLabel = active
@@ -984,8 +1054,7 @@ public sealed class MatrixClient
         }
         else if (type.StartsWith("m.call.", StringComparison.Ordinal))
         {
-            var senderId = ev.TryGetProperty("sender", out var snd3)
-                ? snd3.GetString() ?? "" : "";
+            var senderId = sender;
             systemLabel = type switch
             {
                 "m.call.invite" => $"{ShortId(senderId)} started a call",
@@ -1002,11 +1071,12 @@ public sealed class MatrixClient
             // dropping it, so the pins panel explains itself.
             body = "🗑 Message deleted";
         else return null;
-        return new MatrixEvent(ev.GetProperty("event_id").GetString()!,
-            ev.GetProperty("sender").GetString()!, type, body, mxc,
-            ev.TryGetProperty("origin_server_ts", out var ts) ? ts.GetInt64() : 0,
+        return new MatrixEvent(eventId, sender, type, body, mxc,
+            TryProp(ev, "origin_server_ts", out var ts)
+                && ts.ValueKind == JsonValueKind.Number
+                ? ts.GetInt64() : 0,
             replyTo, relatesTo, reactionKey, msgtype, mediaMxc,
-            ev.TryGetProperty("room_id", out var rid) ? rid.GetString() : null,
+            PropStr(ev, "room_id"),
             mentionsMe, threadRoot, threadFallback,
             pollQuestion, pollAnswers, pollMax, pollUndisclosed,
             pollSelections, emoticons, spoiler, spoilerReason, firstUrl,
@@ -1048,7 +1118,8 @@ public sealed class MatrixClient
                 if (!resp.IsSuccessStatusCode) break;
                 var root = JsonDocument.Parse(
                     await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                if (root.TryGetProperty("rooms", out var arr))
+                if (TryProp(root, "rooms", out var arr)
+                    && arr.ValueKind == JsonValueKind.Array)
                     foreach (var item in arr.EnumerateArray())
                         any |= ApplyHierarchyRoom(item) != null;
                 from = root.TryGetProperty("next_batch", out var nb)
@@ -1070,29 +1141,21 @@ public sealed class MatrixClient
     // both. Returns the room, or null for a malformed entry.
     private MatrixRoom? ApplyHierarchyRoom(JsonElement item)
     {
-        var id = item.TryGetProperty("room_id", out var rid)
-            ? rid.GetString() : null;
+        var id = PropStr(item, "room_id");
         if (string.IsNullOrEmpty(id)) return null;
         if (!Rooms.TryGetValue(id, out var room))
             Rooms[id] = room = new MatrixRoom { Id = id };
-        if (item.TryGetProperty("name", out var nm)
-            && nm.GetString() is { Length: > 0 } name) room.Name = name;
-        if (item.TryGetProperty("avatar_url", out var av)
-            && av.GetString() is { Length: > 0 } avatar) room.AvatarMxc = avatar;
-        if (item.TryGetProperty("topic", out var tp)
-            && tp.GetString() is { Length: > 0 } topic) room.Topic = topic;
-        if (item.TryGetProperty("canonical_alias", out var al)
-            && al.GetString() is { Length: > 0 } alias) room.Alias = alias;
-        if (item.TryGetProperty("room_type", out var rt)
-            && rt.ValueKind == JsonValueKind.String
-            && rt.GetString() == "m.space")
+        if (PropStr(item, "name") is { Length: > 0 } name) room.Name = name;
+        if (PropStr(item, "avatar_url") is { Length: > 0 } avatar) room.AvatarMxc = avatar;
+        if (PropStr(item, "topic") is { Length: > 0 } topic) room.Topic = topic;
+        if (PropStr(item, "canonical_alias") is { Length: > 0 } alias) room.Alias = alias;
+        if (PropStr(item, "room_type") == "m.space")
             room.IsSpace = true;
         if (string.IsNullOrEmpty(room.Name)) room.Name = id;
         if (item.TryGetProperty("children_state", out var children)
             && children.ValueKind == JsonValueKind.Array)
             foreach (var child in children.EnumerateArray())
-                if (child.TryGetProperty("type", out var ctype)
-                    && ctype.GetString() == "m.space.child")
+                if (PropStr(child, "type") == "m.space.child")
                     ApplyState(room, child);
         return room;
     }
@@ -1201,7 +1264,8 @@ public sealed class MatrixClient
                 {
                     var root = JsonDocument.Parse(
                         await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                    if (root.TryGetProperty("rooms", out var arr))
+                    if (TryProp(root, "rooms", out var arr)
+                        && arr.ValueKind == JsonValueKind.Array)
                         foreach (var item in arr.EnumerateArray())
                             if (ApplyHierarchyRoom(item)?.Id == room.Id)
                                 conclusive = true;
@@ -1222,8 +1286,7 @@ public sealed class MatrixClient
                     {
                         var content = JsonDocument.Parse(
                             await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                        if (content.TryGetProperty("type", out var rt)
-                            && rt.GetString() == "m.space")
+                        if (PropStr(content, "type") == "m.space")
                             room.IsSpace = true;
                     }
                 }
@@ -1245,8 +1308,7 @@ public sealed class MatrixClient
                             {
                                 // Only classification/summary state;
                                 // member events would flood avatars.
-                                var type = ev.TryGetProperty("type", out var tp)
-                                    ? tp.GetString() : null;
+                                var type = PropStr(ev, "type");
                                 if (type is "m.room.create" or "m.space.child"
                                     or "m.room.name" or "m.room.avatar"
                                     or "m.room.topic"
@@ -1275,7 +1337,8 @@ public sealed class MatrixClient
         if (!resp.IsSuccessStatusCode) return 0;
         var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
         var before = room.Timeline.Count;
-        if (root.TryGetProperty("chunk", out var chunk))
+        if (TryProp(root, "chunk", out var chunk)
+            && chunk.ValueKind == JsonValueKind.Array)
             MergeEvents(room, chunk.EnumerateArray().Select(ParseEvent)
                 .Where(e => e != null).Cast<MatrixEvent>());
         room.PrevBatch = root.TryGetProperty("end", out var end)
@@ -1296,10 +1359,11 @@ public sealed class MatrixClient
         var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
         var events = new List<MatrixEvent>();
         foreach (var key in new[] { "events_before", "events_after" })
-            if (root.TryGetProperty(key, out var arr))
+            if (TryProp(root, key, out var arr)
+                && arr.ValueKind == JsonValueKind.Array)
                 events.AddRange(arr.EnumerateArray().Select(ParseEvent)
                     .Where(e => e != null).Cast<MatrixEvent>());
-        if (root.TryGetProperty("event", out var ev)
+        if (TryProp(root, "event", out var ev)
             && (ParseEvent(ev) ?? PlaceholderEvent(ev)) is { } one)
             events.Add(one);
         MergeEvents(room, events);
@@ -1328,16 +1392,16 @@ public sealed class MatrixClient
     // panel and jump target exist instead of vanishing.
     private MatrixEvent? PlaceholderEvent(JsonElement ev)
     {
-        if (!ev.TryGetProperty("event_id", out var id)
-            || id.GetString() is not { Length: > 0 } eventId) return null;
-        var type = ev.TryGetProperty("type", out var t) ? t.GetString() : null;
+        if (PropStr(ev, "event_id") is not { Length: > 0 } eventId)
+            return null;
+        var type = PropStr(ev, "type");
         return new MatrixEvent(eventId,
-            ev.TryGetProperty("sender", out var s) ? s.GetString() ?? "" : "",
+            PropStr(ev, "sender") ?? "",
             type ?? "", $"📌 Pinned event ({type ?? "unknown"})", null,
-            ev.TryGetProperty("origin_server_ts", out var ts)
+            TryProp(ev, "origin_server_ts", out var ts)
                 && ts.ValueKind == JsonValueKind.Number ? ts.GetInt64() : 0,
             null, null, null, null, null,
-            ev.TryGetProperty("room_id", out var rid) ? rid.GetString() : null);
+            PropStr(ev, "room_id"));
     }
 
     // Sender avatar for someone outside the $LAZY member set (old
@@ -1407,29 +1471,28 @@ public sealed class MatrixClient
         }
         var root = JsonDocument.Parse(text).RootElement;
         var items = new List<Notification>();
-        if (root.TryGetProperty("notifications", out var arr))
+        if (TryProp(root, "notifications", out var arr)
+            && arr.ValueKind == JsonValueKind.Array)
             foreach (var n in arr.EnumerateArray())
             {
-                var roomId = n.TryGetProperty("room_id", out var r)
-                    ? r.GetString() : null;
-                if (roomId == null || !n.TryGetProperty("event", out var ev))
+                var roomId = PropStr(n, "room_id");
+                if (roomId == null || !TryProp(n, "event", out var ev))
                     continue;
                 if (!Rooms.TryGetValue(roomId, out var room))
                     Rooms[roomId] = room = new MatrixRoom { Id = roomId, Name = roomId };
                 if (ParseEvent(ev) is not { } parsed) continue;
-                bool read = n.TryGetProperty("read", out var rd)
+                bool read = TryProp(n, "read", out var rd)
                     && rd.ValueKind == JsonValueKind.True;
-                long ts = n.TryGetProperty("ts", out var t)
+                long ts = TryProp(n, "ts", out var t)
                     && t.ValueKind == JsonValueKind.Number
                     ? t.GetInt64() : parsed.Ts;
                 // Highlight = push actions set the highlight tweak.
-                bool highlight = n.TryGetProperty("actions", out var acts)
+                bool highlight = TryProp(n, "actions", out var acts)
                     && acts.ValueKind == JsonValueKind.Array
                     && acts.EnumerateArray().Any(a =>
                         a.ValueKind == JsonValueKind.Object
-                        && a.TryGetProperty("set_tweak", out var tw)
-                        && tw.GetString() == "highlight"
-                        && !(a.TryGetProperty("value", out var v)
+                        && PropStr(a, "set_tweak") == "highlight"
+                        && !(TryProp(a, "value", out var v)
                             && v.ValueKind == JsonValueKind.False));
                 items.Add(new Notification(room, parsed, read, ts,
                     highlight || onlyHighlight));
@@ -1472,13 +1535,11 @@ public sealed class MatrixClient
                 if (!resp.IsSuccessStatusCode) return;
                 var j = JsonDocument.Parse(
                     await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                var state = (j.TryGetProperty("presence", out var p)
-                    ? p.GetString() : null) ?? "offline";
-                long ago = j.TryGetProperty("last_active_ago", out var la)
+                var state = PropStr(j, "presence") ?? "offline";
+                long ago = TryProp(j, "last_active_ago", out var la)
                     && la.ValueKind == JsonValueKind.Number
                     ? la.GetInt64() : -1;
-                var msg = j.TryGetProperty("status_msg", out var sm)
-                    ? sm.GetString() ?? "" : "";
+                var msg = PropStr(j, "status_msg") ?? "";
                 lock (Presence)
                 {
                     if (!Presence.TryGetValue(userId, out var old)
@@ -1543,17 +1604,18 @@ public sealed class MatrixClient
             {
                 var root = JsonDocument.Parse(
                     await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                if (root.TryGetProperty("chunk", out var chunk))
+                if (TryProp(root, "chunk", out var chunk)
+                    && chunk.ValueKind == JsonValueKind.Array)
                 {
                     var roots = new List<MatrixEvent>();
                     foreach (var ev in chunk.EnumerateArray())
                     {
                         if (ParseEvent(ev) is not { } parsed) continue;
                         roots.Add(parsed);
-                        if (ev.TryGetProperty("unsigned", out var un)
-                            && un.TryGetProperty("m.relations", out var rels)
-                            && rels.TryGetProperty("m.thread", out var th)
-                            && th.TryGetProperty("count", out var cnt)
+                        if (TryProp(ev, "unsigned", out var un)
+                            && TryProp(un, "m.relations", out var rels)
+                            && TryProp(rels, "m.thread", out var th)
+                            && TryProp(th, "count", out var cnt)
                             && cnt.ValueKind == JsonValueKind.Number)
                             room.ThreadCounts[parsed.Id] = cnt.GetInt32();
                     }
@@ -1592,7 +1654,8 @@ public sealed class MatrixClient
             {
                 var root = JsonDocument.Parse(
                     await resp.Content.ReadAsStringAsync(ct)).RootElement;
-                if (root.TryGetProperty("chunk", out var chunk))
+                if (TryProp(root, "chunk", out var chunk)
+                    && chunk.ValueKind == JsonValueKind.Array)
                     MergeEvents(room, chunk.EnumerateArray()
                         .Select(ParseEvent).Where(e => e != null)
                         .Cast<MatrixEvent>());
@@ -1637,12 +1700,13 @@ public sealed class MatrixClient
                 $"search {resp.StatusCode}: {detail}");
         }
         var root = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct)).RootElement;
-        if (!root.TryGetProperty("search_categories", out var cats)
-            || !cats.TryGetProperty("room_events", out var re)
-            || !re.TryGetProperty("results", out var results)) return hits;
+        if (!TryProp(root, "search_categories", out var cats)
+            || !TryProp(cats, "room_events", out var re)
+            || !TryProp(re, "results", out var results)
+            || results.ValueKind != JsonValueKind.Array) return hits;
         foreach (var item in results.EnumerateArray())
         {
-            if (!item.TryGetProperty("result", out var ev)) continue;
+            if (!TryProp(item, "result", out var ev)) continue;
             if (ParseEvent(ev) is not { } parsed || parsed.RoomId == null) continue;
             if (!Rooms.TryGetValue(parsed.RoomId, out var room))
                 Rooms[parsed.RoomId] = room = new MatrixRoom { Id = parsed.RoomId, Name = parsed.RoomId };

@@ -29,7 +29,11 @@ reveal (MSC4193/MSC2010, tiny pixelated decode while hidden),
 link previews via the homeserver preview_url endpoint
 (OpenGraph card, tap opens). Polish batch: login show-password/
 busy/Enter, spaces-rail unread badges, room date stamps, sync
-error banner + retry, timeline date dividers, member/call system
+error banner + retry, defensive sync parsing (string/object
+shape-tolerant receipts/presence/threads; one malformed entry
+skips instead of pinning the sync banner; fixture tests in
+Elephano.Tests run in CI before publish), timeline date
+dividers, member/call system
 lines, display names, Direct-URL caption strip, encrypted/media
 previews, load-older spinner + start-of-history label, media
 placeholder aspect, video/audio filename+duration tiles with
