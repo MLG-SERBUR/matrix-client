@@ -2210,8 +2210,8 @@ public sealed partial class MatrixClient
     // Cache file MUST carry a real image extension: BitmapImage on
     // Uno/WinUI will not decode an extensionless path, which left
     // every image blank (filename text only).
-    public async Task<string?> ThumbnailAsync(string mxc, int width = 440,
-        bool crop = false, string? fileJson = null)
+    public async Task<string?> ThumbnailAsync(string mxc, int width = 800,
+        bool crop = false, string? fileJson = null, int height = 0)
     {
         if (!mxc.StartsWith("mxc://")) return null;
         var parts = mxc[6..].Split('/', 2);
@@ -2220,7 +2220,9 @@ public sealed partial class MatrixClient
         Directory.CreateDirectory(dir);
         // v2: pre-fix crop cache could hold the full-size download
         // fallback (non-square), which then stretched in avatars.
+        if (height <= 0) height = width;
         var stem = Path.Combine(dir, parts[1] + "-" + width
+            + (height == width ? "" : "x" + height)
             + (crop ? "c2" : "") + (fileJson == null ? "" : "-enc"));
         foreach (var ext in new[] { ".png", ".jpg", ".gif", ".webp" })
             if (File.Exists(stem + ext) && new FileInfo(stem + ext).Length > 0)
@@ -2245,10 +2247,10 @@ public sealed partial class MatrixClient
         } : new[]
         {
             $"/_matrix/client/v1/media/thumbnail/{parts[0]}/{parts[1]}"
-                + $"?width={width}&height={width}&method=scale",
+                + $"?width={width}&height={height}&method=scale",
             $"/_matrix/client/v1/media/download/{parts[0]}/{parts[1]}",
             $"/_matrix/media/v3/thumbnail/{parts[0]}/{parts[1]}"
-                + $"?width={width}&height={width}&method=scale",
+                + $"?width={width}&height={height}&method=scale",
             $"/_matrix/media/v3/download/{parts[0]}/{parts[1]}",
         };
         foreach (var path in paths)

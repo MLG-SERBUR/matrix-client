@@ -162,15 +162,29 @@ public sealed partial class MainPage : Page
             : IsAudio ? "▶ Play audio" + MetaSuffix
             : "▶ Play video" + MetaSuffix;
         public string MetaSuffix = "";
-        // Placeholder box at the media's aspect (fit 520x320, no
+        // Placeholder box at the media's aspect (fit 420x320, no
         // upscale past intrinsic) so layout does not jump when
         // the thumbnail lands; icon shows while it loads.
-        public double ThumbW = 320, ThumbH = 180;
-        public string ThumbPlaceholder = "🖼";
+        // Properties, not fields: XAML {Binding} cannot bind to
+        // fields, so Width/Height silently fell back to stretch
+        // and every image filled the whole timeline width,
+        // upscaling the 440px thumbnail ~2x (huge + blurry).
+        private double _thumbW = 320, _thumbH = 180;
+        public double ThumbW { get => _thumbW;
+            set { _thumbW = value; Raise(); } }
+        public double ThumbH { get => _thumbH;
+            set { _thumbH = value; Raise(); } }
+        private string _thumbPlaceholder = "🖼";
+        public string ThumbPlaceholder { get => _thumbPlaceholder;
+            set { _thumbPlaceholder = value; Raise(); } }
         public Visibility ThumbBoxVisibility => ThumbMxc != null
             && !IsSticker && !ThumbFailed
             ? Visibility.Visible : Visibility.Collapsed;
-        public double VideoW = 520, VideoH = 300;
+        private double _videoW = 420, _videoH = 236;
+        public double VideoW { get => _videoW;
+            set { _videoW = value; Raise(); } }
+        public double VideoH { get => _videoH;
+            set { _videoH = value; Raise(); } }
         public string Initial => Sender.Length > 0
             ? System.Globalization.StringInfo.GetNextTextElement(Sender).ToUpperInvariant() : "?";
         public Visibility ReplyVisibility => Reply.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -372,7 +386,7 @@ public sealed partial class MainPage : Page
         Timeline.SizeChanged += (_, e) =>
         {
             double cap = Math.Max(160,
-                Math.Min(520, e.NewSize.Width - 96));
+                Math.Min(420, e.NewSize.Width - 96));
             if (Math.Abs(cap - _timelineMediaWidth) < 40) return;
             _timelineMediaWidth = cap;
             if (_current != null) DispatcherQueue.TryEnqueue(
@@ -832,9 +846,10 @@ public sealed partial class MainPage : Page
     }
 
     private async Task<BitmapImage?> LoadBitmapAsync(string mxc, int width,
-        bool crop = false, string? fileJson = null)
+        bool crop = false, string? fileJson = null, int height = 0)
     {
-        var file = await _client.ThumbnailAsync(mxc, width, crop, fileJson);
+        var file = await _client.ThumbnailAsync(mxc, width, crop,
+            fileJson, height);
         if (file == null) return null;
         // Both axes for crop: width-only decode of a non-square
         // source kept its aspect and the avatar stretched it.
@@ -1357,7 +1372,7 @@ public sealed partial class MainPage : Page
                         ? " · results hidden until it ends" : "")
                     + " · voting disabled while sending is disabled";
             }
-            // Media placeholder/player aspect: fit 520x320,
+            // Media placeholder/player aspect: fit 420x320 (Eleflant parity),
             // never upscale past intrinsic size.
             (double W, double H) Fit(int w, int h, double maxW, double maxH)
             {
@@ -1366,11 +1381,11 @@ public sealed partial class MainPage : Page
                 return (Math.Max(48, w * scale), Math.Max(32, h * scale));
             }
             // Cap to the visible timeline width (avatar + margins
-            // + padding): a fixed 520 box clipped when the panel
+            // + padding): a fixed box clipped when the panel
             // was open or the window narrow.
-            double mediaMaxW = Timeline.ActualWidth <= 0 ? 520
+            double mediaMaxW = Timeline.ActualWidth <= 0 ? 420
                 : Math.Max(160,
-                    Math.Min(520, Timeline.ActualWidth - 96));
+                    Math.Min(420, Timeline.ActualWidth - 96));
             var (thumbW, thumbH) = Fit(e.MediaW, e.MediaH, mediaMaxW, 320);
             var (videoW, videoH) = Fit(e.MediaW, e.MediaH, mediaMaxW, 320);
             string metaSuffix = fileMeta.Length > 0
@@ -1685,8 +1700,13 @@ public sealed partial class MainPage : Page
         {
             // Hidden spoiler: 24px decode upscaled = blurred;
             // reveal reloads at full size.
+            // 800x600 request/decode (Eleflant parity): display
+            // caps at 420 wide, so this stays sharp at 2x DPI
+            // instead of upscaling a 440px thumbnail.
             var bmp = await LoadBitmapAsync(mxc,
-                row.SpoilerHidden ? 24 : 440, fileJson: row.ThumbFileJson);
+                row.SpoilerHidden ? 24 : row.IsSticker ? 360 : 800,
+                fileJson: row.ThumbFileJson,
+                height: row.SpoilerHidden || row.IsSticker ? 0 : 600);
             if (bmp != null) DispatcherQueue.TryEnqueue(() =>
                 { row.Thumb = bmp; row.ThumbFailed = false;
                   if (_pinnedBottom) QueueScrollToBottom(); });
@@ -1756,7 +1776,7 @@ public sealed partial class MainPage : Page
             });
             if (preview.ImageMxc != null)
             {
-                var bmp = await LoadBitmapAsync(preview.ImageMxc, 440);
+                var bmp = await LoadBitmapAsync(preview.ImageMxc, 800, height: 600);
                 if (bmp != null) DispatcherQueue.TryEnqueue(() =>
                 {
                     row.LinkThumb = bmp;
